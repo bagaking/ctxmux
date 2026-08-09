@@ -12,7 +12,7 @@
       "logical_cpus": 14,
       "cpu_model": "Apple M4 Pro"
     },
-    "evidence_scope": "Observation and freeze times use an elapsed clock anchored at the Unix epoch. The published source corresponds to commit 919c66f3d81d910067a02bc5c0791b56eff7a763 and tree 6c4d40d1107e85c542fdf8a3c0eb735ab67e2273; each receipt carries the exact harness, launcher, daemon binary, lockfiles, build, toolchain, workload, and measurement identities. Remote nightly, release, and other-platform qualification remain pending until their own artifacts exist.",
+    "evidence_scope": "Observation and freeze times use an elapsed clock anchored at the Unix epoch. The published source corresponds to commit 919c66f3d81d910067a02bc5c0791b56eff7a763 and tree 6c4d40d1107e85c542fdf8a3c0eb735ab67e2273. The archived observations retain the original measurement intervals, binary digests and tested input hashes. Each receipt carries the exact harness, launcher, daemon binary, lockfiles, build, toolchain, workload, and measurement identities. Remote nightly, release, and other-platform qualification remain pending until their own artifacts exist.",
     "resource_start_concurrency": 8,
     "peak_rss_sample_interval_ms": 25,
     "policy_contracts": [
