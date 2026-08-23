@@ -3,6 +3,16 @@
 ctxmux is pre-alpha. Prefer one working vertical slice over speculative
 abstractions, compatibility layers, or broad plugin machinery.
 
+## Reading the published history
+
+Git timestamps use a normalized UTC schedule for ordering. They cannot
+establish when work or experiments took place. Archived reliability receipts
+use the Unix epoch as a common origin for elapsed time. Event order, measured
+intervals, resource observations and binary digests are preserved. Published
+source references identify the corresponding revision after privacy edits.
+Host labels such as L01 distinguish test environments without identifying them.
+These edits do not represent a new qualification run.
+
 ## Prerequisites
 
 - Rust 1.96 with `rustfmt` and `clippy` (selected by `rust-toolchain.toml`)

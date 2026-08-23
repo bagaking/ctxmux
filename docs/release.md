@@ -87,7 +87,8 @@ cross-compiled bundle, installer, compatibility layer, or remote backend.
 
 The latest published required run available during the audit is
 [CI run 31722805068](https://github.com/bagaking/ctxmux/actions/runs/31722805068)
-for the original source corresponding to `c46b663686fa3cb867a0184f2bb825bcc7014505`. GitHub's public jobs and check annotations establish:
+for the original source corresponding to `c46b663686fa3cb867a0184f2bb825bcc7014505`. GitHub's public jobs and check
+annotations establish:
 
 - macOS 15 installed tmux successfully, then `Check workspace` failed with exit
   1;
