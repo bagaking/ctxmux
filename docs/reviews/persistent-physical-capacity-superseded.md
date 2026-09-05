@@ -62,8 +62,8 @@ that file at persistence.rs:2411-2415, and `fn normalize_replay_files`
 (persistence.rs:4307) trims an interrupted append tail before the store
 becomes observable.
 
-Where `c168c0a` reclaimed *reactively when the SQLite page ceiling
-refused a write*, `main` prevents the refusal by keeping the bulk of the
+Where `c168c0a` reclaimed _reactively when the SQLite page ceiling
+refused a write_, `main` prevents the refusal by keeping the bulk of the
 bytes out of the page-limited file: the SQLite side stores only
 `run_id`, byte ranges, generation name, file offset, and byte length
 (ADR 009 lines 149-152).
@@ -159,7 +159,7 @@ reads verbatim on `main`:
 
 This paragraph is in `main`. What changed after `c168c0a` is the
 implementation that satisfies it: on `feat/f-22pczwrzr` reclamation ran
-*inside* SQLite (deleting whole replay-chunk prefixes in the same
+_inside_ SQLite (deleting whole replay-chunk prefixes in the same
 database that hit its page ceiling); on `main` the replay payload never
 lives inside SQLite at all, so the 384 MiB page ceiling is no longer
 the write-path bottleneck for retained output. The reclamation-before-
