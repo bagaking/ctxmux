@@ -4204,6 +4204,165 @@ async fn encoded_handoff_pressure_preserves_two_real_runs_and_input_receipts() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one original two-Run lifetime proves rejection, unchanged input receipts, repair and successful exec"
+)]
+async fn historical_corruption_refuses_upgrade_before_losing_two_live_owners() {
+    let mut daemon = TestDaemon::start_persistent().await;
+    let identity = daemon.client.runtime_info().await.unwrap();
+    let daemon_pid = daemon.child.id();
+    let mut runs = Vec::new();
+    for index in 0..2 {
+        let client = Client::new(daemon.directory.path().join("ctxmux.sock"));
+        let run = client.start(interactive_shell()).await.unwrap();
+        let (mut attachment, snapshot) = client.attach(run.id, 0).await.unwrap();
+        let mut bytes = replay_bytes(&snapshot.replay.chunks);
+        let mut cursor = snapshot.replay.latest_output_bytes;
+        if !bytes.windows(5).any(|window| window == b"READY") {
+            wait_for_output(&mut attachment, &mut bytes, &mut cursor, b"READY").await;
+        }
+        let operation = RecoverableInput {
+            daemon_instance: identity.daemon_instance_id,
+            operation_key: InputOperationKey::new(format!("history-preflight-{index}")).unwrap(),
+            id: run.id,
+            expected_byte: 0,
+            data: b"before-upgrade\n".to_vec(),
+        };
+        let receipt = client
+            .recoverable_input(operation.clone())
+            .await
+            .unwrap()
+            .receipt;
+        wait_for_output(
+            &mut attachment,
+            &mut bytes,
+            &mut cursor,
+            b"OUT:before-upgrade",
+        )
+        .await;
+        runs.push((client, run, attachment, bytes, cursor, operation, receipt));
+    }
+    let historical = daemon.client.start(interactive_shell()).await.unwrap();
+    daemon
+        .client
+        .input(historical.id, b"quit\n".to_vec())
+        .await
+        .unwrap();
+    timeout(scaled(Duration::from_secs(5)), async {
+        while daemon.client.status(historical.id).await.unwrap().state == RunState::Running {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("historical Run reaches its durable terminal state");
+
+    // Deliberately damage only a terminal row in this private fixture. Equal
+    // encoded length isolates semantic corruption from metadata accounting.
+    let database = daemon.directory.path().join("state/state.sqlite3");
+    let connection = rusqlite::Connection::open(&database).unwrap();
+    let original: String = connection
+        .query_row(
+            "SELECT spec_json FROM runs WHERE id=?1",
+            [historical.id.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let broken = format!("{{{}", " ".repeat(original.len() - 1));
+    connection
+        .execute(
+            "UPDATE runs SET spec_json=?1 WHERE id=?2",
+            rusqlite::params![broken, historical.id.to_string()],
+        )
+        .unwrap();
+
+    daemon.sighup();
+    let refusal = daemon
+        .wait_stderr_line(
+            "retained history rejected upgrade",
+            5,
+            "historical corruption must refuse before descriptor extraction",
+        )
+        .await;
+    assert!(
+        refusal.contains("upgrade aborted before extract"),
+        "{refusal}"
+    );
+    assert_eq!(daemon.child.id(), daemon_pid);
+    assert!(daemon.child.try_wait().unwrap().is_none());
+    let after = daemon.client.runtime_info().await.unwrap();
+    assert_eq!(after.runtime_id, identity.runtime_id);
+    assert_eq!(after.daemon_instance_id, identity.daemon_instance_id);
+    for (client, run, attachment, bytes, cursor, operation, receipt) in &mut runs {
+        let status = client.status(run.id).await.unwrap();
+        assert_eq!(status.pid, run.pid);
+        assert_eq!(status.state, RunState::Running);
+        assert!(process_exists(run.pid.unwrap()));
+        assert_eq!(
+            client
+                .recoverable_input(operation.clone())
+                .await
+                .unwrap()
+                .receipt,
+            *receipt
+        );
+        client
+            .input(run.id, b"after-refusal\n".to_vec())
+            .await
+            .unwrap();
+        wait_for_output(attachment, bytes, cursor, b"OUT:after-refusal").await;
+        assert_eq!(
+            bytes
+                .windows(b"OUT:before-upgrade".len())
+                .filter(|part| *part == b"OUT:before-upgrade")
+                .count(),
+            1,
+            "original input recovery must not write twice"
+        );
+    }
+
+    // Repair the exact private row; the failed observation must not latch the
+    // persistence owner or make a future valid upgrade permanently unavailable.
+    connection
+        .execute(
+            "UPDATE runs SET spec_json=?1 WHERE id=?2",
+            rusqlite::params![original, historical.id.to_string()],
+        )
+        .unwrap();
+    drop(connection);
+    daemon.sighup();
+    let resumed = daemon.wait_resume_signal(10).await;
+    assert!(resumed.contains(" 2 run(s)"), "{resumed}");
+    assert_eq!(daemon.child.id(), daemon_pid);
+    assert!(daemon.child.try_wait().unwrap().is_none());
+    let after = daemon.client.runtime_info().await.unwrap();
+    assert_eq!(after.runtime_id, identity.runtime_id);
+    assert_eq!(after.daemon_instance_id, identity.daemon_instance_id);
+    for (client, run, _, _, cursor, operation, receipt) in runs {
+        let status = client.status(run.id).await.unwrap();
+        assert_eq!(status.pid, run.pid);
+        assert_eq!(status.state, RunState::Running);
+        assert!(process_exists(run.pid.unwrap()));
+        assert_eq!(
+            client.recoverable_input(operation).await.unwrap().receipt,
+            receipt
+        );
+        let (mut attachment, snapshot) = client.attach(run.id, cursor).await.unwrap();
+        let mut bytes = replay_bytes(&snapshot.replay.chunks);
+        let mut cursor = snapshot.replay.latest_output_bytes;
+        client
+            .input(run.id, b"after-exec\n".to_vec())
+            .await
+            .unwrap();
+        wait_for_output(&mut attachment, &mut bytes, &mut cursor, b"OUT:after-exec").await;
+    }
+    assert_ne!(
+        daemon.client.status(historical.id).await.unwrap().state,
+        RunState::Running
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn failed_upgrade_before_extract_restores_complete_service() {
     let daemon = TestDaemon::start_persistent().await;
     let run = daemon
