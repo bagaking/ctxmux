@@ -634,6 +634,101 @@ fn seed_fragmented_history(state_dir: &Path, id: RunId, extents: i64) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replay_range_cold_restart_preserves_original_keys_and_public_bytes() {
+    let temp = TempDir::new().unwrap();
+    let state_dir = temp.path().join("state");
+    let socket = temp.path().join("ctxmux.sock");
+    // Force cold history reads as well as bounded startup hot-tail loading.
+    let policy = json!({"hot_output_bytes": 64, "run_output_bytes": 64});
+    let key = CreateOperationKey::new("replay-range-original").unwrap();
+    let spec = shell_spec("printf x");
+    let mut first = Daemon::start_with_policy(socket.clone(), &state_dir, policy.clone()).await;
+    let before = first.client().runtime_info().await.unwrap();
+    let run = first
+        .client()
+        .start_with_operation_key(spec.clone(), key.clone())
+        .await
+        .unwrap();
+    let ended = wait_terminal(&first.client(), run.id).await;
+    assert_eq!(ended.durable_output_bytes, Some(1));
+    first.kill_and_wait();
+    let extents = 32_768_i64;
+    seed_fragmented_history(&state_dir, run.id, extents);
+
+    let second = Daemon::start_with_policy(socket, &state_dir, policy).await;
+    let client = second.client();
+    let after = client.runtime_info().await.unwrap();
+    assert_eq!(after.runtime_id, before.runtime_id);
+    assert_ne!(after.daemon_instance_id, before.daemon_instance_id);
+    let same = client.start_with_operation_key(spec, key).await.unwrap();
+    assert_eq!(same.id, run.id);
+    assert_eq!(same.spec, run.spec);
+    assert_eq!(same.state, ended.state);
+    assert_eq!(
+        same.durable_output_bytes,
+        Some(u64::try_from(extents).unwrap())
+    );
+    assert_eq!(same.current_size, None);
+    assert!(matches!(
+        same.native_service.as_ref().unwrap().owner,
+        ctxmux_protocol::NativeOwnerStatus::Stopped {
+            reason: ctxmux_protocol::NativeServiceFailure::Historical,
+        }
+    ));
+    for from in [0, 137, u64::try_from(extents).unwrap() - 13] {
+        let (_, snapshot) = client.attach(run.id, from).await.unwrap();
+        assert_eq!(
+            snapshot.replay.latest_output_bytes,
+            u64::try_from(extents).unwrap()
+        );
+        assert!(snapshot.replay.first_available_byte <= from);
+        assert!(
+            !snapshot.replay.truncated,
+            "hot-cache eviction is not durable truncation"
+        );
+        assert_eq!(
+            replay_bytes(&snapshot.replay.chunks),
+            vec![b'x'; usize::try_from(u64::try_from(extents).unwrap() - from).unwrap()]
+        );
+    }
+    let independent = client
+        .start(shell_spec(
+            "stty -echo; printf ready; read line; printf '%s' \"$line\"",
+        ))
+        .await
+        .unwrap();
+    timeout(scaled(Duration::from_secs(5)), async {
+        while client
+            .status(independent.id)
+            .await
+            .unwrap()
+            .latest_output_bytes
+            < 5
+        {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    client
+        .input(independent.id, b"done\n".to_vec())
+        .await
+        .unwrap();
+    assert_eq!(
+        wait_terminal(&client, independent.id)
+            .await
+            .durable_output_bytes,
+        Some(9)
+    );
+    let (_, snapshot) = client.attach(independent.id, 0).await.unwrap();
+    assert_eq!(replay_bytes(&snapshot.replay.chunks), b"readydone");
+    assert_eq!(client.list().await.unwrap().len(), 2);
+    println!(
+        "replay range public proof: cold Runtime identity, original key/Run, exact history and independent PTY input/output"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[allow(
     clippy::too_many_lines,
     reason = "one original fragmented history and public independent lifecycle across real restarts"

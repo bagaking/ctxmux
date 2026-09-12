@@ -55,6 +55,7 @@ sysinfo.workspace = true
 workspace = true
 
 [dev-dependencies]
+rusqlite = { workspace = true, features = ["hooks"] }
 rustix = { workspace = true, features = ["net"] }
 ctxmux-client = { path = "../ctxmux-client" }
 ctxmux-remote = { path = "../ctxmux-remote" }
