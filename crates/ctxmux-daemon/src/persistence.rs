@@ -105,18 +105,18 @@ const APPEND_BATCH_WINDOW: Duration = Duration::from_millis(10);
 /// divides the ~57 MB/s fold ceiling down to a ~24 MB/s output ceiling and is
 /// exactly where the chatty cliff sits.
 ///
-/// Bytes inside one transaction are already proven contiguous per Run (see
-/// `is_fresh_contiguous`), so they can share a row without changing what is
-/// stored — only how it is packed. Replicated against the real schema, packing
+/// Bytes inside one transaction are already proven contiguous per Run, so they
+/// can share a row without changing what is stored — only how it is packed.
+/// Replicated against the real schema, packing
 /// to this size cuts amplification from 2.27x to 1.07x (53%), which is 95% of
 /// what an unbounded row would save.
 ///
-/// The size is a ceiling on a row built in memory, never a row grown in place:
-/// appending to a stored row would rewrite all of its pages per push, which is
-/// worse than the fragmentation it would fix. It also bounds the two places a
-/// row is handled whole: attachment sends bounded pages well under
-/// `MAX_FRAME_BYTES`. Retention clips exact prefixes inside rows; this packing
-/// size cannot discard otherwise funded output.
+/// Payload is external and append-only, so extending the globally latest,
+/// physically and logically contiguous extent updates coordinates, not old
+/// payload pages. Cross-transaction extension stays within this existing target
+/// to keep whole-extent maintenance bounded. A single admitted producer chunk
+/// can still exceed the packing target. Attachment slices bounded pages, and
+/// retention clips exact prefixes without discarding otherwise funded output.
 const COALESCE_ROW_BYTES: usize = 64 * 1024;
 /// Depth of the actor's command queue.
 ///
@@ -9791,6 +9791,49 @@ fn flush_pending_row_for_cursors(
         PersistenceError::Mutation("coalesced row end byte exceeds SQLite".to_owned())
     })?;
     let offset = cursors.writer.append(&cursors.pending)?;
+    let offset = i64::try_from(offset).unwrap_or(i64::MAX);
+    // Only the global tail can extend: preserving its ordinal must not move
+    // new bytes ahead of another Run's more recently inserted extent. File
+    // adjacency alone is insufficient after compaction moves older ordinals.
+    let latest: Option<(i64, String, i64, String, i64, i64)> = transaction
+        .prepare_cached(
+            "SELECT ordinal, run_id, end_byte, data_file, data_offset, data_bytes
+             FROM replay_chunks ORDER BY ordinal DESC LIMIT 1",
+        )
+        .and_then(|mut statement| {
+            statement
+                .query_row([], |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
+                })
+                .optional()
+        })
+        .map_err(|error| PersistenceError::database_at(transaction, error))?;
+    if let Some((ordinal, run_id, previous_end, file, previous_offset, bytes)) = latest
+        && run_id == id_text
+        && previous_end == cursors.pending_start
+        && file == cursors.writer.file_name
+        && previous_offset.checked_add(bytes) == Some(offset)
+        && bytes.checked_add(len).is_some_and(|total| {
+            total <= i64::try_from(COALESCE_ROW_BYTES).expect("packing target fits SQLite")
+        })
+    {
+        transaction
+            .prepare_cached(
+                "UPDATE replay_chunks SET end_byte = ?2, data_bytes = data_bytes + ?3
+                 WHERE ordinal = ?1",
+            )
+            .and_then(|mut statement| statement.execute(params![ordinal, end_byte, len]))
+            .map_err(|error| PersistenceError::database_at(transaction, error))?;
+        cursors.pending.clear();
+        return Ok(());
+    }
     transaction
         .prepare_cached(
             "INSERT INTO replay_chunks(run_id, start_byte, end_byte, data_file,
@@ -9803,7 +9846,7 @@ fn flush_pending_row_for_cursors(
                 cursors.pending_start,
                 end_byte,
                 &cursors.writer.file_name,
-                i64::try_from(offset).unwrap_or(i64::MAX),
+                offset,
                 len,
             ])
         })
@@ -16131,6 +16174,180 @@ mod tests {
         );
         assert_eq!(recovered[0].replay.latest_output_bytes, head + 4);
         drop(reopened);
+    }
+
+    #[test]
+    fn sparse_output_transactions_pack_the_global_tail_and_recover() {
+        let temp = TempDir::new().unwrap();
+        let state_dir = temp.path().join("state");
+        let (persistence, _) = Persistence::open(&state_dir).unwrap();
+        let info = running_info(RunId::new());
+        let other = running_info(RunId::new());
+        let durable = persistence
+            .insert_start(&test_operation_key(info.id), &info)
+            .unwrap();
+        let other_durable = persistence
+            .insert_start(&test_operation_key(other.id), &other)
+            .unwrap();
+        let payload = [b'x'; 212];
+        let mut head = 0;
+        for _ in 0..700 {
+            expect_queued(durable.append(info.id, replay(vec![chunk(head, &payload)])));
+            persistence.barrier().unwrap();
+            head += 212;
+            assert_eq!(durable.durable_head(), head);
+        }
+        assert_eq!(
+            persistence
+                .inner
+                .test_hooks
+                .append_transaction_commits
+                .load(Ordering::Acquire),
+            700
+        );
+        let connection = Connection::open(state_dir.join(DATABASE_FILE)).unwrap();
+        let (rows, max_bytes): (i64, i64) = connection
+            .query_row(
+                "SELECT count(*), max(data_bytes) FROM replay_chunks",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            rows, 3,
+            "independent commits must pack SQL extents, not just reader chunks"
+        );
+        assert!(max_bytes <= i64::try_from(super::COALESCE_ROW_BYTES).unwrap());
+        for other_head in 0..16 {
+            expect_queued(other_durable.append(other.id, replay(vec![chunk(other_head, b"b")])));
+            persistence.barrier().unwrap();
+            expect_queued(durable.append(info.id, replay(vec![chunk(head, b"a")])));
+            persistence.barrier().unwrap();
+            head += 1;
+        }
+        assert_eq!(
+            connection
+                .query_row("SELECT count(*) FROM replay_chunks", [], |row| row
+                    .get::<_, i64>(0))
+                .unwrap(),
+            rows + 32,
+            "interleaved Runs must retain separate physical extents"
+        );
+        drop(connection);
+        drop(other_durable);
+        drop(durable);
+        drop(persistence);
+        let (_, recovered) = Persistence::open(&state_dir).unwrap();
+        let original = recovered.iter().find(|run| run.info.id == info.id).unwrap();
+        let mut expected = vec![b'x'; 700 * 212];
+        expected.extend_from_slice(&[b'a'; 16]);
+        assert_eq!(
+            ctxmux_client::replay_bytes(&original.replay.chunks),
+            expected
+        );
+        assert_eq!(original.replay.latest_output_bytes, head);
+        let independent = recovered
+            .iter()
+            .find(|run| run.info.id == other.id)
+            .unwrap();
+        assert_eq!(
+            ctxmux_client::replay_bytes(&independent.replay.chunks),
+            [b'b'; 16]
+        );
+    }
+
+    #[test]
+    fn extent_extension_keeps_generation_physical_and_global_order_boundaries() {
+        use std::io::Write;
+
+        for boundary in ["generation", "physical", "compacted-old-ordinal"] {
+            let directory = TempDir::new().unwrap();
+            let mut connection = test_connection();
+            let id = RunId::new();
+            let other = RunId::new();
+            let first = format!("replay-{}.bin", uuid::Uuid::new_v4());
+            let second = format!("replay-{}.bin", uuid::Uuid::new_v4());
+            let tx = connection.transaction().unwrap();
+            insert_test_run(&tx, id, "running", 0);
+            insert_test_run(&tx, other, "running", 0);
+            append_replay_external(
+                &tx,
+                id,
+                &replay(vec![chunk(0, b"a")]),
+                directory.path(),
+                &first,
+            )
+            .unwrap();
+            tx.commit().unwrap();
+            let next_file = if boundary == "generation" {
+                &second
+            } else {
+                &first
+            };
+            if boundary == "physical" {
+                OpenOptions::new()
+                    .append(true)
+                    .open(directory.path().join(&first))
+                    .unwrap()
+                    .write_all(b"unindexed-tail")
+                    .unwrap();
+            } else if boundary == "compacted-old-ordinal" {
+                let tx = connection.transaction().unwrap();
+                append_replay_external(
+                    &tx,
+                    other,
+                    &replay(vec![chunk(0, b"b")]),
+                    directory.path(),
+                    &first,
+                )
+                .unwrap();
+                tx.commit().unwrap();
+                // This is a valid compaction coordinate cut: an older ordinal
+                // was copied after newer foreground output in the active file.
+                let mut file = OpenOptions::new()
+                    .append(true)
+                    .open(directory.path().join(&first))
+                    .unwrap();
+                file.write_all(b"a").unwrap();
+                file.sync_data().unwrap();
+                connection
+                    .execute(
+                        "UPDATE replay_chunks SET data_offset=2 WHERE run_id=?1",
+                        [id.to_string()],
+                    )
+                    .unwrap();
+            }
+            let tx = connection.transaction().unwrap();
+            append_replay_external(
+                &tx,
+                id,
+                &replay(vec![chunk(1, b"c")]),
+                directory.path(),
+                next_file,
+            )
+            .unwrap();
+            tx.commit().unwrap();
+            assert_eq!(
+                connection
+                    .query_row(
+                        "SELECT count(*) FROM replay_chunks WHERE run_id=?1",
+                        [id.to_string()],
+                        |row| row.get::<_, i64>(0)
+                    )
+                    .unwrap(),
+                2,
+                "{boundary} must prevent extension"
+            );
+            let chunks = super::load_replay_chunks_range(
+                &connection,
+                directory.path(),
+                &id.to_string(),
+                0,
+                2,
+            )
+            .unwrap();
+            assert_eq!(ctxmux_client::replay_bytes(&chunks), b"ac", "{boundary}");
+        }
     }
 
     // A deliberately long fixture window makes early flush tests depend on a

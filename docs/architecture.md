@@ -865,6 +865,14 @@ extent remains included; unrelated retained prefixes do not enlarge that work.
 This range optimization does not skip either startup application validation or
 the complete replay-geometry checks.
 
+Producer chunk and transaction boundaries are not durable index boundaries.
+Within the existing 64 KiB packing target, a committed extent can extend only
+when it is the globally latest ordinal, belongs to the same Run and generation,
+and both its logical and physical end meet the new bytes exactly. Payload remains
+append-only and syncs before the coordinate update commits; uncertain outcomes
+retain the original transaction witness and possibly indexed tail. Interleaved
+Runs or generations remain separate. Existing retained extents need no rewrite.
+
 Durable identity, exact creation keys, immutable specs, lineage, terminal facts
 and the last confirmed byte head are correctness requirements. Resource policy
 must protect those facts and cold recovery, rather than obtaining an apparent
