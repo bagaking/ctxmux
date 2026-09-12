@@ -968,6 +968,12 @@ share maintenance turns fairly, while an exact candidate replacement cannot over
 original terminal settlement. Append barriers cover their prior accepted byte
 prefix, without waiting for later unrelated lifecycle work.
 
+Startup reconciliation and serving-epoch publication use the same measured
+WAL baseline and transaction-growth proof. A committed WAL within the checkpoint
+window need not be emptied before each startup batch. Spill-disabled staging,
+FULL durability, both WAL bounds, restartable normalization, and the complete
+application and operational checks before public readiness remain required.
+
 External typed `DiskFull` or write-side storage pressure gets a bounded exact
 retry after a proven rollback. Continued shortage becomes original ordered debt;
 the actor keeps serving reads, lifecycle observation and healthy controls rather

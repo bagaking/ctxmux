@@ -765,6 +765,7 @@ struct PersistenceTestHooks {
     filesystem_available_override_plus_one: AtomicU64,
     filesystem_observation_failed: AtomicBool,
     startup_batch_wal_bytes: Mutex<Vec<u64>>,
+    startup_batch_wal_admissions: Mutex<Vec<(u64, u64, u64)>>,
     startup_fail_after_commits: AtomicU64,
     startup_over_budget_attempts: AtomicU64,
     force_startup_over_budget_once: AtomicBool,
@@ -5108,7 +5109,8 @@ impl StateStore {
             }
         }
         validate_quick_check(&connection)?;
-        validate_application_state(&connection, &replay_dir, &replay_file)?;
+        let validated_replay =
+            validate_application_state_with_replay_files(&connection, &replay_dir, &replay_file)?;
         initialize_transaction_accounting(&connection)?;
 
         let compaction_pending = connection
@@ -5172,7 +5174,7 @@ impl StateStore {
             }
         }
         store.validate_recovery_policy()?;
-        store.replay_cleanup_needed = !store.normalize_replay_files()?;
+        store.replay_cleanup_needed = !store.normalize_validated_replay_files(validated_replay)?;
         // A valid WAL left by the old unbounded maintenance path can exceed
         // today's write window. Recover/checkpoint it after integrity checks
         // instead of treating its size alone as damaged database content.
@@ -5438,14 +5440,14 @@ impl StateStore {
         &mut self,
         batch: StartupBatch<'_>,
     ) -> Result<StartupBatchDisposition, PersistenceError> {
-        self.truncate_wal_to_zero()?;
+        let baseline = self.fold_wal_below_ceiling(None)?;
         self.connection
             .release_memory()
             .map_err(|error| PersistenceError::database_at(&self.connection, error))?;
         let previous_cache_spill = self
             .disable_cache_spill()
             .map_err(|failure| failure.error)?;
-        let result = self.commit_startup_batch_with_spill_disabled(batch);
+        let result = self.commit_startup_batch_with_spill_disabled(batch, baseline);
         let restore = self.restore_cache_spill(previous_cache_spill);
         match (result, restore) {
             (Ok(disposition), Ok(())) => Ok(disposition),
@@ -5457,6 +5459,7 @@ impl StateStore {
     fn commit_startup_batch_with_spill_disabled(
         &mut self,
         batch: StartupBatch<'_>,
+        baseline: u64,
     ) -> Result<StartupBatchDisposition, PersistenceError> {
         ctxmux_sqlite_status::reset_cache_io(&self.connection)
             .map_err(|error| PersistenceError::database_at(&self.connection, error))?;
@@ -5467,7 +5470,7 @@ impl StateStore {
             Ok(bytes) => bytes,
             Err(error) => return self.rollback_startup_error(error),
         };
-        if initial_wal != 0 {
+        if initial_wal != baseline {
             return self.rollback_startup_error(PersistenceError::Mutation(
                 "persistent WAL changed before startup normalization".to_owned(),
             ));
@@ -5490,10 +5493,10 @@ impl StateStore {
         #[cfg(not(test))]
         let cache_used = snapshot.used_bytes;
         let charge = wal_charge_for_cache(cache_used);
-        if wal_bytes != 0 || snapshot.writes != 0 || snapshot.spills != 0 {
+        if wal_bytes != baseline || snapshot.writes != 0 || snapshot.spills != 0 {
             return self.rollback_startup_error(PersistenceError::Mutation(format!(
-                "startup normalization violated its no-spill proof: cache writes={}, spills={}, wal={} bytes",
-                snapshot.writes, snapshot.spills, wal_bytes
+                "startup normalization violated its no-spill proof: cache writes={}, spills={}, wal={} bytes, baseline={} bytes",
+                snapshot.writes, snapshot.spills, wal_bytes, baseline
             )));
         }
         let Some(charge) = charge else {
@@ -5501,7 +5504,9 @@ impl StateStore {
                 "startup normalization cache charge overflowed".to_owned(),
             ));
         };
-        if charge > self.admission_limits.resources.wal_checkpoint_bytes {
+        if charge > self.admission_limits.resources.wal_checkpoint_bytes
+            || baseline.saturating_add(charge) > self.admission_limits.resources.wal_bytes()
+        {
             #[cfg(test)]
             self.test_hooks
                 .startup_over_budget_attempts
@@ -5522,16 +5527,19 @@ impl StateStore {
             };
         }
         let actual_wal = file_len(&self.wal_path)?;
-        if actual_wal > charge || actual_wal > self.admission_limits.resources.wal_checkpoint_bytes
+        if actual_wal.saturating_sub(baseline) > charge
+            || actual_wal > self.admission_limits.resources.wal_bytes()
         {
             return Err(PersistenceError::Mutation(format!(
-                "startup WAL used {actual_wal} bytes above its admitted {charge} byte charge"
+                "startup WAL used {actual_wal} bytes above its admitted {charge} byte charge from {baseline} bytes"
             )));
         }
         self.validate_files()?;
         #[cfg(test)]
         {
             mutex_lock(&self.test_hooks.startup_batch_wal_bytes).push(actual_wal);
+            mutex_lock(&self.test_hooks.startup_batch_wal_admissions)
+                .push((baseline, charge, actual_wal));
             let remaining = self
                 .test_hooks
                 .startup_fail_after_commits
@@ -6085,6 +6093,7 @@ impl StateStore {
         Ok(())
     }
 
+    #[cfg(test)]
     fn truncate_wal_to_zero(&self) -> Result<(), PersistenceError> {
         self.truncate_wal_to_zero_with_shutdown(None)
     }
@@ -7689,21 +7698,59 @@ impl StateStore {
     /// compaction interrupted between coordinate batches legitimately leaves
     /// references to both its source and its active destination.
     fn normalize_replay_files(&self) -> Result<bool, PersistenceError> {
-        let mut retired = true;
-        let mut referenced = self
+        let referenced = self
             .connection
             .prepare("SELECT data_file, max(data_offset + data_bytes) FROM replay_chunks GROUP BY data_file")
             .map_err(|error| PersistenceError::database_at(&self.connection, error))?
             .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)))
             .map_err(|error| PersistenceError::database_at(&self.connection, error))?
             .collect::<Result<HashMap<_, _>, _>>()
+            .map_err(|error| PersistenceError::database_at(&self.connection, error))?
+            .into_iter()
+            .map(|(name, end)| Ok((name, nonnegative_u64(end, "replay file end")?)))
+            .collect::<Result<_, PersistenceError>>()?;
+        self.normalize_referenced_replay_files(referenced)
+    }
+
+    /// Consume the startup-only proof before any durable coordinate mutation.
+    /// The state lock excludes other daemon owners; the `SQLite` write lock also
+    /// excludes non-cooperating `SQLite` writers during destructive file cleanup.
+    fn normalize_validated_replay_files(
+        &self,
+        validated: ValidatedReplayFiles,
+    ) -> Result<bool, PersistenceError> {
+        self.connection
+            .execute_batch("BEGIN IMMEDIATE")
             .map_err(|error| PersistenceError::database_at(&self.connection, error))?;
+        let result = (|| {
+            if read_data_version(&self.connection)? != validated.data_version {
+                return Err(PersistenceError::Mutation(
+                    "persistent database changed after startup replay validation".to_owned(),
+                ));
+            }
+            self.normalize_referenced_replay_files(validated.referenced)
+        })();
+        // This transaction has no durable SQL writes. Rollback releases the
+        // writer exclusion on both success and failure without publishing a WAL.
+        let rollback = self.rollback_original_transaction();
+        match (result, rollback) {
+            (Ok(retired), Ok(())) => Ok(retired),
+            (Err(error), Ok(())) | (Ok(_), Err(error)) => Err(error),
+            (Err(error), Err(rollback_error)) => Err(combine_errors(&error, &rollback_error)),
+        }
+    }
+
+    fn normalize_referenced_replay_files(
+        &self,
+        mut referenced: HashMap<String, u64>,
+    ) -> Result<bool, PersistenceError> {
+        let mut retired = true;
         referenced.entry(self.replay_file.clone()).or_insert(0);
         for (name, end) in &referenced {
             validate_replay_file_name(name)?;
             let path = self.replay_dir.join(name);
             validate_state_file(&path)?;
-            let end = nonnegative_u64(*end, "replay file end")?;
+            let end = *end;
             let actual = file_len(&path)?;
             if actual < end {
                 return Err(PersistenceError::Corrupt(format!(
@@ -8929,12 +8976,33 @@ fn validate_quick_check(connection: &Connection) -> Result<(), PersistenceError>
     Ok(())
 }
 
-#[allow(clippy::too_many_lines)]
 fn validate_application_state(
     connection: &Connection,
     replay_dir: &Path,
     active_replay_file: &str,
 ) -> Result<(), PersistenceError> {
+    validate_application_state_with_replay_files(connection, replay_dir, active_replay_file)
+        .map(|_| ())
+}
+
+struct ValidatedReplayFiles {
+    data_version: i64,
+    referenced: HashMap<String, u64>,
+}
+
+fn read_data_version(connection: &Connection) -> Result<i64, PersistenceError> {
+    connection
+        .query_row("PRAGMA main.data_version", [], |row| row.get(0))
+        .map_err(|error| PersistenceError::database_at(connection, error))
+}
+
+#[allow(clippy::too_many_lines)]
+fn validate_application_state_with_replay_files(
+    connection: &Connection,
+    replay_dir: &Path,
+    active_replay_file: &str,
+) -> Result<ValidatedReplayFiles, PersistenceError> {
+    let data_version = read_data_version(connection)?;
     if validate_creation_retirement_domain(connection)? {
         let mut statement = connection
             .prepare("SELECT operation_key FROM creation_retirements")
@@ -9085,8 +9153,11 @@ fn validate_application_state(
             truncated != 0,
         )?;
     }
-    validate_replay_extents(connection, replay_dir, active_replay_file)?;
-    Ok(())
+    let referenced = validate_replay_extents(connection, replay_dir, active_replay_file)?;
+    Ok(ValidatedReplayFiles {
+        data_version,
+        referenced,
+    })
 }
 
 /// Every durable extent is produced by the single append-only writer. A
@@ -9098,8 +9169,9 @@ fn validate_replay_extents(
     connection: &Connection,
     replay_dir: &Path,
     active_replay_file: &str,
-) -> Result<(), PersistenceError> {
+) -> Result<HashMap<String, u64>, PersistenceError> {
     validate_state_file(&replay_dir.join(active_replay_file))?;
+    let mut referenced = HashMap::new();
     let mut file_size = 0_u64;
     let mut current_file = String::new();
     let mut statement = connection
@@ -9121,6 +9193,9 @@ fn validate_replay_extents(
             .get(0)
             .map_err(|error| PersistenceError::database_at(connection, error))?;
         if data_file != current_file {
+            if has_previous {
+                referenced.insert(current_file.clone(), previous_end);
+            }
             validate_replay_file_name(&data_file)?;
             let path = replay_dir.join(&data_file);
             validate_state_file(&path)?;
@@ -9154,7 +9229,10 @@ fn validate_replay_extents(
         previous_end = end;
         has_previous = true;
     }
-    Ok(())
+    if has_previous {
+        referenced.insert(current_file, previous_end);
+    }
+    Ok(referenced)
 }
 
 fn decode_unique_creation_key(
@@ -10917,11 +10995,12 @@ mod tests {
         PER_RUN_REPLAY_BYTES, PERSISTENCE_QUEUE_CAPACITY, Persistence, PersistenceError,
         PersistenceTestHooks, PersistentCandidate, PersistentStartCompletion,
         REPLAY_COMPACTION_CRASH_PHASE, REPLAY_DIR, SHM_MAX_BYTES, STATE_FILES_MAX_BYTES,
-        StartCommitCrashPhase, StartDisposition, StartReceipt, StateLockGuard, StateStore,
-        WAL_CHECKPOINT_BYTES, WAL_CHECKPOINT_MAX_RETRIES, WAL_IDLE_FOLD_FLOOR_BYTES, WAL_MAX_BYTES,
-        append_replay, append_replay_external, create_schema, directory_file_len, file_len,
-        idle_fold_wal, load_recovered, metadata_size, mutex_lock, nonnegative_u64,
-        prune_global_replay_to, read_replay_segment, retry_transient_storage, retry_wal_checkpoint,
+        StartCommitCrashPhase, StartDisposition, StartReceipt, StartupBatch,
+        StartupBatchDisposition, StateLockGuard, StateStore, WAL_CHECKPOINT_BYTES,
+        WAL_CHECKPOINT_MAX_RETRIES, WAL_IDLE_FOLD_FLOOR_BYTES, WAL_MAX_BYTES, append_replay,
+        append_replay_external, create_schema, directory_file_len, file_len, idle_fold_wal,
+        load_recovered, metadata_size, mutex_lock, nonnegative_u64, prune_global_replay_to,
+        read_replay_segment, retry_transient_storage, retry_wal_checkpoint,
         validate_existing_schema, validate_replay_window, wal_charge_for_cache,
     };
     use crate::resources::ResourceLimits;
@@ -11461,6 +11540,408 @@ mod tests {
         assert_eq!(stored, epoch);
     }
 
+    fn startup_replay_summary_fixture(state_dir: &Path, count: i64) -> StateStore {
+        let (mut store, _) = StateStore::open(
+            state_dir,
+            &AdmissionLimits::OPERATIONAL,
+            None,
+            Arc::new(PersistenceTestHooks::default()),
+        )
+        .unwrap();
+        let other_file = "replay-summary-other.bin";
+        for name in [&store.replay_file, other_file] {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(store.replay_dir.join(name))
+                .unwrap();
+            // A physical hole before each extent is legitimate; unindexed
+            // final bytes are abandoned append data, not a durable gap.
+            std::io::Write::write_all(
+                &mut file,
+                &vec![b'x'; usize::try_from(count * 8 + 4).unwrap()],
+            )
+            .unwrap();
+            file.sync_all().unwrap();
+        }
+        let transaction = store.connection.transaction().unwrap();
+        for name in [&store.replay_file, other_file] {
+            let id = RunId::new();
+            let metadata = insert_test_run(&transaction, id, "exited", 0);
+            for ordinal in 0..count {
+                transaction.execute(
+                    "INSERT INTO replay_chunks (run_id,start_byte,end_byte,data_file,data_offset,data_bytes)
+                     VALUES (?1,?2,?2+4,?3,?4,4)",
+                    params![id.to_string(), ordinal * 4, name, ordinal * 8 + 4],
+                ).unwrap();
+            }
+            transaction.execute(
+                "UPDATE runs SET durable_output_bytes=?2,replay_bytes=?2,metadata_bytes=?3 WHERE id=?1",
+                params![id.to_string(), count * 4, metadata],
+            ).unwrap();
+        }
+        transaction.commit().unwrap();
+        store
+    }
+
+    #[test]
+    fn startup_replay_summary_reuses_validated_geometry_without_scanning_extents() {
+        for count in [4, 4096] {
+            let temp = TempDir::new().unwrap();
+            let store = startup_replay_summary_fixture(&temp.path().join("state"), count);
+            let validated = super::validate_application_state_with_replay_files(
+                &store.connection,
+                &store.replay_dir,
+                &store.replay_file,
+            )
+            .unwrap();
+            assert_eq!(validated.referenced.len(), 2);
+            assert!(
+                validated
+                    .referenced
+                    .values()
+                    .all(|end| *end == u64::try_from(count * 8).unwrap())
+            );
+            let orphan = store.replay_dir.join("replay-unreferenced.bin");
+            fs::write(&orphan, b"unreferenced").unwrap();
+            let wal_before = file_len(&store.wal_path).unwrap();
+            let steps = Arc::new(AtomicU64::new(0));
+            let observed = Arc::clone(&steps);
+            store
+                .connection
+                .progress_handler(
+                    1,
+                    Some(move || {
+                        observed.fetch_add(1, Ordering::Relaxed);
+                        false
+                    }),
+                )
+                .unwrap();
+            assert!(store.normalize_validated_replay_files(validated).unwrap());
+            store
+                .connection
+                .progress_handler(0, None::<fn() -> bool>)
+                .unwrap();
+            let steps = steps.load(Ordering::Relaxed);
+            assert!(
+                steps < 128,
+                "cleanup must not scan {count} extents: {steps} VM steps"
+            );
+            assert_eq!(
+                file_len(&store.wal_path).unwrap(),
+                wal_before,
+                "cleanup publishes no SQL writes"
+            );
+            assert!(!orphan.exists());
+            for name in [&store.replay_file, "replay-summary-other.bin"] {
+                assert_eq!(
+                    file_len(&store.replay_dir.join(name)).unwrap(),
+                    u64::try_from(count * 8).unwrap()
+                );
+            }
+            super::validate_application_state(
+                &store.connection,
+                &store.replay_dir,
+                &store.replay_file,
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn startup_replay_summary_keeps_an_empty_active_generation() {
+        let temp = TempDir::new().unwrap();
+        let (store, _) = StateStore::open(
+            &temp.path().join("state"),
+            &AdmissionLimits::OPERATIONAL,
+            None,
+            Arc::new(PersistenceTestHooks::default()),
+        )
+        .unwrap();
+        let path = store.replay_dir.join(&store.replay_file);
+        fs::write(&path, b"uncommitted tail").unwrap();
+        let validated = super::validate_application_state_with_replay_files(
+            &store.connection,
+            &store.replay_dir,
+            &store.replay_file,
+        )
+        .unwrap();
+        assert!(validated.referenced.is_empty());
+        assert!(store.normalize_validated_replay_files(validated).unwrap());
+        assert_eq!(fs::read(&path).unwrap(), b"");
+    }
+
+    #[test]
+    fn startup_replay_summary_refuses_an_intervening_writer_without_truncation() {
+        let temp = TempDir::new().unwrap();
+        let store = startup_replay_summary_fixture(&temp.path().join("state"), 4);
+        let validated = super::validate_application_state_with_replay_files(
+            &store.connection,
+            &store.replay_dir,
+            &store.replay_file,
+        )
+        .unwrap();
+        let active = store.replay_dir.join(&store.replay_file);
+        let new_file = "replay-new-commit.bin";
+        let mut payload = OpenOptions::new().append(true).open(&active).unwrap();
+        std::io::Write::write_all(&mut payload, b"new!").unwrap();
+        payload.sync_all().unwrap();
+        let mut new_payload = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(store.replay_dir.join(new_file))
+            .unwrap();
+        std::io::Write::write_all(&mut new_payload, b"more").unwrap();
+        new_payload.sync_all().unwrap();
+        let mut writer = Connection::open(&store.database_path).unwrap();
+        let transaction = writer.transaction().unwrap();
+        let id = RunId::new();
+        let metadata = insert_test_run(&transaction, id, "exited", 0);
+        transaction.execute(
+            "INSERT INTO replay_chunks (run_id,start_byte,end_byte,data_file,data_offset,data_bytes)
+             VALUES (?1,0,4,?2,36,4),(?1,4,8,?3,0,4)",
+            params![id.to_string(), &store.replay_file, new_file],
+        ).unwrap();
+        transaction.execute(
+            "UPDATE runs SET durable_output_bytes=8,replay_bytes=8,metadata_bytes=?2 WHERE id=?1",
+            params![id.to_string(), metadata],
+        ).unwrap();
+        transaction.commit().unwrap();
+        let before = fs::read(&active).unwrap();
+        let error = store
+            .normalize_validated_replay_files(validated)
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("changed after startup replay validation")
+        );
+        assert_eq!(fs::read(&active).unwrap(), before);
+        assert_eq!(fs::read(store.replay_dir.join(new_file)).unwrap(), b"more");
+        assert!(store.connection.is_autocommit());
+        let validated = super::validate_application_state_with_replay_files(
+            &store.connection,
+            &store.replay_dir,
+            &store.replay_file,
+        )
+        .unwrap();
+        assert!(store.normalize_validated_replay_files(validated).unwrap());
+        assert_eq!(fs::read(&active).unwrap(), before);
+        assert_eq!(fs::read(store.replay_dir.join(new_file)).unwrap(), b"more");
+    }
+
+    #[test]
+    fn startup_replay_summary_does_not_clean_while_another_writer_owns_the_database() {
+        let temp = TempDir::new().unwrap();
+        let store = startup_replay_summary_fixture(&temp.path().join("state"), 4);
+        let validated = super::validate_application_state_with_replay_files(
+            &store.connection,
+            &store.replay_dir,
+            &store.replay_file,
+        )
+        .unwrap();
+        let writer = Connection::open(&store.database_path).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let before = fs::read(store.replay_dir.join(&store.replay_file)).unwrap();
+        assert!(store.normalize_validated_replay_files(validated).is_err());
+        assert_eq!(
+            fs::read(store.replay_dir.join(&store.replay_file)).unwrap(),
+            before
+        );
+        assert!(store.connection.is_autocommit());
+        writer.execute_batch("ROLLBACK").unwrap();
+    }
+
+    #[test]
+    fn startup_normalization_accepts_a_funded_wal_held_by_a_reader() {
+        let temp = TempDir::new().unwrap();
+        let state_dir = temp.path().join("state");
+        let hooks = Arc::new(PersistenceTestHooks::default());
+        let (mut store, _) = StateStore::open(
+            &state_dir,
+            &AdmissionLimits::OPERATIONAL,
+            None,
+            Arc::clone(&hooks),
+        )
+        .unwrap();
+        store.truncate_wal_to_zero().unwrap();
+        let id = RunId::new();
+        let transaction = store.connection.transaction().unwrap();
+        insert_test_run(&transaction, id, "running", 1);
+        transaction.commit().unwrap();
+        let original = raw_run_units(&state_dir);
+        let baseline = file_len(&store.wal_path).unwrap();
+        assert!(baseline > 0 && baseline <= WAL_CHECKPOINT_BYTES);
+
+        let reader = Connection::open(&store.database_path).unwrap();
+        reader.execute_batch("BEGIN").unwrap();
+        let count: i64 = reader
+            .query_row("SELECT count(*) FROM runs", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 1);
+        hooks.checkpoint_attempts.store(0, Ordering::Release);
+        mutex_lock(&hooks.startup_batch_wal_admissions).clear();
+        store.epoch = uuid::Uuid::new_v4().to_string();
+        store.normalize_startup().unwrap();
+        store.validate_operational_state().unwrap();
+        assert_eq!(hooks.checkpoint_attempts.load(Ordering::Acquire), 0);
+        let observations = mutex_lock(&hooks.startup_batch_wal_admissions);
+        assert_eq!(observations.len(), 2, "reconcile and epoch both commit");
+        assert_eq!(observations[0].0, baseline);
+        for &(before, charge, after) in observations.iter() {
+            assert!(before <= WAL_CHECKPOINT_BYTES);
+            assert!(charge <= WAL_CHECKPOINT_BYTES);
+            assert!(after.saturating_sub(before) <= charge);
+            assert!(after <= WAL_MAX_BYTES);
+        }
+        drop(observations);
+        reader.execute_batch("ROLLBACK").unwrap();
+        let after = raw_run_units(&state_dir);
+        assert_eq!(after.len(), 1);
+        assert_eq!((&after[0].0, &after[0].1), (&original[0].0, &original[0].1));
+        assert_eq!(after[0].2, "interrupted");
+        assert_eq!(after[0].3, None);
+    }
+
+    #[test]
+    fn startup_normalization_folds_only_above_its_wal_window() {
+        let temp = TempDir::new().unwrap();
+        let hooks = Arc::new(PersistenceTestHooks::default());
+        let (mut store, _) = StateStore::open(
+            &temp.path().join("state"),
+            &AdmissionLimits::OPERATIONAL,
+            None,
+            Arc::clone(&hooks),
+        )
+        .unwrap();
+        // An explicit smaller operator window exercises both sides without
+        // writing megabytes merely to reach the default checkpoint trigger.
+        let window = 64 * 1024;
+        store.admission_limits.resources.wal_checkpoint_bytes = window;
+        for over_window in [false, true] {
+            store.truncate_wal_to_zero().unwrap();
+            while file_len(&store.wal_path).unwrap() + PAGE_SIZE_BYTES + 24 <= window {
+                store
+                    .connection
+                    .execute(
+                        "UPDATE runtime_meta SET current_epoch = ?1 WHERE singleton=1",
+                        [uuid::Uuid::new_v4().to_string()],
+                    )
+                    .unwrap();
+            }
+            if over_window {
+                store
+                    .connection
+                    .execute(
+                        "UPDATE runtime_meta SET current_epoch = ?1 WHERE singleton=1",
+                        [uuid::Uuid::new_v4().to_string()],
+                    )
+                    .unwrap();
+            }
+            let baseline = file_len(&store.wal_path).unwrap();
+            assert_eq!(baseline > window, over_window);
+            hooks.checkpoint_attempts.store(0, Ordering::Release);
+            mutex_lock(&hooks.startup_batch_wal_admissions).clear();
+            assert!(matches!(
+                store
+                    .commit_startup_batch(StartupBatch::PublishEpoch)
+                    .unwrap(),
+                StartupBatchDisposition::Committed
+            ));
+            assert_eq!(
+                hooks.checkpoint_attempts.load(Ordering::Acquire) > 0,
+                over_window
+            );
+            let observations = mutex_lock(&hooks.startup_batch_wal_admissions);
+            assert_eq!(observations.len(), 1);
+            let (before, charge, after) = observations[0];
+            assert_eq!(before, if over_window { 0 } else { baseline });
+            assert!(charge <= window);
+            assert!(after.saturating_sub(before) <= charge);
+            assert!(after <= store.admission_limits.resources.wal_bytes());
+        }
+    }
+
+    #[test]
+    fn startup_normalization_reduces_only_after_a_proven_rollback() {
+        for rollback_available in [true, false] {
+            let temp = TempDir::new().unwrap();
+            let state_dir = temp.path().join("state");
+            let hooks = Arc::new(PersistenceTestHooks::default());
+            let (mut store, _) = StateStore::open(
+                &state_dir,
+                &AdmissionLimits::OPERATIONAL,
+                None,
+                Arc::clone(&hooks),
+            )
+            .unwrap();
+            let transaction = store.connection.transaction().unwrap();
+            for _ in 0..2 {
+                let id = RunId::new();
+                let metadata = insert_test_run(&transaction, id, "running", 0);
+                transaction
+                    .execute(
+                        "UPDATE runs SET metadata_bytes=?2 WHERE id=?1",
+                        params![id.to_string(), metadata],
+                    )
+                    .unwrap();
+            }
+            transaction.commit().unwrap();
+            let original = raw_run_units(&state_dir);
+            hooks
+                .force_startup_over_budget_once
+                .store(true, Ordering::Release);
+            hooks
+                .original_rollback_unavailable
+                .store(!rollback_available, Ordering::Release);
+            mutex_lock(&hooks.startup_batch_wal_admissions).clear();
+            let result = store.normalize_startup();
+            assert_eq!(result.is_ok(), rollback_available);
+            assert_eq!(
+                hooks.startup_over_budget_attempts.load(Ordering::Acquire),
+                1
+            );
+            if rollback_available {
+                assert_eq!(
+                    mutex_lock(&hooks.startup_batch_wal_admissions).len(),
+                    3,
+                    "reduced prefix, remaining prefix, and epoch each commit"
+                );
+                let recovered = raw_run_units(&state_dir);
+                assert_eq!(
+                    recovered
+                        .iter()
+                        .map(|row| (&row.0, &row.1))
+                        .collect::<Vec<_>>(),
+                    original
+                        .iter()
+                        .map(|row| (&row.0, &row.1))
+                        .collect::<Vec<_>>()
+                );
+                assert!(recovered.iter().all(|row| row.2 == "interrupted"));
+            } else {
+                assert!(
+                    !store.connection.is_autocommit(),
+                    "unresolved transaction must not retry"
+                );
+                assert!(mutex_lock(&hooks.startup_batch_wal_admissions).is_empty());
+                assert_eq!(
+                    raw_run_units(&state_dir),
+                    original,
+                    "unconfirmed work stays private"
+                );
+                hooks
+                    .original_rollback_unavailable
+                    .store(false, Ordering::Release);
+                store.rollback_original_transaction().unwrap();
+                assert_eq!(raw_run_units(&state_dir), original);
+            }
+        }
+    }
+
     #[test]
     fn startup_normalization_is_bounded_restartable_and_canonical() {
         let temp = TempDir::new().unwrap();
@@ -11495,7 +11976,7 @@ mod tests {
         assert!(
             mutex_lock(&hooks.startup_batch_wal_bytes)
                 .iter()
-                .all(|bytes| *bytes <= WAL_CHECKPOINT_BYTES)
+                .all(|bytes| *bytes <= WAL_MAX_BYTES)
         );
         let (persistence, recovered) = Persistence::open(&state_dir).unwrap();
         assert_eq!(recovered.len(), seeded.len());
@@ -11516,7 +11997,7 @@ mod tests {
             persistence
                 .startup_batch_wal_bytes()
                 .iter()
-                .all(|bytes| *bytes <= WAL_CHECKPOINT_BYTES)
+                .all(|bytes| *bytes <= WAL_MAX_BYTES)
         );
         persistence.assert_exclusive_owner();
     }

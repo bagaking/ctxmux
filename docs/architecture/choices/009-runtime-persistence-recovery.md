@@ -84,8 +84,13 @@ Schema-5 validation has no record-count format ceiling. A valid store that
 exceeds the selected operator policy reports resource pressure without evicting
 history to fit that policy. Startup normalization uses bounded,
 spill-disabled transactions to reconcile prior running rows. Each batch
-starts from a zero WAL, proves its cache-resident page charge before COMMIT,
-and may be resumed after interruption. A new schema stores its valid UUID as a
+folds only a WAL above the checkpoint window, records the remaining WAL as
+its admission baseline, and proves its cache-resident page charge before COMMIT.
+The WAL must remain at that baseline while staging; the charge fits the
+transaction window and baseline plus charge fits the total WAL budget. The
+post-COMMIT growth remains bounded by that charge, using the same proof as
+[exact replacement](013-retained-run-resource-governance.md#persistent-exact-replacement).
+Normalization may be resumed after interruption. A new schema stores its valid UUID as a
 bootstrap epoch immediately so an interrupted first open remains structurally
 reopenable; an existing store retains its previous epoch during normalization.
 In both cases the final startup transaction completes serving-epoch
@@ -97,6 +102,18 @@ version, failed integrity check, or invalid application invariant is a typed
 startup failure. Ctxmux performs no repair, reset, migration, or partial
 exposure; SQLite recovery writes allowed by its documented commit algorithm
 are not described as leaving bytes untouched.
+
+The first complete application validation also returns each replay generation's
+validated referenced end. Startup consumes that temporary summary before any
+durable coordinate mutation instead of scanning the same extents again for file
+cleanup. Before truncating abandoned tails or deleting unreferenced generations,
+the same SQLite connection obtains a write transaction and verifies that its
+data version still matches the version preceding validation. An intervening
+external commit refuses cleanup without changing the replay files; the write
+transaction prevents a new SQLite writer from invalidating the summary during
+cleanup. Maintenance after coordinate mutation collects its own current
+references. File safety checks and both complete application validations remain
+in force; no summary survives startup or serves as a durable cache.
 
 The persistence actor batches ordered output without adding a per-Run thread.
 Its bounded 1,024-command queue applies backpressure to the PTY reader instead
