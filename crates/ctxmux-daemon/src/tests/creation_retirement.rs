@@ -1,3 +1,4 @@
+use super::creation::creation_hook;
 use super::*;
 use ctxmux_protocol::{
     CreationRetirement, CreationRetirementObservation, RUNTIME_CAPABILITY_CREATION_RETIREMENT,
@@ -368,4 +369,260 @@ async fn concurrent_retirement_retries_commit_one_original_row_without_any_run()
         )
         .unwrap();
     assert_eq!(count, 1);
+}
+
+async fn retirement_gap_wait_for_admitted_requests(manager: &RunManager, expected: usize) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let active = mutex_lock(&manager.upgrade_requests.inner.state).active;
+            if active == expected {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the real public request gate exposes the overlapping admitted requests");
+}
+
+// These focused proofs exercise the already-shipped Native owner through the
+// public client. Barriers stop physical creation or its original persistence
+// actor; a missing list row is never substituted for exact cleanup authority.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retirement_gap_cleanup_transfer_without_registry_reservation_keeps_exact_key_unknown() {
+    let directory = tempfile::tempdir().unwrap();
+    let (persistence, recovered) = Persistence::open(directory.path().join("state")).unwrap();
+    let (hook, mut reached) = creation_hook(CreationHookPoint::AfterSpawnWithRunHold, true);
+    let manager = Arc::new(RunManager {
+        creation_hook: Some(Arc::clone(&hook)),
+        ..RunManager::persistent(persistence.clone(), recovered)
+    });
+    let server = InProcessServer::start(Arc::clone(&manager));
+    let original = key("transferred cleanup exact key");
+    persistence.fail_next_start_before_commit();
+    let client = server.client.clone();
+    let request_key = original.clone();
+    let start = tokio::spawn(async move {
+        client
+            .start_with_operation_key(long_running_spec(), request_key)
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(5), reached.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(hook.physical_spawn_count(), 1);
+    hook.release();
+    assert!(
+        start.await.unwrap().is_err(),
+        "the rejected child transfers to original cleanup ownership"
+    );
+    assert!(
+        matches!(
+            manager.registry.observe_creation(&original).unwrap(),
+            ctxmux_protocol::CreationObservation::NotRetained { .. }
+        ),
+        "this proof must reach cleanup after the original Registry reservation is gone"
+    );
+    assert_eq!(manager.unpublished_cleanups.unresolved_count(), 1);
+    assert_eq!(manager.unpublished_cleanups.owned_count(), 1);
+    let retirement = server.client.retire_creation(original.clone()).await;
+    assert!(
+        matches!(
+            retirement,
+            Err(ClientError::Protocol {
+                code: ErrorCode::BackendUnavailable,
+                ..
+            })
+        ),
+        "an exact transferred cleanup owner must refuse retirement even without a Registry reservation: {retirement:?}"
+    );
+    assert!(matches!(
+        server
+            .client
+            .observe_creation_retirement(original.clone())
+            .await
+            .unwrap()
+            .1,
+        CreationRetirementObservation::NotRetired { .. }
+    ));
+    assert_eq!(manager.unpublished_cleanups.unresolved_count(), 1);
+    assert_eq!(hook.physical_spawn_count(), 1);
+    hook.release_captured_runs();
+    assert!(
+        manager
+            .unpublished_cleanups
+            .wait_until(Instant::now() + Duration::from_secs(5))
+            .is_empty()
+    );
+    assert!(
+        matches!(server.client.retire_creation(original.clone()).await.unwrap().1,
+        CreationRetirement::Retired { operation_key } if operation_key == original)
+    );
+    assert!(manager.list_all().is_empty());
+    assert_eq!(
+        hook.physical_spawn_count(),
+        1,
+        "retirement never launches another child"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retirement_gap_start_first_spawn_barrier_preserves_the_original_retained_run() {
+    let directory = tempfile::tempdir().unwrap();
+    let (persistence, recovered) = Persistence::open(directory.path().join("state")).unwrap();
+    let (hook, mut reached) = creation_hook(CreationHookPoint::AfterSpawn, true);
+    let manager = Arc::new(RunManager {
+        creation_hook: Some(Arc::clone(&hook)),
+        ..RunManager::persistent(persistence, recovered)
+    });
+    let server = InProcessServer::start(Arc::clone(&manager));
+    let original = key("overlap start first");
+    let client = server.client.clone();
+    let start_key = original.clone();
+    let start = tokio::spawn(async move {
+        client
+            .start_with_operation_key(long_running_spec(), start_key)
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(5), reached.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        hook.physical_spawn_count(),
+        1,
+        "Start owns the key after an actual physical spawn"
+    );
+    let client = server.client.clone();
+    let retire_key = original.clone();
+    let retirement = tokio::spawn(async move { client.retire_creation(retire_key).await });
+    retirement_gap_wait_for_admitted_requests(&manager, 2).await;
+    let still_pending = !retirement.is_finished();
+    hook.release();
+    assert!(
+        still_pending,
+        "retirement cannot overtake the Start-held exact key stripe"
+    );
+    let run = start.await.unwrap().unwrap();
+    let retained = retirement.await.unwrap().unwrap().1;
+    assert!(
+        matches!(retained, CreationRetirement::Retained { operation_key, run: original_run }
+        if operation_key == original && original_run.id == run.id && original_run.pid == run.pid)
+    );
+    assert!(matches!(
+        server
+            .client
+            .observe_creation_retirement(original)
+            .await
+            .unwrap()
+            .1,
+        CreationRetirementObservation::NotRetired { .. }
+    ));
+    server
+        .client
+        .input(run.id, b"same-original-run\n".to_vec())
+        .await
+        .unwrap();
+    assert_eq!(server.client.status(run.id).await.unwrap().pid, run.pid);
+    assert_eq!(hook.physical_spawn_count(), 1);
+    server
+        .client
+        .stop(fresh_stop(&server.client, run.id).await)
+        .await
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retirement_gap_retire_first_actor_barrier_rejects_overlapping_start_before_spawn() {
+    let directory = tempfile::tempdir().unwrap();
+    let (persistence, recovered) = Persistence::open(directory.path().join("state")).unwrap();
+    let (hook, _) = creation_hook(CreationHookPoint::AfterSpawn, false);
+    let manager = Arc::new(RunManager {
+        creation_hook: Some(Arc::clone(&hook)),
+        ..RunManager::persistent(persistence.clone(), recovered)
+    });
+    let server = InProcessServer::start(Arc::clone(&manager));
+    let healthy = server.client.start(long_running_spec()).await.unwrap();
+    persistence.barrier().unwrap();
+    let (actor_reached, actor_release) = persistence.pause_next_append();
+    server
+        .client
+        .input(healthy.id, b"pause-original-actor\n".to_vec())
+        .await
+        .unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::task::spawn_blocking(move || actor_reached.recv().unwrap()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    retirement_gap_wait_for_admitted_requests(&manager, 0).await;
+    let original = key("overlap retire first");
+    let client = server.client.clone();
+    let retire_key = original.clone();
+    let retirement = tokio::spawn(async move { client.retire_creation(retire_key).await });
+    retirement_gap_wait_for_admitted_requests(&manager, 1).await;
+    // With the sole actor held at its real Append barrier, only this retirement
+    // can own this otherwise unused key. Observe that lock before issuing Start.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if tokio::time::timeout(
+                Duration::from_millis(25),
+                manager.registry.lock_creation(&original),
+            )
+            .await
+            .is_err()
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let client = server.client.clone();
+    let start_key = original.clone();
+    let start = tokio::spawn(async move {
+        client
+            .start_with_operation_key(
+                RunSpec {
+                    program: "/bin/true".to_owned(),
+                    ..long_running_spec()
+                },
+                start_key,
+            )
+            .await
+    });
+    retirement_gap_wait_for_admitted_requests(&manager, 2).await;
+    let still_pending = !start.is_finished();
+    actor_release.send(()).unwrap();
+    assert!(
+        still_pending,
+        "Start waits while retirement owns the exact key and original actor command"
+    );
+    assert!(matches!(retirement.await.unwrap().unwrap().1,
+        CreationRetirement::Retired { operation_key } if operation_key == original));
+    let rejected = start.await.unwrap().unwrap_err();
+    assert!(
+        matches!(rejected, ClientError::Protocol { code: ErrorCode::CreationRetired, creation_failure: Some(failure), .. }
+        if failure.operation_key == original && failure.disposition == CommandDisposition::NotApplied)
+    );
+    assert_eq!(
+        hook.physical_spawn_count(),
+        1,
+        "only the unrelated healthy Run was physically started"
+    );
+    assert_eq!(manager.list_all().len(), 1);
+    server
+        .client
+        .input(healthy.id, b"healthy-after-overlap\n".to_vec())
+        .await
+        .unwrap();
+    server
+        .client
+        .stop(fresh_stop(&server.client, healthy.id).await)
+        .await
+        .unwrap();
 }
