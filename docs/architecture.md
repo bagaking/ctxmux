@@ -502,8 +502,16 @@ of this contract. Any unavoidable pressure or unsupported recovery class is
 reported explicitly. Both fault scope and resource cost require two real Runs
 and public clients before a shared-owner change is qualified.
 
-Shared raw-history reclamation observes each candidate's attachment state and
-best-effort retained-byte count at most once per scan, then sorts those fixed keys.
+Shared raw-history reclamation indexes only Runs that currently retain hot
+output, including historical terminal Runs. Output ownership updates weak
+membership at the empty/nonempty boundary; first output, later output after
+complete eviction and recovered output all join the same index. Empty history
+and an earlier population peak do not add per-write scan work. The index does
+not own Run lifecycle, change replay allowances or discard durable history.
+
+Reclamation observes each candidate's attachment state and existing output
+facts at most once per scan, then sorts those fixed keys. Ranking does not
+acquire the terminal/output owner or notify its waiters.
 Unattached candidates precede attached ones, known larger byte counts precede
 smaller counts and busy/unknown counts, Run identity breaks ties, and the
 triggering Run is last. Reclamation rechecks the actual output owner and
