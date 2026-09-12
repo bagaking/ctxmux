@@ -5,7 +5,7 @@
 
 use std::{
     cmp::Reverse,
-    collections::HashMap,
+    collections::BTreeMap,
     sync::{
         Arc, Mutex, Weak,
         atomic::{AtomicU64, Ordering},
@@ -66,10 +66,10 @@ struct Inner {
     /// Sum of `retained_bytes` across every participating `OutputLog`. Mutated
     /// only by `OutputLog` accounting (add on push, sub on trim/drop).
     total: AtomicU64,
-    /// Weak handles to every participating Run. Pruned opportunistically. Never
-    /// strong: a strong ref would break collection's `strong_count == 1`
-    /// eligibility.
-    participants: Mutex<HashMap<RunId, Weak<dyn RetentionVictim + Send + Sync>>>,
+    /// Weak handles to nonempty output owners, independent of Run lifecycle.
+    /// Ordered storage visits current entries, not a historical hash capacity.
+    /// Strong handles would break collection's `strong_count == 1` eligibility.
+    participants: Mutex<BTreeMap<RunId, Weak<dyn RetentionVictim + Send + Sync>>>,
     /// Single-flight gate: a burst of over-budget pushes elects one reclaimer
     /// via `try_lock`; the rest return without contending on the scan.
     reclaiming: Mutex<()>,
@@ -124,7 +124,7 @@ impl RetentionBudget {
                 per_run_limit,
                 event_budget: crate::resources::ByteBudget::new(event_bytes),
                 total: AtomicU64::new(0),
-                participants: Mutex::new(HashMap::new()),
+                participants: Mutex::new(BTreeMap::new()),
                 reclaiming: Mutex::new(()),
             }),
         }
@@ -161,12 +161,25 @@ impl RetentionBudget {
             });
     }
 
-    /// Register one Run as an eviction participant. Stores a `Weak` handle and
-    /// opportunistically prunes handles whose Runs have dropped, so the
-    /// participant list stays proportional to live Runs without a sweeper.
-    pub(crate) fn register(&self, victim: &Arc<dyn RetentionVictim + Send + Sync>) {
+    /// Called under the output owner only when its payload crosses zero.
+    /// Reclaimers release this index before observing or trimming any owner.
+    pub(crate) fn set_nonempty(
+        &self,
+        id: RunId,
+        victim: &Weak<dyn RetentionVictim + Send + Sync>,
+        nonempty: bool,
+    ) {
         let mut participants = lock(&self.inner.participants);
-        participants.insert(victim.run_id(), Arc::downgrade(victim));
+        if nonempty {
+            participants.insert(id, victim.clone());
+        } else {
+            participants.remove(&id);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn register(&self, victim: &Arc<dyn RetentionVictim + Send + Sync>) {
+        self.set_nonempty(victim.run_id(), &Arc::downgrade(victim), true);
     }
 
     /// Bring `total` back to at or below `limit` by trimming oldest bytes from

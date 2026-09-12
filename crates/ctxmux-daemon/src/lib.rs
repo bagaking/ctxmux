@@ -4332,8 +4332,7 @@ impl RetentionVictim for Run {
     }
 
     fn retained_output_bytes(&self) -> Option<usize> {
-        self.try_owner(&self.output)
-            .map(|output| output.retained_bytes())
+        Some(self.output.snapshot().retained_bytes)
     }
 
     fn reclaimable_output_bytes(&self) -> usize {
@@ -5019,11 +5018,9 @@ impl Run {
         Self::register_retention(run)
     }
 
-    /// Register a freshly built Run with its daemon-wide retention budget and
-    /// return it. Every constructor funnels through this so no Run can retain
-    /// output without being an eviction participant. Registration stores only a
-    /// `Weak` handle (see `retention`), so it never immortalizes the Run or
-    /// disturbs collection's `strong_count == 1` eligibility.
+    /// Bind each output owner before publication. Its actual payload controls
+    /// weak reclamation membership, including recovery and later first output.
+    /// No strong index reference interferes with exact Run collection.
     fn register_retention(run: Arc<Self>) -> Arc<Self> {
         if let Some(durable) = run.lock_owner(&run.persistence).durable() {
             run.bind_durable_output_head(durable);
@@ -5036,7 +5033,7 @@ impl Run {
             }
         }
         let victim: Arc<dyn RetentionVictim + Send + Sync> = run.clone();
-        run.retention_budget.register(&victim);
+        run.lock_owner(&run.output).bind_retention(&victim);
         if let (Some(durable), Some(native)) =
             (run.lock_owner(&run.persistence).active(), &run.native_runs)
         {
@@ -7020,6 +7017,7 @@ struct OutputLog {
     terminal_fault: Option<ctxmux_protocol::NativeTerminalFault>,
     service: Option<native_service::NativeService>,
     facts: Option<Arc<Mutex<native_output::OutputFacts>>>,
+    participant: Option<(RunId, std::sync::Weak<dyn RetentionVictim + Send + Sync>)>,
 }
 
 impl OutputLog {
@@ -7031,9 +7029,28 @@ impl OutputLog {
         }
     }
 
+    fn bind_retention(&mut self, victim: &Arc<dyn RetentionVictim + Send + Sync>) {
+        let id = victim.run_id();
+        let weak = Arc::downgrade(victim);
+        self.budget
+            .set_nonempty(id, &weak, self.retained_bytes != 0);
+        self.participant = Some((id, weak));
+    }
+
     fn publish_facts(&self) {
         if let Some(facts) = &self.facts {
-            *mutex_lock(facts) = self.current_facts();
+            let was_empty = {
+                let mut facts = mutex_lock(facts);
+                let was_empty = facts.retained_bytes == 0;
+                *facts = self.current_facts();
+                was_empty
+            };
+            if was_empty != (self.retained_bytes == 0)
+                && let Some((id, victim)) = &self.participant
+            {
+                self.budget
+                    .set_nonempty(*id, victim, self.retained_bytes != 0);
+            }
         }
     }
 
@@ -7052,6 +7069,7 @@ impl OutputLog {
             terminal_fault: None,
             service: None,
             facts: None,
+            participant: None,
         }
     }
 
@@ -7070,6 +7088,7 @@ impl OutputLog {
             terminal_fault: None,
             service: None,
             facts: None,
+            participant: None,
         }
     }
 
@@ -7095,6 +7114,7 @@ impl OutputLog {
             terminal_fault: None,
             service: None,
             facts: None,
+            participant: None,
         }
     }
 
