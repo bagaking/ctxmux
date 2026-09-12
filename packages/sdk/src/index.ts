@@ -50,6 +50,7 @@ export {
   CtxmuxActivationReadinessError,
   CtxmuxActivationTargetError,
   RuntimeActivation,
+  RuntimeActivationPending,
   activateRuntime,
   connectOrActivate,
 } from "./activation.js";
@@ -58,6 +59,7 @@ export type {
   RuntimeActivationEnvironment,
   RuntimeActivationErrorCode,
   RuntimeActivationOptions,
+  RuntimeActivationWaitOptions,
   RuntimeResourceLimits,
   RuntimeActivationTargetKind,
   RuntimeActivationConflictReason,

@@ -1010,6 +1010,16 @@ path, or matching protocol version does not. This is activation provenance,
 not Run state, discovery, persistence, cross-user authentication, or a new wire
 generation. Without the flag daemon startup is unchanged.
 
+A caller's activation deadline bounds its observation, not the lifetime of the
+spawned owner. The SDK retains a still-live child and its original readiness
+observer when selection is unconfirmed, including malformed or mismatched
+receipts. Its typed error exposes the original pending activation: another
+bounded wait continues that observation without spawning a replacement, and
+only an explicit shutdown terminates that child. A pending handle grants no
+Run or Runtime capability. A terminal observer error remains an error; ordinary
+public discovery is a separate operation and cannot substitute for provenance.
+The observer and detached child do not keep the embedding process alive.
+
 Without `--state-dir`, Runs outlive CLI and SDK connections but not the daemon
 process, and `SIGHUP` is a logged no-op. With `--state-dir
 <dedicated-directory>`, one owner-only SQLite store recovers historical Run

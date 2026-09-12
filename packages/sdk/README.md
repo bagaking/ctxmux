@@ -187,6 +187,34 @@ symlink, stale replacement, or unrelated socket is never unlinked by the SDK.
 The helper owns only the child it started and has no credential, Electron,
 plugin-discovery, Provider, or remote-runtime policy.
 
+An activation deadline limits one wait. It never kills a still-live daemon.
+When a spawned owner's selection remains unconfirmed, the typed error's
+`pending` property exposes a `RuntimeActivationPending` handle with the original
+`childPid` and `socketPath`. Keep that handle and call `pending.wait({ timeoutMs })`
+to continue the same readiness observation; do not launch another daemon.
+Partial readiness records and late completion survive the first wait. Success
+still requires the original record and matching Hello. Malformed or mismatched
+records remain explicit errors, without terminating a possibly healthy owner.
+
+```ts
+try {
+  await activateRuntime(options);
+} catch (error) {
+  if (!(error instanceof CtxmuxActivationError) || !error.pending) throw error;
+  // Present the unconfirmed state while the original daemon continues.
+  const activation = await error.pending.wait({ timeoutMs: 30_000 });
+  await activation.client.ping();
+}
+```
+
+`pending.dispose()` leaves the daemon and observation alive and unreferenced;
+neither prevents the caller process from exiting. `pending.shutdown()` or
+`pending.dispose({ shutdown: true })` explicitly terminates only the child that
+this activation spawned. A failed readiness observation alone cannot prove
+socket ownership, so cleanup never unlinks an unproven socket. A launcher that
+has actually exited keeps the existing typed failure and concurrent-winner
+selection behavior. The wire protocol and CLI are unchanged.
+
 ### Resource configuration
 
 Omit `resourceLimits` for ordinary activation. Select `stateDir` when historical

@@ -32,6 +32,7 @@ import {
   activateRuntime,
   defineRun,
   type RuntimeActivation,
+  type RuntimeActivationPending,
 } from "../src/index.ts";
 
 const execFile = promisify(execFileCallback);
@@ -377,7 +378,126 @@ test(
 );
 
 test(
-  "timeout, crashed launchers, and readiness mismatch clean only owned startup",
+  "late partial readiness continues the same real owner across independent waits",
+  {
+    timeout: scaled(20_000),
+  },
+  async (context) => {
+    const directory = await temporaryDirectory(context, "ctxmux-pending-");
+    const socketPath = join(directory, "ctxmux.sock");
+    const marker = join(directory, "partial");
+    const release = join(directory, "release");
+    const proxyPid = join(directory, "proxy-pid");
+    const proxy = join(directory, "readiness-proxy.mjs");
+    await writeFile(
+      proxy,
+      `
+import { spawn } from "node:child_process";
+import { appendFileSync, existsSync, writeFileSync, writeSync } from "node:fs";
+appendFileSync(process.env.CTXMUX_PROXY_LAUNCHES, "launch\\n");
+writeFileSync(process.env.CTXMUX_PROXY_PID, String(process.pid));
+const child = spawn(process.env.CTXMUXD_REAL, process.argv.slice(2), {
+  stdio: ["ignore", "ignore", "inherit", "pipe"],
+});
+child.once("exit", (code) => process.exit(code ?? 1));
+let buffer = Buffer.alloc(0);
+child.stdio[3].on("data", (chunk) => {
+  buffer = Buffer.concat([buffer, chunk]);
+  if (!buffer.includes(10)) return;
+  const split = Math.floor(buffer.length / 2);
+  writeSync(3, buffer.subarray(0, split));
+  writeFileSync(process.env.CTXMUX_PROXY_MARKER, String(child.pid));
+  const timer = setInterval(() => {
+    if (!existsSync(process.env.CTXMUX_PROXY_RELEASE)) return;
+    clearInterval(timer);
+    writeSync(3, buffer.subarray(split));
+  }, 10);
+});
+`,
+    );
+    const script = await launcher(
+      directory,
+      "proxy.sh",
+      'exec "$CTXMUX_NODE" "$CTXMUX_PROXY" "$@"',
+    );
+    const launches = join(directory, "launches");
+    let pending: RuntimeActivationPending | undefined;
+    let unexpectedlySelected: RuntimeActivation | undefined;
+    let unexpectedlySelectedPid: number | undefined;
+    context.after(async () => {
+      await pending?.shutdown();
+      if (unexpectedlySelected?.spawned) await unexpectedlySelected.shutdown();
+      if (unexpectedlySelectedPid !== undefined)
+        killProcessGroup(unexpectedlySelectedPid);
+    });
+    await assert.rejects(
+      activateRuntime({
+        executable: fixtureBinary!,
+        socketPath,
+        timeoutMs: 500,
+        env: {
+          CTXMUX_FIXTURE_TMUX_SCRIPT: script,
+          CTXMUX_NODE: process.execPath,
+          CTXMUX_PROXY: proxy,
+          CTXMUXD_REAL: daemonBinary,
+          CTXMUX_PROXY_MARKER: marker,
+          CTXMUX_PROXY_RELEASE: release,
+          CTXMUX_PROXY_LAUNCHES: launches,
+          CTXMUX_PROXY_PID: proxyPid,
+        },
+      }).then(async (value) => {
+        unexpectedlySelected = value;
+        unexpectedlySelectedPid = Number(await readFile(proxyPid, "utf8"));
+        return value;
+      }),
+      (error: unknown) => {
+        if (!(error instanceof CtxmuxActivationReadinessError)) return false;
+        pending = error.pending;
+        return error.code === "readiness_timeout" && pending !== undefined;
+      },
+    );
+    await waitForCondition(() => exists(marker));
+    const nativePid = Number(await readFile(marker, "utf8"));
+    assert.equal(processIsRunning(nativePid), true);
+    const publicClient = new CtxmuxClient({ socketPath });
+    const original = await publicClient.runtimeInfo();
+    const run = await publicClient.start(
+      defineRun("/bin/sh", {
+        args: [
+          "-c",
+          "printf 'PENDING_READY\\n'; while IFS= read -r line; do printf 'OUT:%s\\n' \"$line\"; done",
+        ],
+      }),
+    );
+    const attachment = await publicClient.attach(run.id);
+    context.after(() => attachment.close());
+    await waitForOutput(attachment, "PENDING_READY");
+    const longWait = pending!.wait({ timeoutMs: scaled(5_000) });
+    await assert.rejects(
+      pending!.wait({ timeoutMs: 50 }),
+      (error: unknown) =>
+        error instanceof CtxmuxActivationReadinessError &&
+        error.pending === pending,
+    );
+    await attachment.input("during-pending\n");
+    await waitForOutput(attachment, "OUT:during-pending");
+    await writeFile(release, "continue");
+    const activation = await longWait;
+    assert.equal(activation.childPid, pending!.childPid);
+    assert.equal(
+      activation.runtime.daemonInstanceId,
+      original.daemonInstanceId,
+    );
+    assert.equal(await pending!.wait(), activation);
+    assert.equal(await readFile(launches, "utf8"), "launch\n");
+    assert.equal((await activation.client.status(run.id)).pid, run.pid);
+    await attachment.input("after-ready\n");
+    await waitForOutput(attachment, "OUT:after-ready");
+  },
+);
+
+test(
+  "unconfirmed live activation is preserved and only explicit shutdown cleans owned startup",
   // This test drives four launchers in sequence, and each one's budget must
   // clear worst-case spawn latency rather than race it. Those budgets sum to
   // more than the 25s the other tests use, so the outer timeout is raised to
@@ -418,6 +538,10 @@ sleep 30`,
     // The marker proves the deliberately non-ready launcher actually entered
     // its body; the original readiness and cleanup budgets remain unchanged.
     const pidWritten = waitForCondition(() => exists(pidFile));
+    let pending: RuntimeActivationPending | undefined;
+    context.after(async () => {
+      await pending?.shutdown();
+    });
     await assert.rejects(
       activateRuntime({
         executable: fixtureBinary,
@@ -428,12 +552,26 @@ sleep 30`,
           CTXMUX_ACTIVATION_PID_FILE: pidFile,
         },
       }),
-      (error: unknown) =>
-        error instanceof CtxmuxActivationReadinessError &&
-        error.code === "readiness_timeout",
+      (error: unknown) => {
+        if (!(error instanceof CtxmuxActivationReadinessError)) return false;
+        pending = error.pending;
+        return error.code === "readiness_timeout" && pending !== undefined;
+      },
     );
     await pidWritten;
     const timedOutPid = Number(await readFile(pidFile, "utf8"));
+    assert.equal(pending?.childPid, timedOutPid);
+    assert.equal(processIsRunning(timedOutPid), true);
+    await pending!.dispose();
+    assert.equal(pending!.disposed, true);
+    assert.equal(processIsRunning(timedOutPid), true);
+    await assert.rejects(
+      pending!.wait({ timeoutMs: 50 }),
+      (error: unknown) =>
+        error instanceof CtxmuxActivationReadinessError &&
+        error.pending === pending,
+    );
+    await pending!.shutdown();
     await waitForCondition(() => !processIsRunning(timedOutPid));
     assert.equal(await exists(timeoutSocket), false);
     await unrelated.client.ping();
@@ -490,15 +628,79 @@ exec "$CTXMUXD_REAL" --socket "$socket"`,
           CTXMUXD_REAL: daemonBinary,
         },
       }),
+      (error: unknown) => {
+        if (!(error instanceof CtxmuxActivationReadinessError)) return false;
+        pending = error.pending;
+        return (
+          error.code === "readiness_mismatch" &&
+          error.readinessKind === "mismatch" &&
+          error.readinessInstance === "00000000-0000-4000-8000-000000000000" &&
+          error.runtimeInstance !== undefined &&
+          pending !== undefined
+        );
+      },
+    );
+    await new CtxmuxClient({ socketPath: mismatchSocket }).ping();
+    await assert.rejects(
+      pending!.wait({ timeoutMs: scaled(1_000) }),
       (error: unknown) =>
         error instanceof CtxmuxActivationReadinessError &&
         error.code === "readiness_mismatch" &&
-        error.readinessKind === "mismatch" &&
-        error.readinessInstance === "00000000-0000-4000-8000-000000000000" &&
-        error.runtimeInstance !== undefined,
+        error.pending === pending,
     );
+    await pending!.shutdown();
+    await waitForCondition(() => !processIsRunning(pending!.childPid!));
     assert.equal(await exists(mismatchSocket), false);
     await unrelated.client.ping();
+  },
+);
+
+test(
+  "explicit pending shutdown cannot select a concurrent Runtime winner",
+  { timeout: scaled(15_000) },
+  async (context) => {
+    const directory = await temporaryDirectory(
+      context,
+      "ctxmux-pending-shutdown-",
+    );
+    const socketPath = join(directory, "ctxmux.sock");
+    const script = await launcher(directory, "pending.sh", "sleep 30");
+    let pending: RuntimeActivationPending | undefined;
+    let winner: RuntimeActivation | undefined;
+    context.after(async () => {
+      await pending?.shutdown();
+      await winner?.shutdown();
+    });
+    await assert.rejects(
+      activateRuntime({
+        executable: fixtureBinary!,
+        socketPath,
+        timeoutMs: 500,
+        env: { CTXMUX_FIXTURE_TMUX_SCRIPT: script },
+      }),
+      (error: unknown) => {
+        if (!(error instanceof CtxmuxActivationReadinessError)) return false;
+        pending = error.pending;
+        return error.code === "readiness_timeout" && pending !== undefined;
+      },
+    );
+    const continuation = pending!.wait({ timeoutMs: scaled(5_000) });
+    const rejection = assert.rejects(
+      continuation,
+      (error: unknown) =>
+        error instanceof CtxmuxActivationReadinessError &&
+        error.code === "readiness_closed" &&
+        error.pending === undefined,
+    );
+    winner = await activateRuntime({
+      executable: daemonBinary,
+      socketPath,
+      timeoutMs: scaled(5_000),
+    });
+    await pending!.shutdown();
+    await rejection;
+    await winner.client.ping();
+    assert.equal(processIsRunning(winner.childPid!), true);
   },
 );
 
@@ -597,6 +799,78 @@ test(
       elapsed < scaled(10_000),
       `crashed launcher with a corpse socket reported after ${Math.round(elapsed)}ms of a ${generousBudget}ms budget`,
     );
+  },
+);
+
+test(
+  "a pending observation does not keep its consumer alive or kill its delayed daemon",
+  { timeout: scaled(20_000) },
+  async (context) => {
+    const directory = await temporaryDirectory(context, "ctxmux-pending-exit-");
+    const socketPath = join(directory, "ctxmux.sock");
+    const release = join(directory, "release");
+    const script = await launcher(
+      directory,
+      "delayed.sh",
+      `
+while [ ! -f "$CTXMUX_PENDING_RELEASE" ]; do sleep 0.01; done
+exec "$CTXMUXD_REAL" "$@"`,
+    );
+    const sourcePath = join(repositoryRoot, "packages/sdk/src/index.ts");
+    const source = `
+import { activateRuntime, CtxmuxActivationError } from ${JSON.stringify(sourcePath)};
+try {
+  await activateRuntime({
+    executable: process.env.CTXMUX_FIXTURE_BIN,
+    socketPath: process.env.CTXMUX_PENDING_SOCKET, timeoutMs: 500,
+  });
+  throw new Error("unexpected readiness before release");
+} catch (error) {
+  if (!(error instanceof CtxmuxActivationError) || !error.pending) throw error;
+  console.log(JSON.stringify({ pid: error.pending.childPid }));
+  await error.pending.dispose();
+}`;
+    const result = await execFile(
+      process.execPath,
+      ["--import", "tsx", "--input-type=module", "--eval", source],
+      {
+        cwd: repositoryRoot,
+        timeout: scaled(5_000),
+        env: {
+          ...process.env,
+          CTXMUX_FIXTURE_BIN: fixtureBinary!,
+          CTXMUX_FIXTURE_TMUX_SCRIPT: script,
+          CTXMUX_PENDING_RELEASE: release,
+          CTXMUXD_REAL: daemonBinary,
+          CTXMUX_PENDING_SOCKET: socketPath,
+        },
+      },
+    );
+    const { pid } = JSON.parse(result.stdout.trim()) as { pid: number };
+    context.after(async () => {
+      killProcessGroup(pid);
+      await waitForCondition(() => !processIsRunning(pid));
+    });
+    assert.equal(processIsRunning(pid), true);
+    await writeFile(release, "continue");
+    const client = new CtxmuxClient({ socketPath });
+    await waitForCondition(async () => {
+      try {
+        await client.ping();
+        return true;
+      } catch {
+        return false;
+      }
+    });
+    const run = await client.start(
+      defineRun("/bin/sh", {
+        args: ["-c", "printf 'AFTER_OBSERVER_EXIT\\n'; sleep 30"],
+      }),
+    );
+    const attachment = await client.attach(run.id);
+    context.after(() => attachment.close());
+    await waitForOutput(attachment, "AFTER_OBSERVER_EXIT");
+    assert.equal(processIsRunning(pid), true);
   },
 );
 

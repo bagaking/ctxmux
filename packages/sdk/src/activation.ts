@@ -21,7 +21,7 @@ import type { RuntimeIdentity } from "./generated/RuntimeIdentity.js";
 import { CtxmuxInvalidFrameError, validateServerFrame } from "./validation.js";
 import { JsonLinesConnection, parseJsonFrame } from "./wire.js";
 
-/** Default budget for one local Runtime activation. */
+/** Default observation budget for one local Runtime activation wait. */
 export const DEFAULT_RUNTIME_ACTIVATION_TIMEOUT_MS = 30_000 as const;
 
 /** Bounded grace used to reap only a child spawned by this helper. */
@@ -178,10 +178,27 @@ export type RuntimeActivationConflictReason =
   | "protocol_mismatch"
   | "probe_timeout";
 
-/** Base error for one local Runtime activation transaction. */
+let attachPendingActivation: (
+  error: CtxmuxActivationError,
+  pending: RuntimeActivationPending,
+) => void;
+
+/** Base error for one local Runtime activation observation. */
 export class CtxmuxActivationError extends Error {
   public readonly code: RuntimeActivationErrorCode;
   public readonly socketPath: string;
+  #pending: RuntimeActivationPending | undefined;
+
+  /** The original spawned owner, when selection failed while it was live. */
+  public get pending(): RuntimeActivationPending | undefined {
+    return this.#pending;
+  }
+
+  static {
+    attachPendingActivation = (error, pending) => {
+      error.#pending = pending;
+    };
+  }
 
   public constructor(
     code: RuntimeActivationErrorCode,
@@ -345,6 +362,69 @@ export class CtxmuxActivationOwnershipError extends CtxmuxActivationError {
 export interface RuntimeActivationDisposeOptions {
   /** Explicitly terminate only the child proven to be spawned by this handle. */
   readonly shutdown?: boolean;
+}
+
+/** A new observation window for the same spawned owner. */
+export interface RuntimeActivationWaitOptions {
+  readonly deadline?: number | Date;
+  readonly timeoutMs?: number;
+}
+
+interface PendingActivationInternals {
+  readonly socketPath: string;
+  readonly childPid: number | undefined;
+  readonly observe: (deadline: Deadline) => Promise<RuntimeActivation>;
+  readonly shutdown: () => Promise<void>;
+}
+
+let createPendingActivation: (
+  values: PendingActivationInternals,
+) => RuntimeActivationPending;
+
+/** An unconfirmed activation, with no authority to operate a Runtime yet. */
+export class RuntimeActivationPending {
+  public readonly socketPath: string;
+  public readonly childPid: number | undefined;
+  readonly #observe: PendingActivationInternals["observe"];
+  readonly #shutdown: PendingActivationInternals["shutdown"];
+  #shutdownPromise: Promise<void> | undefined;
+  #disposed = false;
+
+  private constructor(values: PendingActivationInternals) {
+    this.socketPath = values.socketPath;
+    this.childPid = values.childPid;
+    this.#observe = values.observe;
+    this.#shutdown = values.shutdown;
+  }
+
+  static {
+    createPendingActivation = (values) => new RuntimeActivationPending(values);
+  }
+
+  /** Continue the original readiness observation without spawning a child. */
+  public wait(
+    options: RuntimeActivationWaitOptions = {},
+  ): Promise<RuntimeActivation> {
+    return this.#observe(
+      normalizeDeadline(options.deadline, options.timeoutMs),
+    );
+  }
+
+  public async shutdown(): Promise<void> {
+    this.#shutdownPromise ??= this.#shutdown();
+    await this.#shutdownPromise;
+  }
+
+  public async dispose(
+    options: RuntimeActivationDisposeOptions = {},
+  ): Promise<void> {
+    this.#disposed = true;
+    if (options.shutdown === true) await this.shutdown();
+  }
+
+  public get disposed(): boolean {
+    return this.#disposed;
+  }
 }
 
 interface Deadline {
@@ -564,91 +644,146 @@ export async function activateRuntime(
     );
   }
   const diagnostics = captureDiagnostics(child, normalized.child.stderr);
+  const readinessStream = child.stdio[3];
   let readyWasPublished = false;
   let ownedSocketIdentity: SocketIdentity | undefined;
-  try {
-    const readinessStream = child.stdio[3];
-    if (readinessStream === null || readinessStream === undefined) {
-      throw new CtxmuxActivationReadinessError(
-        normalized.socketPath,
-        "invalid",
-        "daemon launcher did not expose readiness fd 3",
-      );
-    }
-    const ready = await readReadyRecord(
-      child,
-      readinessStream,
-      normalized.socketPath,
-      normalized.deadline,
-    );
-    readyWasPublished = true;
-    const runtime = await awaitMatchingHello(
-      child,
-      normalized.socketPath,
-      ready,
-      normalized.deadline,
-    );
-    ownedSocketIdentity = await currentSocketIdentity(normalized.socketPath);
-    if (ownedSocketIdentity === undefined) {
-      throw new CtxmuxActivationReadinessError(
-        normalized.socketPath,
-        "mismatch",
-        "matching Hello succeeded but the socket target changed",
-        {
-          readinessInstance: ready.daemonInstance,
-          runtimeInstance: runtime.daemonInstanceId,
-        },
-      );
-    }
-    verifyCompatibility(runtime, normalized);
-    detachChild(child, readinessStream, diagnostics);
-    return activationFor(normalized, runtime, true, child, ownedSocketIdentity);
-  } catch (error) {
-    // A concurrent activator can win after this call's initial probe but before
-    // its child binds. A fresh public Hello is the only condition that converts
-    // that loss into reuse; no path is unlinked here.
-    let concurrentError: unknown;
-    if (!readyWasPublished && isEarlyLauncherFailure(error)) {
-      let winner: LiveTarget | undefined;
-      try {
-        winner = await probeConcurrentWinner(normalized);
-      } catch (winnerFailure) {
-        // Preserve a typed conflict/target decision, but still reap the child
-        // this transaction spawned before returning it to the caller.
-        concurrentError = winnerFailure;
-      }
-      if (winner !== undefined) {
-        await terminateOwnedChild(
-          child,
-          normalized.socketPath,
-          ownedSocketIdentity,
+  let activation: RuntimeActivation | undefined;
+  let shutdownRequested = false;
+  // One observer owns partial bytes and the terminal receipt across every wait.
+  // Caller deadlines never cancel it or decide the child's lifecycle.
+  const readyObservation =
+    readinessStream === null || readinessStream === undefined
+      ? Promise.reject<ReadyRecord>(
+          new CtxmuxActivationReadinessError(
+            normalized.socketPath,
+            "invalid",
+            "daemon launcher did not expose readiness fd 3",
+          ),
+        )
+      : readReadyRecord(child, readinessStream, normalized.socketPath).then(
+          (ready) => {
+            readyWasPublished = true;
+            return ready;
+          },
         );
-        return activationFor(
-          normalized,
-          winner.runtime,
-          false,
-          undefined,
-          winner.socketIdentity,
-        );
-      }
-    }
+  const waitForReady = retainReadyObservation(
+    readyObservation,
+    normalized.socketPath,
+  );
+  unrefChild(child, readinessStream, diagnostics);
 
-    const failure = activationFailure(
-      concurrentError ?? error,
-      normalized,
-      diagnostics.read(),
-    );
-    try {
+  const pending = createPendingActivation({
+    socketPath: normalized.socketPath,
+    childPid: child.pid,
+    observe,
+    shutdown: async () => {
+      shutdownRequested = true;
       await terminateOwnedChild(
         child,
         normalized.socketPath,
         ownedSocketIdentity,
       );
-    } catch (cleanupError) {
-      if (failure.cause === undefined) failure.cause = cleanupError;
+    },
+  });
+
+  async function observe(deadline: Deadline): Promise<RuntimeActivation> {
+    try {
+      if (shutdownRequested) {
+        throw new CtxmuxActivationReadinessError(
+          normalized.socketPath,
+          "closed",
+          "activation was explicitly shut down",
+        );
+      }
+      if (activation !== undefined) return activation;
+      const ready = await waitForReady(deadline);
+      const runtime = await awaitMatchingHello(
+        child,
+        normalized.socketPath,
+        ready,
+        deadline,
+      );
+      ownedSocketIdentity = await currentSocketIdentity(normalized.socketPath);
+      if (ownedSocketIdentity === undefined) {
+        throw new CtxmuxActivationReadinessError(
+          normalized.socketPath,
+          "mismatch",
+          "matching Hello succeeded but the socket target changed",
+          {
+            readinessInstance: ready.daemonInstance,
+            runtimeInstance: runtime.daemonInstanceId,
+          },
+        );
+      }
+      verifyCompatibility(runtime, normalized);
+      if (shutdownRequested) {
+        throw new CtxmuxActivationReadinessError(
+          normalized.socketPath,
+          "closed",
+          "activation was explicitly shut down",
+        );
+      }
+      if (readinessStream !== null && readinessStream !== undefined) {
+        detachChild(child, readinessStream, diagnostics);
+      }
+      activation ??= activationFor(
+        normalized,
+        runtime,
+        true,
+        child,
+        ownedSocketIdentity,
+      );
+      return activation;
+    } catch (error) {
+      // Only an observed launcher exit/spawn failure admits concurrent-winner
+      // selection. A missing readiness receipt from a live child is unknown.
+      let concurrentError: unknown;
+      if (
+        !shutdownRequested &&
+        !readyWasPublished &&
+        isEarlyLauncherFailure(error) &&
+        (error instanceof ChildSpawnError || childExit(child) !== undefined)
+      ) {
+        let winner: LiveTarget | undefined;
+        try {
+          winner = await probeConcurrentWinner({ ...normalized, deadline });
+        } catch (winnerFailure) {
+          concurrentError = winnerFailure;
+        }
+        if (winner !== undefined && !shutdownRequested) {
+          activation ??= activationFor(
+            normalized,
+            winner.runtime,
+            false,
+            undefined,
+            winner.socketIdentity,
+          );
+          return activation;
+        }
+      }
+      const failure = activationFailure(
+        shutdownRequested
+          ? new CtxmuxActivationReadinessError(
+              normalized.socketPath,
+              "closed",
+              "activation was explicitly shut down",
+            )
+          : (concurrentError ?? error),
+        normalized,
+        diagnostics.read(),
+      );
+      if (
+        !shutdownRequested &&
+        child.pid !== undefined &&
+        childExit(child) === undefined
+      ) {
+        attachPendingActivation(failure, pending);
+      }
+      throw failure;
     }
-    throw failure;
   }
+
+  return await observe(normalized.deadline);
 }
 
 /** Same operation named for its connect-or-activate transaction. */
@@ -1170,24 +1305,12 @@ async function readReadyRecord(
   child: ChildProcess,
   stream: NonNullable<ChildProcess["stdio"][number]>,
   socketPath: string,
-  deadline: Deadline,
 ): Promise<ReadyRecord> {
-  const remaining = deadline.remaining();
-  if (remaining <= 0) throw readinessTimeout(socketPath, "deadline elapsed");
-
   return await new Promise((resolve, reject) => {
     let content = Buffer.alloc(0);
     let settled = false;
     let readinessClosed = false;
-    const timer = setTimeout(
-      () =>
-        finish(
-          readinessTimeout(socketPath, "daemon did not publish readiness"),
-        ),
-      timerMs(remaining),
-    );
     const cleanup = (): void => {
-      clearTimeout(timer);
       stream.off("data", onData);
       stream.off("end", onClosed);
       stream.off("close", onClosed);
@@ -1299,6 +1422,46 @@ async function readReadyRecord(
     child.once("exit", onExit);
     child.once("close", onChildClose);
   });
+}
+
+function retainReadyObservation(
+  observation: Promise<ReadyRecord>,
+  socketPath: string,
+): (deadline: Deadline) => Promise<ReadyRecord> {
+  let result: ReadyRecord | Error | undefined;
+  const waiters = new Set<(value: ReadyRecord | Error) => void>();
+  const settle = (value: ReadyRecord | Error): void => {
+    result = value;
+    for (const waiter of waiters) waiter(value);
+    waiters.clear();
+  };
+  void observation.then(settle, (error: unknown) => settle(asError(error)));
+  return async (deadline) => {
+    if (deadline.remaining() <= 0)
+      throw readinessTimeout(socketPath, "deadline elapsed");
+    if (result instanceof Error) throw result;
+    if (result !== undefined) return result;
+    return await new Promise<ReadyRecord>((resolve, reject) => {
+      const finish = (value: ReadyRecord | Error): void => {
+        clearTimeout(timer);
+        waiters.delete(finish);
+        if (value instanceof Error) reject(value);
+        else resolve(value);
+      };
+      const timer = setTimeout(
+        () =>
+          finish(
+            readinessTimeout(
+              socketPath,
+              "daemon did not publish readiness; original activation retained",
+            ),
+          ),
+        timerMs(deadline.remaining()),
+      );
+      // Expired waits leave no reactions on an indefinitely pending promise.
+      waiters.add(finish);
+    });
+  };
 }
 
 function parseReadyRecord(value: unknown): ReadyRecord {
@@ -1695,14 +1858,24 @@ function detachChild(
   readinessStream: NonNullable<ChildProcess["stdio"][number]>,
   diagnostics: DiagnosticCapture,
 ): void {
+  unrefChild(child, readinessStream, diagnostics);
+  const stream = readinessStream as typeof readinessStream & {
+    destroy?: () => void;
+  };
+  stream.destroy?.();
+}
+
+function unrefChild(
+  child: ChildProcess,
+  readinessStream: ChildProcess["stdio"][number],
+  diagnostics: DiagnosticCapture,
+): void {
   diagnostics.unref();
   child.unref();
   const stream = readinessStream as typeof readinessStream & {
     unref?: () => void;
-    destroy?: () => void;
   };
-  stream.unref?.();
-  stream.destroy?.();
+  stream?.unref?.();
 }
 
 async function currentSocketIdentity(
