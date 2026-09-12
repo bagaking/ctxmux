@@ -73,6 +73,8 @@ struct Inner {
     /// Single-flight gate: a burst of over-budget pushes elects one reclaimer
     /// via `try_lock`; the rest return without contending on the scan.
     reclaiming: Mutex<()>,
+    #[cfg(test)]
+    ranked_candidates: AtomicU64,
 }
 
 impl RetentionBudget {
@@ -126,6 +128,8 @@ impl RetentionBudget {
                 total: AtomicU64::new(0),
                 participants: Mutex::new(BTreeMap::new()),
                 reclaiming: Mutex::new(()),
+                #[cfg(test)]
+                ranked_candidates: AtomicU64::new(0),
             }),
         }
     }
@@ -180,6 +184,16 @@ impl RetentionBudget {
     #[cfg(test)]
     pub(crate) fn register(&self, victim: &Arc<dyn RetentionVictim + Send + Sync>) {
         self.set_nonempty(victim.run_id(), &Arc::downgrade(victim), true);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn participant_count(&self) -> usize {
+        lock(&self.inner.participants).len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ranked_candidates(&self) -> u64 {
+        self.inner.ranked_candidates.load(Ordering::Relaxed)
     }
 
     /// Bring `total` back to at or below `limit` by trimming oldest bytes from
@@ -267,6 +281,8 @@ impl RetentionBudget {
         // protected byte fence below. None remains after known byte counts.
         // Unattached/largest first, deterministic RunId ties, triggering Run last.
         victims.sort_by_cached_key(|victim| {
+            #[cfg(test)]
+            self.inner.ranked_candidates.fetch_add(1, Ordering::Relaxed);
             let id = victim.run_id();
             (
                 id == except,

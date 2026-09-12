@@ -177,6 +177,101 @@ async fn recovered_creation_keys_resolve_before_current_fork_state_checks() {
     assert_eq!(client.list().await.expect("list recovered Runs").len(), 2);
 }
 
+// Small hot allowance forces real cache transitions without a large workload.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sparse_hot_replay_preserves_two_original_runs_and_cold_history() {
+    async fn committed(client: &Client, id: RunId, bytes: u64) {
+        timeout(Duration::from_secs(5), async {
+            loop {
+                if client.status(id).await.unwrap().durable_output_bytes == Some(bytes) {
+                    return;
+                }
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("original bytes commit");
+    }
+    async fn exact_replay(client: &Client, id: RunId, expected: &[u8]) {
+        let (view, snapshot) = client.attach(id, 0).await.unwrap();
+        assert_eq!(replay_bytes(&snapshot.replay.chunks), expected);
+        assert!(
+            !snapshot.replay.truncated,
+            "hot eviction cannot truncate durable history"
+        );
+        if snapshot.run.state.is_running() {
+            view.detach().await.unwrap();
+        }
+    }
+    let temp = TempDir::new().unwrap();
+    let state = temp.path().join("state");
+    let socket = temp.path().join("runtime.sock");
+    let policy = json!({"hot_output_bytes":1024});
+    let mut daemon = Daemon::start_with_policy(socket.clone(), &state, policy.clone()).await;
+    let first_client = daemon.client();
+    let second_client = daemon.client();
+    let first = first_client
+        .start(shell_spec(
+            "stty -echo -icanon min 1 -onlcr; printf ready; exec cat",
+        ))
+        .await
+        .unwrap();
+    let second = second_client
+        .start(shell_spec(
+            "stty -echo -icanon min 1 -onlcr; printf ready; exec cat",
+        ))
+        .await
+        .unwrap();
+    for id in [first.id, second.id] {
+        committed(&first_client, id, 5).await;
+    }
+    let mut expected_first = b"ready".to_vec();
+    expected_first.extend_from_slice(&vec![b'A'; 4096]);
+    let mut expected_second = b"ready".to_vec();
+    expected_second.extend_from_slice(&vec![b'B'; 4096]);
+    first_client
+        .input(first.id, vec![b'A'; 4096])
+        .await
+        .unwrap();
+    committed(&first_client, first.id, 4101).await;
+    second_client
+        .input(second.id, vec![b'B'; 4096])
+        .await
+        .unwrap();
+    committed(&second_client, second.id, 4101).await;
+    let rows = first_client.list().await.unwrap();
+    assert!(rows.iter().map(|r| r.retained_output_bytes).sum::<u64>() <= 1024);
+    assert_eq!(
+        rows.iter()
+            .find(|r| r.id == first.id)
+            .unwrap()
+            .retained_output_bytes,
+        0
+    );
+    exact_replay(&first_client, first.id, &expected_first).await;
+    exact_replay(&second_client, second.id, &expected_second).await;
+    first_client
+        .input(first.id, b"again".to_vec())
+        .await
+        .unwrap();
+    expected_first.extend_from_slice(b"again");
+    committed(&first_client, first.id, 4106).await;
+    exact_replay(&first_client, first.id, &expected_first).await;
+    for original in [&first, &second] {
+        let current = second_client.status(original.id).await.unwrap();
+        assert_eq!(current.pid, original.pid);
+        assert!(current.state.is_running());
+        second_client.stop_once(original.id).await.unwrap();
+        wait_terminal(&second_client, original.id).await;
+    }
+    daemon.kill_and_wait();
+    let recovered = Daemon::start_with_policy(socket, &state, policy).await;
+    let client = recovered.client();
+    assert_eq!(client.list().await.unwrap().len(), 2);
+    exact_replay(&client, first.id, &expected_first).await;
+    exact_replay(&client, second.id, &expected_second).await;
+}
+
 impl Daemon {
     async fn start(socket: PathBuf, state_dir: &Path) -> Self {
         Self::start_with_policy(socket, state_dir, json!({})).await

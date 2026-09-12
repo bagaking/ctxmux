@@ -8174,6 +8174,9 @@ fn write_lock<T>(lock: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
 use std::fmt;
 
 #[cfg(test)]
+mod hot_replay_tests;
+
+#[cfg(test)]
 mod tests {
     use std::{
         collections::{BTreeMap, BTreeSet},
