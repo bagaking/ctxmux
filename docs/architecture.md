@@ -858,6 +858,13 @@ attach, and Level A fork; input, resize, stop, and recovered Level B fork fail
 explicitly. The replacement daemon never opens, adopts, attaches to, or signals
 a PID from durable metadata.
 
+Bounded replay reads, including startup hot-tail loading and idempotent byte
+comparison, seek the exact Run's predecessor extent through the existing
+Run/start-byte index before traversing the requested range. A partial first
+extent remains included; unrelated retained prefixes do not enlarge that work.
+This range optimization does not skip either startup application validation or
+the complete replay-geometry checks.
+
 Durable identity, exact creation keys, immutable specs, lineage, terminal facts
 and the last confirmed byte head are correctness requirements. Resource policy
 must protect those facts and cold recovery, rather than obtaining an apparent

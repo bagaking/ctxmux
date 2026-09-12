@@ -9476,6 +9476,20 @@ fn load_replay_page(
     })
 }
 
+// The first overlapping extent may begin before `from`. Seek to its predecessor
+// through the existing Run/start index, then scan only the requested range.
+// `end_byte > from` alone is a residual filter and walks the entire old prefix.
+const REPLAY_RANGE_SQL: &str = "SELECT start_byte, end_byte, data_file, data_offset
+    FROM replay_chunks
+    WHERE run_id = ?1
+      AND start_byte >= COALESCE((
+        SELECT start_byte FROM replay_chunks
+        WHERE run_id = ?1 AND start_byte <= ?2
+        ORDER BY start_byte DESC LIMIT 1
+      ), ?2)
+      AND end_byte > ?2 AND start_byte < ?3
+    ORDER BY start_byte";
+
 fn load_replay_chunks_range(
     connection: &Connection,
     replay_dir: &Path,
@@ -9486,10 +9500,9 @@ fn load_replay_chunks_range(
     if from >= to {
         return Ok(Vec::new());
     }
-    let mut statement = connection.prepare(
-        "SELECT start_byte, end_byte, data_file, data_offset
-         FROM replay_chunks WHERE run_id = ?1 AND end_byte > ?2 AND start_byte < ?3 ORDER BY start_byte"
-    ).map_err(|error| PersistenceError::database_at(connection, error))?;
+    let mut statement = connection
+        .prepare(REPLAY_RANGE_SQL)
+        .map_err(|error| PersistenceError::database_at(connection, error))?;
     let mut rows = statement
         .query(params![
             id,
@@ -9704,11 +9717,7 @@ fn stored_range_matches_in(
     expected: &[u8],
 ) -> Result<bool, PersistenceError> {
     let mut statement = transaction
-        .prepare_cached(
-            "SELECT start_byte, end_byte, data_file, data_offset
-         FROM replay_chunks WHERE run_id = ?1 AND end_byte > ?2 AND start_byte < ?3
-         ORDER BY start_byte",
-        )
+        .prepare_cached(REPLAY_RANGE_SQL)
         .map_err(|error| PersistenceError::database_at(transaction, error))?;
     let mut rows = statement
         .query(params![id_text, start_byte, end_byte])
@@ -12945,6 +12954,244 @@ mod tests {
             .expect("measure external replay payload");
         assert!(replay_bytes >= payload.len() as u64);
         assert!(!persistence.is_failed());
+    }
+
+    fn replay_range_fixture(extents: usize) -> (TempDir, Connection, RunId, u64, Vec<u8>) {
+        use std::io::Write;
+
+        let directory = TempDir::new().unwrap();
+        let mut connection = test_connection();
+        let id = RunId::new();
+        let floor = 100_u64;
+        let bytes: Vec<u8> = (0..extents * 8)
+            .map(|index| b'a' + u8::try_from(index % 26).unwrap())
+            .collect();
+        let split = extents / 2;
+        let names = [
+            format!("replay-{}.bin", uuid::Uuid::new_v4()),
+            format!("replay-{}.bin", uuid::Uuid::new_v4()),
+            format!("replay-{}.bin", uuid::Uuid::new_v4()),
+        ];
+        for (name, payload) in
+            names
+                .iter()
+                .zip([&bytes[..split * 8], &bytes[split * 8..], b"zz".as_slice()])
+        {
+            OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(directory.path().join(name))
+                .unwrap()
+                .write_all(payload)
+                .unwrap();
+        }
+        let transaction = connection.transaction().unwrap();
+        insert_test_run(&transaction, id, "exited", 1);
+        {
+            let mut insert = transaction.prepare(
+                "INSERT INTO replay_chunks (run_id,start_byte,end_byte,data_file,data_offset,data_bytes)
+                 VALUES (?1,?2,?2+8,?3,?4,8)",
+            ).unwrap();
+            for index in 0..extents {
+                let (file, offset) = if index < split {
+                    (&names[0], index * 8)
+                } else {
+                    (&names[1], (index - split) * 8)
+                };
+                insert
+                    .execute(params![
+                        id.to_string(),
+                        i64::try_from(floor).unwrap() + i64::try_from(index * 8).unwrap(),
+                        file,
+                        i64::try_from(offset).unwrap(),
+                    ])
+                    .unwrap();
+            }
+        }
+        // A different Run has a closer start coordinate than the target's
+        // containing extent. Its coordinate must never select our seek anchor.
+        let other = RunId::new();
+        insert_test_run(&transaction, other, "exited", 1);
+        let other_start = floor + u64::try_from(bytes.len()).unwrap() - 14;
+        transaction.execute(
+            "INSERT INTO replay_chunks (run_id,start_byte,end_byte,data_file,data_offset,data_bytes)
+             VALUES (?1,?2,?2+2,?3,0,2)",
+            params![other.to_string(), i64::try_from(other_start).unwrap(), &names[2]],
+        ).unwrap();
+        transaction.commit().unwrap();
+        (directory, connection, id, floor, bytes)
+    }
+
+    #[test]
+    fn replay_range_preserves_partial_extents_clipped_prefix_and_file_changes() {
+        let (directory, connection, id, floor, bytes) = replay_range_fixture(6);
+        let head = floor + u64::try_from(bytes.len()).unwrap();
+        for (from, to) in [
+            (floor - 4, floor + 3),
+            (floor + 8, floor + 16),
+            (floor + 3, floor + 20),
+            (floor + 20, floor + 29),
+            (head - 13, head - 2),
+            (head, head + 1),
+            (head + 4, head + 8),
+            (floor, floor),
+        ] {
+            let chunks = super::load_replay_chunks_range(
+                &connection,
+                directory.path(),
+                &id.to_string(),
+                from,
+                to,
+            )
+            .unwrap();
+            let start = from.max(floor).min(head);
+            let end = to.max(floor).min(head);
+            let expected = &bytes
+                [usize::try_from(start - floor).unwrap()..usize::try_from(end - floor).unwrap()];
+            assert_eq!(
+                ctxmux_client::replay_bytes(&chunks),
+                expected,
+                "{from}..{to}"
+            );
+            if let Some(first) = chunks.first() {
+                assert_eq!(first.start_byte, start);
+                assert_eq!(chunks.last().unwrap().end_byte, end);
+            }
+            if from >= floor && to <= head && from < to {
+                assert!(
+                    super::stored_range_matches_in(
+                        &connection,
+                        directory.path(),
+                        &id.to_string(),
+                        i64::try_from(from).unwrap(),
+                        i64::try_from(to).unwrap(),
+                        expected,
+                    )
+                    .unwrap()
+                );
+                let mut changed = expected.to_vec();
+                changed[0] ^= 1;
+                assert!(
+                    !super::stored_range_matches_in(
+                        &connection,
+                        directory.path(),
+                        &id.to_string(),
+                        i64::try_from(from).unwrap(),
+                        i64::try_from(to).unwrap(),
+                        &changed,
+                    )
+                    .unwrap()
+                );
+            }
+        }
+        assert!(
+            !super::stored_range_matches_in(
+                &connection,
+                directory.path(),
+                &id.to_string(),
+                99,
+                103,
+                b"zabc",
+            )
+            .unwrap()
+        );
+        assert!(
+            super::load_replay_chunks_range(
+                &connection,
+                directory.path(),
+                &RunId::new().to_string(),
+                floor,
+                head,
+            )
+            .unwrap()
+            .is_empty()
+        );
+        connection
+            .execute(
+                "DELETE FROM replay_chunks WHERE run_id=?1 AND start_byte=?2",
+                params![id.to_string(), i64::try_from(floor + 24).unwrap()],
+            )
+            .unwrap();
+        assert!(
+            !super::stored_range_matches_in(
+                &connection,
+                directory.path(),
+                &id.to_string(),
+                120,
+                136,
+                &bytes[20..36],
+            )
+            .unwrap(),
+            "a missing extent cannot acknowledge already stored bytes"
+        );
+    }
+
+    #[test]
+    fn replay_range_query_work_does_not_scan_unrelated_retained_prefix() {
+        let mut previous = None;
+        for extents in [256, 32_768] {
+            let (directory, connection, id, floor, bytes) = replay_range_fixture(extents);
+            let steps = Arc::new(AtomicU64::new(0));
+            let observed = Arc::clone(&steps);
+            connection
+                .progress_handler(
+                    1,
+                    Some(move || {
+                        observed.fetch_add(1, Ordering::Relaxed);
+                        false
+                    }),
+                )
+                .unwrap();
+            let head = floor + u64::try_from(bytes.len()).unwrap();
+            let from = head - 13;
+            let to = head - 2;
+            let expected = &bytes[bytes.len() - 13..bytes.len() - 2];
+            let chunks = super::load_replay_chunks_range(
+                &connection,
+                directory.path(),
+                &id.to_string(),
+                from,
+                to,
+            )
+            .unwrap();
+            assert_eq!(ctxmux_client::replay_bytes(&chunks), expected);
+            let read_steps = steps.swap(0, Ordering::Relaxed);
+            assert!(
+                super::stored_range_matches_in(
+                    &connection,
+                    directory.path(),
+                    &id.to_string(),
+                    i64::try_from(from).unwrap(),
+                    i64::try_from(to).unwrap(),
+                    expected,
+                )
+                .unwrap()
+            );
+            let match_steps = steps.load(Ordering::Relaxed);
+            connection
+                .progress_handler(0, None::<fn() -> bool>)
+                .unwrap();
+            // This bounds SQLite work for the same three returned extents,
+            // not product history size or elapsed startup time. Restoring the
+            // prefix scan executes over 1,500 VM steps even in the small case.
+            assert!(
+                read_steps < 1_000,
+                "{extents}: replay read used {read_steps} VM steps"
+            );
+            assert!(
+                match_steps < 1_000,
+                "{extents}: byte comparison used {match_steps} VM steps"
+            );
+            if let Some((previous_read, previous_match)) = previous {
+                assert!(read_steps <= previous_read * 2);
+                assert!(match_steps <= previous_match * 2);
+            }
+            println!(
+                "replay range cost: extents={extents} read_steps={read_steps} match_steps={match_steps}"
+            );
+            previous = Some((read_steps, match_steps));
+        }
     }
 
     #[test]
