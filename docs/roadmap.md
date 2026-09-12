@@ -535,3 +535,15 @@ slow view beside a healthy client, exact replay on the original Runs, continued
 input/ACK and Ctrl+C, plus resize-only lag at an unchanged byte head. Its finite
 receipt contributes to final P0 sign-off; it does not close terminal fidelity,
 fleet resources, all recovery classes or downstream product-use acceptance.
+
+## Exact persistent creation retirement
+
+The optional retirement vertical gives clients one forward fence for an exact
+uncertain creation key, through Native, Rust, SDK and CLI. It preserves retained
+Runs and unpublished physical owners. Its original persistence actor owns
+explicit atomic domain activation, exact transaction reconciliation, byte/page
+admission and cold/healthy-exec preservation. Existing observation wire and
+failed/unpublished upgrade preflight stay unchanged. This capability does not
+claim historical not-applied, crash-time PTY adoption or repair of a stopped
+old persistence actor. The [public protocol](protocol.md#exact-persistent-creation-retirement)
+owns its full behavior and configured-domain boundary.

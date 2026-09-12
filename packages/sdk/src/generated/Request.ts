@@ -13,6 +13,8 @@ import type { TerminalSize } from "./TerminalSize.js";
  * Initial request sent after one successful connection handshake.
  */
 export type Request =
+  | { type: "retire_creation"; operation_key: CreateOperationKey }
+  | { type: "observe_creation_retirement"; operation_key: CreateOperationKey }
   | { type: "observe_creation"; operation_key: CreateOperationKey }
   | { type: "observe_foreground"; runId: RunId }
   | { type: "diagnostics" }

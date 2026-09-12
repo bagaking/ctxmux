@@ -231,3 +231,13 @@ history after cold restart, retains accepted write debt under storage pressure
 while preserving reads and healthy controls, and preserves live PTY control across a planned
 exec-in-place `SIGHUP` upgrade. Crash-time adoption and host-reboot process
 continuity remain unsupported.
+
+To permanently retire an uncertain creation key in its original persistent
+Runtime, use `ctxmux --socket <path> creation-retire <key>`. A retained result
+returns the original Run without stopping it; a retired result seals the key
+against future Start/Fork. After a lost response, use the separate read-only
+`creation-retirement <key>` command. Neither command activates a daemon. The
+optional SDK methods are `retireCreation(key)` and
+`observeCreationRetirement(key)`; memory-only endpoints report unsupported.
+See [the exact retirement contract](docs/protocol.md#exact-persistent-creation-retirement)
+for uncertainty, permanent storage cost and format activation.

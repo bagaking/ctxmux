@@ -21,6 +21,7 @@ const ERROR_CODES: ReadonlySet<ErrorCode> = new Set([
   "unsupported_capability",
   "target_changed",
   "creation_conflict",
+  "creation_retired",
   "input_operation_conflict",
   "stop_operation_conflict",
   "input_cursor_mismatch",
@@ -416,6 +417,37 @@ export function validateRunSpec(value: unknown, path = "$runSpec"): RunSpec {
 function response(value: unknown, path: string): void {
   const valueRecord = record(value, path);
   switch (discriminant(valueRecord, path)) {
+    case "creation_retirement":
+    case "creation_retirement_observation": {
+      const field =
+        valueRecord.type === "creation_retirement"
+          ? "retirement"
+          : "observation";
+      exactFields(valueRecord, path, ["type", field]);
+      const p = `${path}.${field}`,
+        result = record(valueRecord[field], p);
+      const outcome = result.outcome;
+      if (
+        outcome !== "retired" &&
+        outcome !== (field === "retirement" ? "retained" : "not_retired")
+      )
+        throw invalid(`${p}.outcome`, "a creation retirement outcome");
+      exactFields(
+        result,
+        p,
+        outcome === "retained"
+          ? ["outcome", "operation_key", "run"]
+          : ["outcome", "operation_key"],
+      );
+      const key = string(result.operation_key, `${p}.operation_key`);
+      if (
+        key.length === 0 ||
+        Buffer.byteLength(key) > MAX_CREATE_OPERATION_KEY_BYTES
+      )
+        throw invalid(`${p}.operation_key`, "a valid creation operation key");
+      if (outcome === "retained") runInfo(result.run, `${p}.run`);
+      return;
+    }
     case "creation_observation": {
       exactFields(valueRecord, path, ["type", "observation"]);
       const p = `${path}.observation`,

@@ -126,6 +126,7 @@ The initial availability record is:
 | `tmux.import`                              |        1 |      absent |
 | `services.persistent_state`                |   absent |           1 |
 | `services.creation_observation`            |        1 |           1 |
+| `services.creation_retirement`             |        — |           1 |
 | `services.planned_exec_upgrade_continuity` |   absent |           1 |
 
 An advertised endpoint capability does not promise that a particular Run,
@@ -428,6 +429,63 @@ request with a local/transport failure instead reports `{ "transport_error":
 string }`, supplying no daemon disposition. Failures exit nonzero and retain
 human-readable stderr. Argument/activation failures can occur before this
 request-result output. Without `--json`, ordinary CLI presentation is unchanged.
+
+### Exact persistent creation retirement
+
+The optional `services.creation_retirement: 1` capability is advertised only in
+persistent mode. `retire_creation { operation_key }` serializes with Start and
+Fork on that exact key. Its `creation_retirement { retirement }` response is:
+
+- `retained { operation_key, run }`: the original retained Run is returned, with
+  no Stop, signal, replacement, input or change to its existing capabilities;
+- `retired { operation_key }`: the original store has committed a permanent
+  fence. No later Start or Fork with that byte-exact key can launch a child.
+
+An unpublished reservation, collecting/removing Run or cleanup-owned physical
+child leaves retirement unavailable. Absence from retained history does not
+prove that the historical creation never happened. A retired result makes only
+the forward fence promise. Reusing a retired key returns `creation_retired`
+with the original key and `creation_failure.disposition = not_applied` for this
+new request, without claiming that an older request was never applied.
+
+`observe_creation_retirement { operation_key }` is a separate read-only request.
+Its `creation_retirement_observation { observation }` carries the exact key and
+`retired` or `not_retired`. It never creates a table or fence. An unresolved
+original transaction remains unavailable until its sole actor establishes
+exact Old or New. `not_retired` grants no permission to replay an unknown Start.
+Retirement is a retry-safe monotonic intent scoped to the original persistent
+Runtime identity and byte-exact key. A lost reply can be read through this
+separate observation. An explicitly continued original intent may also resend
+retirement: an existing fence returns its original row, retained Runs remain
+retained, unknown physical owners remain unavailable, and an unresolved COMMIT
+stays with its original actor witness. Exact Old permits the same intent to
+continue; it never authorizes replaying an unknown Start or Fork. A read itself
+never adopts or continues that intent. Callers retain the original Runtime
+identity and validate Hello on the dispatch connection before every attempt. Existing `services.creation_observation: 1` and
+its retained/not_retained wire remain unchanged.
+
+Rust `Client::retire_creation` / `observe_creation_retirement`, SDK
+`CtxmuxClient.retireCreation` / `observeCreationRetirement`, and CLI
+`creation-retire <key>` / `creation-retirement <key>` use that same public
+boundary. Each returns the Runtime identity from its dispatch connection and
+validates the echoed key. Both CLI leaves require an explicit socket and never
+activate a replacement Runtime. Memory-only endpoints explicitly reject the
+new operations without affecting their ordinary Run capabilities.
+
+The original SQLite actor initializes this optional domain only on the first
+explicit retirement, atomically committing application_id `0x43585231` (ASCII
+CXR1), the exact `creation_retirements` table/BINARY unique index and first fence.
+Zero marker with no domain objects is unconfigured. An enabled marker with
+missing, changed or invalid domain objects is corruption; it is never rebuilt.
+Core schema-6 rows and their read paths are unchanged. This is native creation
+of a new domain, not migration, dual storage, downgrade compatibility or repair
+of an old store. Images that do not understand the configured domain are not
+qualified replacement targets. The existing upgrade preflight remains intact.
+Fences have no TTL, LRU or automatic collection. Their UTF-8 key bytes consume
+the existing logical metadata allowance; actual SQLite pages, dirty writes,
+WAL and filesystem work pass the original admission proof. Cold restart and
+healthy planned exec preserve the same store, marker and fences. A capacity
+refusal preserves existing data and does not manufacture a retired receipt.
 
 ### Recoverable native Input
 

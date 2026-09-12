@@ -899,6 +899,7 @@ enum MaintenanceWitness {
     Runs(Vec<RunId>),
     ReplayChunk(i64),
     ActiveReplay,
+    CreationRetirement(CreateOperationKey),
 }
 
 impl MaintenanceWitness {
@@ -908,6 +909,14 @@ impl MaintenanceWitness {
     ) -> Result<Option<Vec<rusqlite::types::Value>>, PersistenceError> {
         use rusqlite::types::Value;
         let (sql, key) = match self {
+            Self::CreationRetirement(key) => {
+                let configured = validate_creation_retirement_domain(connection)?;
+                let retired = configured && creation_key_is_retired(connection, key)?;
+                return Ok(Some(vec![
+                    Value::Integer(i64::from(configured)),
+                    Value::Integer(i64::from(retired)),
+                ]));
+            }
             Self::Run(id) => (
                 "SELECT creation_key, state_kind, state_json, pid, durable_first_available_byte,
                  durable_output_bytes, replay_bytes, replay_truncated, metadata_bytes,
@@ -2001,6 +2010,37 @@ impl Persistence {
         *next = Some(hooks);
     }
 
+    /// The original actor owns both readback and the keyed mutation. Moving the
+    /// stripe into its command preserves serialization even if a caller leaves.
+    pub(crate) async fn creation_retirement(
+        &self,
+        operation_key: CreateOperationKey,
+        guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+    ) -> Result<bool, PersistenceError> {
+        let (reply, receive) = tokio::sync::oneshot::channel();
+        let mut command = Command::CreationRetirement {
+            lifecycle_permit: None,
+            operation_key,
+            guard,
+            reply,
+        };
+        loop {
+            let available = self.inner.lifecycle_space.notified();
+            tokio::pin!(available);
+            available.as_mut().enable();
+            match self.inner.try_send_lifecycle(command) {
+                Ok(()) => break,
+                Err(mpsc::TrySendError::Full(returned)) => command = returned,
+                Err(mpsc::TrySendError::Disconnected(_)) => {
+                    return Err(PersistenceError::ActorStopped);
+                }
+            }
+            available.await;
+        }
+        let _ = self.inner.sender.try_send(Command::LifecycleWake);
+        receive.await.unwrap_or(Err(PersistenceError::ActorStopped))
+    }
+
     pub(crate) fn prepare_start(
         &self,
         operation_key: &CreateOperationKey,
@@ -2583,6 +2623,12 @@ impl Drop for LifecyclePermit {
 }
 
 enum Command {
+    CreationRetirement {
+        lifecycle_permit: Option<LifecyclePermit>,
+        operation_key: CreateOperationKey,
+        guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+        reply: tokio::sync::oneshot::Sender<Result<bool, PersistenceError>>,
+    },
     #[cfg(test)]
     TestPrepareIdleCompaction {
         lifecycle_permit: Option<LifecyclePermit>,
@@ -2643,6 +2689,9 @@ impl Command {
     fn lifecycle_permit_mut(&mut self) -> &mut Option<LifecyclePermit> {
         match self {
             Self::StageStart(request) => &mut request.lifecycle_permit,
+            Self::CreationRetirement {
+                lifecycle_permit, ..
+            } => lifecycle_permit,
             Self::Finalize {
                 lifecycle_permit, ..
             }
@@ -3178,6 +3227,34 @@ fn actor_main(
                         .store(false, Ordering::Release);
                 }
                 let _ = reply.send(controlled_capacity_funding(&store, action));
+            }
+            Command::CreationRetirement {
+                lifecycle_permit: _lifecycle_permit,
+                operation_key,
+                guard,
+                reply,
+            } => {
+                let result = if guard.is_some() {
+                    if let Some(message) = mutex_lock(failure).clone() {
+                        Err(PersistenceError::RetainedFailure {
+                            message,
+                            detail: mutex_lock(storage_failure).clone(),
+                        })
+                    } else {
+                        store.retire_creation(&operation_key)
+                    }
+                } else {
+                    store.observe_creation_retirement(&operation_key)
+                };
+                if let Err(error) = &result
+                    && guard.is_some()
+                    && (error.requires_reconciliation()
+                        || matches!(error, PersistenceError::Corrupt(_)))
+                {
+                    remember_failure(failure, storage_failure, error);
+                }
+                let _ = reply.send(result);
+                drop(guard);
             }
             Command::ReadReplay {
                 lifecycle_permit: _lifecycle_permit,
@@ -5115,7 +5192,7 @@ impl StateStore {
 
     fn validate_recovery_policy(&self) -> Result<(), PersistenceError> {
         let (records, metadata, replay, per_run): (i64, i64, i64, i64) = self.connection.query_row(
-            "SELECT count(*), coalesce(sum(metadata_bytes), 0), coalesce(sum(replay_bytes), 0), coalesce(max(replay_bytes), 0) FROM runs", [],
+            "SELECT count(*), (SELECT metadata_bytes FROM temp.persistence_accounting WHERE singleton=1), coalesce(sum(replay_bytes), 0), coalesce(max(replay_bytes), 0) FROM runs", [],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         ).map_err(|error| PersistenceError::database_at(&self.connection, error))?;
         let mut resident_specs = 0_u64;
@@ -5510,7 +5587,7 @@ impl StateStore {
         let (records, metadata, running): (i64, i64, i64) = self
             .connection
             .query_row(
-                "SELECT count(*), coalesce(sum(metadata_bytes), 0),
+                "SELECT count(*), (SELECT metadata_bytes FROM temp.persistence_accounting WHERE singleton=1),
                         coalesce(sum(state_kind = 'running'), 0) FROM runs",
                 [],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
@@ -5535,6 +5612,80 @@ impl StateStore {
             ));
         }
         Ok(())
+    }
+
+    fn observe_creation_retirement(
+        &self,
+        key: &CreateOperationKey,
+    ) -> Result<bool, PersistenceError> {
+        self.require_committed_read()?;
+        self.validate_recovery_namespace()?;
+        if self.unresolved.as_ref().is_some_and(|pending| {
+            matches!(&pending.witness,
+            MaintenanceWitness::CreationRetirement(original) if original == key)
+        }) {
+            return Err(PersistenceError::Uncertain {
+                message: "original creation retirement has not reconciled".to_owned(),
+                error: Box::new(PersistenceError::Mutation(
+                    "retained original transaction witness".to_owned(),
+                )),
+            });
+        }
+        Ok(validate_creation_retirement_domain(&self.connection)?
+            && creation_key_is_retired(&self.connection, key)?)
+    }
+
+    fn retire_creation(&mut self, key: &CreateOperationKey) -> Result<bool, PersistenceError> {
+        if self.observe_creation_retirement(key)? {
+            return Ok(true);
+        }
+        let retained: bool = self
+            .connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM runs WHERE creation_key=?1 COLLATE BINARY)",
+                [key.as_str()],
+                |row| row.get(0),
+            )
+            .map_err(|error| PersistenceError::database_at(&self.connection, error))?;
+        if retained {
+            return Err(PersistenceError::Mutation(
+                "original durable creation still has an unpublished retained Run owner".to_owned(),
+            ));
+        }
+        self.prepare_storage_work(0)?;
+        let metadata: i64 = self
+            .connection
+            .query_row(
+                "SELECT metadata_bytes FROM temp.persistence_accounting WHERE singleton=1",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|error| PersistenceError::database_at(&self.connection, error))?;
+        if nonnegative_u64(metadata, "retained metadata")?.saturating_add(key.as_str().len() as u64)
+            > self.admission_limits.metadata_bytes
+        {
+            return Err(PersistenceError::ResourcePressure(
+                "creation retirement exceeds the original metadata byte budget".to_owned(),
+            ));
+        }
+        let committed = self.commit_maintenance_batch_with_admission(MaintenanceWitness::CreationRetirement(key.clone()), true, |connection| {
+            if !validate_creation_retirement_domain(connection)? {
+                connection.execute_batch(&format!("PRAGMA application_id={CREATION_RETIREMENT_APPLICATION_ID};
+                    CREATE TABLE creation_retirements (operation_key TEXT NOT NULL COLLATE BINARY);
+                    CREATE UNIQUE INDEX creation_retirements_key ON creation_retirements(operation_key COLLATE BINARY);"))
+                    .map_err(|error| PersistenceError::database_at(connection, error))?;
+                initialize_creation_retirement_accounting(connection)?;
+            }
+            connection.execute("INSERT INTO creation_retirements(operation_key) VALUES (?1)", [key.as_str()])
+                .map_err(|error| PersistenceError::database_at(connection, error))?;
+            Ok(true)
+        })?;
+        if !committed {
+            return Err(PersistenceError::ResourcePressure(
+                "creation retirement exceeds original WAL page admission".to_owned(),
+            ));
+        }
+        Ok(true)
     }
 
     fn drive_staged_start_with_shutdown(
@@ -6046,6 +6197,23 @@ impl StateStore {
         prepared: &PreparedPersistentStart,
         candidates: &[PersistentCandidate],
     ) -> Result<(), StageFailure> {
+        if validate_creation_retirement_domain(&self.connection).map_err(|error| StageFailure {
+            error,
+            fatal: true,
+            capacity: false,
+        })? && creation_key_is_retired(&self.connection, &prepared.operation_key).map_err(
+            |error| StageFailure {
+                error,
+                fatal: true,
+                capacity: false,
+            },
+        )? {
+            return Err(StageFailure {
+                error: PersistenceError::Mutation("creation key is permanently retired".to_owned()),
+                fatal: false,
+                capacity: false,
+            });
+        }
         self.validate_exact_candidates(prepared, candidates)?;
         self.validate_projected_capacity(prepared, candidates)?;
         self.apply_exact_replacement(prepared, candidates)
@@ -8343,7 +8511,74 @@ fn initialize_transaction_accounting(connection: &Connection) -> Result<(), Pers
                 replay_bytes=replay_bytes-OLD.replay_bytes+NEW.replay_bytes,
                 replay_runs=replay_runs-(OLD.replay_bytes>0)+(NEW.replay_bytes>0) WHERE singleton=1;
          END;"
-    ).map_err(|error| PersistenceError::database_at(connection, error))
+    ).map_err(|error| PersistenceError::database_at(connection, error))?;
+    if validate_creation_retirement_domain(connection)? {
+        initialize_creation_retirement_accounting(connection)?;
+    }
+    Ok(())
+}
+
+// ASCII CXR1 identifies this explicitly initialized optional domain. Zero is
+// the only unconfigured marker. It is not the core schema generation.
+const CREATION_RETIREMENT_APPLICATION_ID: i64 = 0x4358_5231;
+
+fn creation_key_is_retired(
+    connection: &Connection,
+    key: &CreateOperationKey,
+) -> Result<bool, PersistenceError> {
+    connection.query_row("SELECT EXISTS(SELECT 1 FROM creation_retirements WHERE operation_key=?1 COLLATE BINARY)",
+        [key.as_str()], |row| row.get(0)).map_err(|error| PersistenceError::database_at(connection, error))
+}
+
+fn validate_creation_retirement_domain(connection: &Connection) -> Result<bool, PersistenceError> {
+    let marker: i64 = connection
+        .pragma_query_value(None, "application_id", |row| row.get(0))
+        .map_err(|error| PersistenceError::database_at(connection, error))?;
+    let objects: Vec<(String, String)> = connection.prepare("SELECT type,name FROM sqlite_schema WHERE name IN ('creation_retirements','creation_retirements_key') ORDER BY type,name")
+        .and_then(|mut statement| statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?.collect()).map_err(|error| PersistenceError::database_at(connection, error))?;
+    if marker == 0 && objects.is_empty() {
+        return Ok(false);
+    }
+    if marker != CREATION_RETIREMENT_APPLICATION_ID
+        || objects
+            != vec![
+                ("index".to_owned(), "creation_retirements_key".to_owned()),
+                ("table".to_owned(), "creation_retirements".to_owned()),
+            ]
+    {
+        return Err(PersistenceError::Corrupt(
+            "creation retirement activation marker and exact domain objects disagree".to_owned(),
+        ));
+    }
+    let shape: Vec<(String, String, i64, Option<String>, i64, i64)> = connection.prepare("SELECT name,type,[notnull],dflt_value,pk,hidden FROM pragma_table_xinfo('creation_retirements') ORDER BY cid")
+        .and_then(|mut statement| statement.query_map([], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?)))?.collect()).map_err(|error| PersistenceError::database_at(connection, error))?;
+    if shape != vec![("operation_key".to_owned(), "TEXT".to_owned(), 1, None, 0, 0)] {
+        return Err(PersistenceError::Corrupt(
+            "creation retirement key must be an exact non-null ordinary TEXT column".to_owned(),
+        ));
+    }
+    let index: (i64, String, i64) = connection.query_row("SELECT [unique],origin,partial FROM pragma_index_list('creation_retirements') WHERE name='creation_retirements_key'", [], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?))).map_err(|error| PersistenceError::database_at(connection, error))?;
+    let columns: Vec<(String, i64, String)> = connection.prepare("SELECT name,[desc],coll FROM pragma_index_xinfo('creation_retirements_key') WHERE key=1 ORDER BY seqno")
+        .and_then(|mut statement| statement.query_map([], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)))?.collect()).map_err(|error| PersistenceError::database_at(connection, error))?;
+    if index != (1, "c".to_owned(), 0)
+        || columns != vec![("operation_key".to_owned(), 0, "BINARY".to_owned())]
+    {
+        return Err(PersistenceError::Corrupt(
+            "creation retirement key index must be explicit unique byte-exact ascending BINARY"
+                .to_owned(),
+        ));
+    }
+    Ok(true)
+}
+
+fn initialize_creation_retirement_accounting(
+    connection: &Connection,
+) -> Result<(), PersistenceError> {
+    connection.execute_batch("UPDATE temp.persistence_accounting SET metadata_bytes=metadata_bytes+(SELECT coalesce(sum(length(CAST(operation_key AS BLOB))),0) FROM main.creation_retirements) WHERE singleton=1;
+        CREATE TEMP TRIGGER persistence_retirement_insert AFTER INSERT ON main.creation_retirements BEGIN
+            UPDATE persistence_accounting SET metadata_bytes=metadata_bytes+length(CAST(NEW.operation_key AS BLOB)) WHERE singleton=1;
+        END;")
+        .map_err(|error| PersistenceError::database_at(connection, error))
 }
 
 fn create_schema(
@@ -8450,12 +8685,16 @@ fn validate_existing_schema(connection: &Connection) -> Result<RuntimeId, Persis
         .map_err(|error| PersistenceError::database_at(connection, error))?
         .collect::<Result<BTreeSet<_>, _>>()
         .map_err(|error| PersistenceError::database_at(connection, error))?;
-    let expected = BTreeSet::from([
+    let mut expected = BTreeSet::from([
         ("index".to_owned(), "runs_creation_key".to_owned()),
         ("table".to_owned(), "replay_chunks".to_owned()),
         ("table".to_owned(), "runs".to_owned()),
         ("table".to_owned(), "runtime_meta".to_owned()),
     ]);
+    if validate_creation_retirement_domain(connection)? {
+        expected.insert(("table".to_owned(), "creation_retirements".to_owned()));
+        expected.insert(("index".to_owned(), "creation_retirements_key".to_owned()));
+    }
     if actual != expected {
         return Err(PersistenceError::Corrupt(format!(
             "schema objects do not match version {SCHEMA_VERSION}: {actual:?}"
@@ -8627,6 +8866,29 @@ fn validate_application_state(
     replay_dir: &Path,
     active_replay_file: &str,
 ) -> Result<(), PersistenceError> {
+    if validate_creation_retirement_domain(connection)? {
+        let mut statement = connection
+            .prepare("SELECT operation_key FROM creation_retirements")
+            .map_err(|error| PersistenceError::database_at(connection, error))?;
+        let keys = statement
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|error| PersistenceError::database_at(connection, error))?;
+        for key in keys {
+            CreateOperationKey::new(
+                key.map_err(|error| PersistenceError::database_at(connection, error))?,
+            )
+            .map_err(|error| {
+                PersistenceError::Corrupt(format!("invalid retired creation key: {error}"))
+            })?;
+        }
+        let overlap: bool = connection.query_row("SELECT EXISTS(SELECT 1 FROM creation_retirements JOIN runs ON runs.creation_key=creation_retirements.operation_key COLLATE BINARY)", [], |row| row.get(0)).map_err(|error| PersistenceError::database_at(connection, error))?;
+        if overlap {
+            return Err(PersistenceError::Corrupt(
+                "a retired creation key also owns a retained Run".to_owned(),
+            ));
+        }
+    }
+
     let mut statement = connection
         .prepare(
             "SELECT id, creation_key, spec_json, lineage_json, state_kind, state_json, source_epoch, pid,
@@ -10666,6 +10928,169 @@ mod tests {
             ..ResourceLimits::DEFAULT
         };
         assert_eq!(AdmissionLimits::from(limits).run_records, 50_000);
+    }
+
+    #[test]
+    fn creation_retirement_activation_is_atomic_strict_and_capacity_accounted() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut store, _) = StateStore::open(
+            &directory.path().join("state"),
+            &AdmissionLimits::OPERATIONAL,
+            None,
+            Arc::new(PersistenceTestHooks::default()),
+        )
+        .unwrap();
+        let key = CreateOperationKey::new("exact retired key").unwrap();
+        assert!(!super::validate_creation_retirement_domain(&store.connection).unwrap());
+        assert!(!store.observe_creation_retirement(&key).unwrap());
+        assert!(
+            !super::validate_creation_retirement_domain(&store.connection).unwrap(),
+            "read-only observation never initializes the domain"
+        );
+        assert!(store.retire_creation(&key).unwrap());
+        assert!(super::validate_creation_retirement_domain(&store.connection).unwrap());
+        let charged: i64 = store
+            .connection
+            .query_row(
+                "SELECT metadata_bytes FROM temp.persistence_accounting WHERE singleton=1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(charged, i64::try_from(key.as_str().len()).unwrap());
+        assert!(store.retire_creation(&key).unwrap());
+        let repeated: i64 = store
+            .connection
+            .query_row(
+                "SELECT metadata_bytes FROM temp.persistence_accounting WHERE singleton=1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            charged, repeated,
+            "idempotent observation cannot double-charge an existing fence"
+        );
+        store
+            .connection
+            .execute_batch("DROP TABLE creation_retirements")
+            .unwrap();
+        assert!(
+            store.retire_creation(&key).is_err(),
+            "enabled missing data is never reinitialized"
+        );
+        assert!(super::validate_existing_schema(&store.connection).is_err());
+    }
+
+    #[test]
+    fn creation_retirement_rejects_integer_affinity_and_preserves_numeric_text_keys() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = directory.path().join("state");
+        let (mut store, _) = StateStore::open(
+            &state,
+            &AdmissionLimits::OPERATIONAL,
+            None,
+            Arc::new(PersistenceTestHooks::default()),
+        )
+        .unwrap();
+        let padded = CreateOperationKey::new("001").unwrap();
+        let plain = CreateOperationKey::new("1").unwrap();
+        assert!(store.retire_creation(&padded).unwrap());
+        assert!(!store.observe_creation_retirement(&plain).unwrap());
+        assert!(store.retire_creation(&plain).unwrap());
+        assert_eq!(
+            store
+                .connection
+                .query_row("SELECT count(*) FROM creation_retirements", [], |row| row
+                    .get::<_, i64>(
+                    0
+                ))
+                .unwrap(),
+            2
+        );
+        drop(store);
+        let (store, _) = StateStore::open(
+            &state,
+            &AdmissionLimits::OPERATIONAL,
+            None,
+            Arc::new(PersistenceTestHooks::default()),
+        )
+        .unwrap();
+        assert!(store.observe_creation_retirement(&padded).unwrap());
+        assert!(store.observe_creation_retirement(&plain).unwrap());
+        store.connection.execute_batch("DROP TABLE creation_retirements;
+            CREATE TABLE creation_retirements(operation_key INTEGER PRIMARY KEY NOT NULL COLLATE BINARY);
+            CREATE UNIQUE INDEX creation_retirements_key ON creation_retirements(operation_key COLLATE BINARY);").unwrap();
+        drop(store);
+        assert!(matches!(
+            StateStore::open(
+                &state,
+                &AdmissionLimits::OPERATIONAL,
+                None,
+                Arc::new(PersistenceTestHooks::default())
+            ),
+            Err(PersistenceError::Corrupt(_))
+        ));
+    }
+
+    #[test]
+    fn creation_retirement_physical_page_refusal_rolls_back_marker_table_and_first_fence() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut store, _) = StateStore::open(
+            &directory.path().join("state"),
+            &AdmissionLimits::OPERATIONAL,
+            None,
+            Arc::new(PersistenceTestHooks::default()),
+        )
+        .unwrap();
+        let pages: i64 = store
+            .connection
+            .pragma_query_value(None, "page_count", |row| row.get(0))
+            .unwrap();
+        store
+            .connection
+            .pragma_update(None, "max_page_count", pages)
+            .unwrap();
+        assert!(
+            store
+                .retire_creation(&CreateOperationKey::new("unfunded first fence").unwrap())
+                .is_err()
+        );
+        assert!(store.connection.is_autocommit());
+        assert!(!super::validate_creation_retirement_domain(&store.connection).unwrap());
+        let charged: i64 = store
+            .connection
+            .query_row(
+                "SELECT metadata_bytes FROM temp.persistence_accounting WHERE singleton=1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(charged, 0);
+    }
+
+    #[test]
+    fn creation_retirement_quota_refusal_keeps_domain_unconfigured() {
+        let directory = tempfile::tempdir().unwrap();
+        let limits = AdmissionLimits {
+            metadata_bytes: 1,
+            ..AdmissionLimits::OPERATIONAL
+        };
+        let (mut store, _) = StateStore::open(
+            &directory.path().join("state"),
+            &limits,
+            None,
+            Arc::new(PersistenceTestHooks::default()),
+        )
+        .unwrap();
+        let key = CreateOperationKey::new("larger than the configured logical metadata allowance")
+            .unwrap();
+        assert!(matches!(
+            store.retire_creation(&key),
+            Err(PersistenceError::ResourcePressure(_))
+        ));
+        assert!(!super::validate_creation_retirement_domain(&store.connection).unwrap());
+        assert!(!store.observe_creation_retirement(&key).unwrap());
     }
 
     #[test]

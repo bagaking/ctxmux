@@ -35,6 +35,8 @@ usage:
   ctxmux [--socket <path>] diagnostics
   ctxmux [--socket <path>] storage <run-id>
   ctxmux --socket <path> creation <key>
+  ctxmux --socket <path> creation-retire <key>
+  ctxmux --socket <path> creation-retirement <key>
   ctxmux [--socket <path>] start [--json] [--operation-key <key>] [--cwd <path>] [--cols <n>] [--rows <n>] -- <program> [args...]
   ctxmux [--socket <path>] tmux-list <tmux-socket>
   ctxmux [--socket <path>] tmux-import <tmux-socket> <pane-id>
@@ -92,6 +94,8 @@ async fn run() -> Result<(), String> {
             | "diagnostics"
             | "storage"
             | "creation"
+            | "creation-retire"
+            | "creation-retirement"
             | "start"
             | "tmux-list"
             | "tmux-import"
@@ -107,12 +111,14 @@ async fn run() -> Result<(), String> {
     ) {
         return Err(format!("unknown command {command:?}\n\n{}", usage()));
     }
-    if command == "creation" {
+    if matches!(
+        command.as_str(),
+        "creation" | "creation-retire" | "creation-retirement"
+    ) {
         if !explicit_socket {
-            return Err(
-                "creation requires an explicit --socket or CTXMUX_SOCKET; no daemon was started"
-                    .to_owned(),
-            );
+            return Err(format!(
+                "{command} requires an explicit --socket or CTXMUX_SOCKET; no daemon was started"
+            ));
         }
     } else {
         daemon::ensure_listening(&socket).await?;
@@ -173,6 +179,9 @@ async fn dispatch_command(
             ))?;
         }
         "creation" => creation(client, args).await?,
+        "creation-retire" | "creation-retirement" => {
+            creation_retirement(client, command, args).await?;
+        }
         "start" => start(client, args).await?,
         "tmux-list" => tmux_list(client, args).await?,
         "tmux-import" => tmux_import(client, args).await?,
@@ -228,6 +237,34 @@ fn take_socket(args: &mut Vec<OsString>) -> Result<PathBuf, String> {
         return Ok(PathBuf::from(value));
     }
     Ok(env::var_os("CTXMUX_SOCKET").map_or_else(daemon::default_socket_path, PathBuf::from))
+}
+
+async fn creation_retirement(
+    client: &Client,
+    command: &str,
+    mut args: Vec<OsString>,
+) -> Result<(), String> {
+    let key = CreateOperationKey::new(take_string(&mut args, "creation key")?)
+        .map_err(|error| error.to_string())?;
+    ensure_empty(&args)?;
+    let value = if command == "creation-retire" {
+        let (runtime, retirement) = client
+            .retire_creation(key)
+            .await
+            .map_err(|error| error.to_string())?;
+        serde_json::json!({ "runtime": runtime, "retirement": retirement })
+    } else {
+        let (runtime, observation) = client
+            .observe_creation_retirement(key)
+            .await
+            .map_err(|error| error.to_string())?;
+        serde_json::json!({ "runtime": runtime, "observation": observation })
+    };
+    print_stdout(format_args!(
+        "{}",
+        serde_json::to_string(&value).map_err(|error| error.to_string())?
+    ))?;
+    Ok(())
 }
 
 async fn creation(client: &Client, mut args: Vec<OsString>) -> Result<(), String> {

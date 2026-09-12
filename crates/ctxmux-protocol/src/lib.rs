@@ -48,6 +48,9 @@ pub const RUNTIME_CAPABILITY_STORAGE_OBSERVATION: &str = "services.storage_obser
 /// Read the current retained creation-key mapping without creating a Run.
 pub const RUNTIME_CAPABILITY_CREATION_OBSERVATION: &str = "services.creation_observation";
 
+/// Permanently fence an exact creation key in the original persistent store.
+pub const RUNTIME_CAPABILITY_CREATION_RETIREMENT: &str = "services.creation_retirement";
+
 /// Preserve live ownership across a validated planned exec-in-place upgrade.
 pub const RUNTIME_CAPABILITY_PLANNED_EXEC_UPGRADE_CONTINUITY: &str =
     "services.planned_exec_upgrade_continuity";
@@ -1587,6 +1590,10 @@ pub enum AttachmentView {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Request {
+    /// Seal one exact creation key, without stopping any retained Run.
+    RetireCreation { operation_key: CreateOperationKey },
+    /// Read an existing retirement fence without repeating retirement.
+    ObserveCreationRetirement { operation_key: CreateOperationKey },
     /// Read one exact caller-owned creation key without dispatching creation.
     ObserveCreation { operation_key: CreateOperationKey },
     /// Read only the foreground facts of one original Run.
@@ -1761,6 +1768,12 @@ pub enum ControlOutcome {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Response {
+    /// Original-owner result of sealing one exact creation key.
+    CreationRetirement { retirement: CreationRetirement },
+    /// Read-only observation of one exact durable creation fence.
+    CreationRetirementObservation {
+        observation: CreationRetirementObservation,
+    },
     /// One exact retained key mapping, not a negative creation receipt.
     CreationObservation { observation: CreationObservation },
     /// One-shot facts only; never Agent or continuous working-state truth.
@@ -1830,6 +1843,49 @@ impl CreationObservation {
             Self::Retained { operation_key, .. } | Self::NotRetained { operation_key } => {
                 operation_key
             }
+        }
+    }
+}
+
+/// Sealing never destroys or stops a retained Run and never judges past effects.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "outcome", rename_all = "snake_case", deny_unknown_fields)]
+pub enum CreationRetirement {
+    /// The original Run remains retained, with its existing capabilities.
+    Retained {
+        operation_key: CreateOperationKey,
+        run: Box<RunInfo>,
+    },
+    /// No future Start or Fork can apply this key in this persistent Runtime.
+    Retired { operation_key: CreateOperationKey },
+}
+
+impl CreationRetirement {
+    /// The exact caller-owned key of this result.
+    #[must_use]
+    pub fn operation_key(&self) -> &CreateOperationKey {
+        match self {
+            Self::Retained { operation_key, .. } | Self::Retired { operation_key } => operation_key,
+        }
+    }
+}
+
+/// A read never creates a fence. Absence gives no permission to repeat creation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "outcome", rename_all = "snake_case", deny_unknown_fields)]
+pub enum CreationRetirementObservation {
+    /// A committed fence prevents all future creation with this key.
+    Retired { operation_key: CreateOperationKey },
+    /// No fence is currently confirmed; past creation effects remain unknown.
+    NotRetired { operation_key: CreateOperationKey },
+}
+
+impl CreationRetirementObservation {
+    /// The exact caller-owned key whose fence was observed.
+    #[must_use]
+    pub fn operation_key(&self) -> &CreateOperationKey {
+        match self {
+            Self::Retired { operation_key } | Self::NotRetired { operation_key } => operation_key,
         }
     }
 }
@@ -2243,6 +2299,8 @@ pub enum ErrorCode {
     TargetChanged,
     /// A retained Run creation key names a different canonical request.
     CreationConflict,
+    /// The original persistent owner has permanently sealed this creation key.
+    CreationRetired,
     /// A retained per-Run Input key names a different canonical request.
     InputOperationConflict,
     /// A retained native Stop key or Run names another Stop operation.

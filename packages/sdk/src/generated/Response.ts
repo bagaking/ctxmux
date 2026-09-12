@@ -3,6 +3,8 @@ import type { AppliedInputRange } from "./AppliedInputRange.js";
 import type { ControlFailure } from "./ControlFailure.js";
 import type { ControlReceipt } from "./ControlReceipt.js";
 import type { CreationObservation } from "./CreationObservation.js";
+import type { CreationRetirement } from "./CreationRetirement.js";
+import type { CreationRetirementObservation } from "./CreationRetirementObservation.js";
 import type { DiagnosticsSnapshot } from "./DiagnosticsSnapshot.js";
 import type { RunForegroundObservation } from "./RunForegroundObservation.js";
 import type { RunId } from "./RunId.js";
@@ -15,6 +17,11 @@ import type { TmuxPaneInfo } from "./TmuxPaneInfo.js";
  * Result of one request or the control phase of one composite attachment.
  */
 export type Response =
+  | { type: "creation_retirement"; retirement: CreationRetirement }
+  | {
+      type: "creation_retirement_observation";
+      observation: CreationRetirementObservation;
+    }
   | { type: "creation_observation"; observation: CreationObservation }
   | { type: "foreground_observation"; observation: RunForegroundObservation }
   | { type: "diagnostics"; diagnostics: DiagnosticsSnapshot }

@@ -104,6 +104,7 @@ export {
   RUNTIME_CAPABILITY_FOREGROUND_OBSERVATION,
   RUNTIME_CAPABILITY_STORAGE_OBSERVATION,
   RUNTIME_CAPABILITY_CREATION_OBSERVATION,
+  RUNTIME_CAPABILITY_CREATION_RETIREMENT,
   RUNTIME_CAPABILITY_NATIVE_START,
   RUNTIME_CAPABILITY_PERSISTENT_STATE,
   RUNTIME_CAPABILITY_PLANNED_EXEC_UPGRADE_CONTINUITY,
@@ -120,6 +121,8 @@ export type { ControlFailure } from "./generated/ControlFailure.js";
 export type { ControlOutcome } from "./generated/ControlOutcome.js";
 export type { ControlReceipt } from "./generated/ControlReceipt.js";
 export type { CreateOperationKey } from "./generated/CreateOperationKey.js";
+export type { CreationRetirement } from "./generated/CreationRetirement.js";
+export type { CreationRetirementObservation } from "./generated/CreationRetirementObservation.js";
 export type { CreationObservation } from "./generated/CreationObservation.js";
 export type { DaemonInstanceId } from "./generated/DaemonInstanceId.js";
 export type { ErrorCode } from "./generated/ErrorCode.js";

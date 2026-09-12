@@ -29,6 +29,8 @@ import type { AttachedSnapshot } from "./generated/AttachedSnapshot.js";
 import type { AppliedInputRange } from "./generated/AppliedInputRange.js";
 import type { ClientFrame } from "./generated/ClientFrame.js";
 import type { CreateOperationKey } from "./generated/CreateOperationKey.js";
+import type { CreationRetirement } from "./generated/CreationRetirement.js";
+import type { CreationRetirementObservation } from "./generated/CreationRetirementObservation.js";
 import type { CreationObservation } from "./generated/CreationObservation.js";
 import type { DaemonInstanceId } from "./generated/DaemonInstanceId.js";
 import type { ForkPlan } from "./generated/ForkPlan.js";
@@ -43,6 +45,7 @@ import {
   RUNTIME_CAPABILITY_FOREGROUND_OBSERVATION,
   RUNTIME_CAPABILITY_STORAGE_OBSERVATION,
   RUNTIME_CAPABILITY_CREATION_OBSERVATION,
+  RUNTIME_CAPABILITY_CREATION_RETIREMENT,
 } from "./generated/constants.js";
 import type { Request } from "./generated/Request.js";
 import type { Response } from "./generated/Response.js";
@@ -461,6 +464,82 @@ export class CtxmuxClient {
         frame.response.observation.operation_key !== key
       ) {
         throw unexpected("exact creation observation", frame.type);
+      }
+      return { runtime, observation: frame.response.observation };
+    } finally {
+      wire.close();
+    }
+  }
+
+  /** Seal one exact key without stopping its retained Run. */
+  public async retireCreation(
+    operationKey: CreateOperationKey,
+    options: { readonly signal?: AbortSignal } = {},
+  ): Promise<{
+    readonly runtime: RuntimeIdentity;
+    readonly retirement: CreationRetirement;
+  }> {
+    const key = createOperationKey(operationKey);
+    const { wire, runtime } = await this.#connectForDispatch(options.signal);
+    try {
+      const advertised =
+        runtime.capabilities[RUNTIME_CAPABILITY_CREATION_RETIREMENT];
+      if ((advertised ?? 0) < 1)
+        throw new CtxmuxUnsupportedCapabilityError(
+          RUNTIME_CAPABILITY_CREATION_RETIREMENT,
+          1,
+          advertised,
+        );
+      await wire.send({
+        type: "request",
+        request: { type: "retire_creation", operation_key: key },
+      } satisfies ClientFrame);
+      const frame = serverFrame(await wire.receive());
+      if (frame.type === "error") throw protocolError(frame.error);
+      if (
+        frame.type !== "response" ||
+        frame.response.type !== "creation_retirement" ||
+        frame.response.retirement.operation_key !== key
+      ) {
+        throw unexpected("exact creation retirement", frame.type);
+      }
+      return { runtime, retirement: frame.response.retirement };
+    } finally {
+      wire.close();
+    }
+  }
+
+  /** Read the original fence; absence never authorizes replay. */
+  public async observeCreationRetirement(
+    operationKey: CreateOperationKey,
+    options: { readonly signal?: AbortSignal } = {},
+  ): Promise<{
+    readonly runtime: RuntimeIdentity;
+    readonly observation: CreationRetirementObservation;
+  }> {
+    const key = createOperationKey(operationKey);
+    const { wire, runtime } = await this.#connectForDispatch(options.signal);
+    try {
+      const advertised =
+        runtime.capabilities[RUNTIME_CAPABILITY_CREATION_RETIREMENT];
+      if ((advertised ?? 0) < 1)
+        throw new CtxmuxUnsupportedCapabilityError(
+          RUNTIME_CAPABILITY_CREATION_RETIREMENT,
+          1,
+          advertised,
+        );
+      await wire.send({
+        type: "request",
+        request: { type: "observe_creation_retirement", operation_key: key },
+      } satisfies ClientFrame);
+      const frame = serverFrame(await wire.receive());
+      if (frame.type === "error") throw protocolError(frame.error);
+      if (
+        frame.type !== "response" ||
+        frame.response.type !== "creation_retirement_observation" ||
+        frame.response.observation.operation_key !== key
+      ) {
+        throw unexpected("exact creation retirement", frame.type);
       }
       return { runtime, observation: frame.response.observation };
     } finally {

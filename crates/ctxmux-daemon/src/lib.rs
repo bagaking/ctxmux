@@ -2290,6 +2290,10 @@ impl RunManager {
             1,
         );
         if persistent {
+            capabilities.insert(
+                ctxmux_protocol::RUNTIME_CAPABILITY_CREATION_RETIREMENT.to_owned(),
+                1,
+            );
             capabilities.insert(RUNTIME_CAPABILITY_PERSISTENT_STATE.to_owned(), 1);
             capabilities.insert(
                 RUNTIME_CAPABILITY_PLANNED_EXEC_UPGRADE_CONTINUITY.to_owned(),
@@ -2532,6 +2536,58 @@ impl RunManager {
         })
     }
 
+    async fn retire_creation(
+        self: &Arc<Self>,
+        operation_key: CreateOperationKey,
+    ) -> Result<ctxmux_protocol::CreationRetirement, ProtocolError> {
+        let persistence = self.persistence.as_ref().ok_or_else(|| {
+            ProtocolError::new(
+                ErrorCode::UnsupportedCapability,
+                "creation retirement requires the original persistent Runtime",
+            )
+        })?;
+        operation_key
+            .validate()
+            .map_err(|error| ProtocolError::new(ErrorCode::InvalidRequest, error.to_string()))?;
+        let guard = self.registry.lock_creation(&operation_key).await;
+        match self.registry.observe_creation(&operation_key)? {
+            ctxmux_protocol::CreationObservation::Retained { run, .. } => {
+                return Ok(ctxmux_protocol::CreationRetirement::Retained { operation_key, run });
+            }
+            ctxmux_protocol::CreationObservation::NotRetained { .. } => {}
+        }
+        self.unpublished_cleanups.require_no_fence(&operation_key)?;
+        persistence
+            .creation_retirement(operation_key.clone(), Some(guard))
+            .await
+            .map_err(|error| persistence_protocol_error(&error))?;
+        Ok(ctxmux_protocol::CreationRetirement::Retired { operation_key })
+    }
+
+    async fn observe_creation_retirement(
+        &self,
+        operation_key: CreateOperationKey,
+    ) -> Result<ctxmux_protocol::CreationRetirementObservation, ProtocolError> {
+        let persistence = self.persistence.as_ref().ok_or_else(|| {
+            ProtocolError::new(
+                ErrorCode::UnsupportedCapability,
+                "creation retirement observation requires the original persistent Runtime",
+            )
+        })?;
+        operation_key
+            .validate()
+            .map_err(|error| ProtocolError::new(ErrorCode::InvalidRequest, error.to_string()))?;
+        let retired = persistence
+            .creation_retirement(operation_key.clone(), None)
+            .await
+            .map_err(|error| persistence_protocol_error(&error))?;
+        Ok(if retired {
+            ctxmux_protocol::CreationRetirementObservation::Retired { operation_key }
+        } else {
+            ctxmux_protocol::CreationRetirementObservation::NotRetired { operation_key }
+        })
+    }
+
     async fn create(
         self: &Arc<Self>,
         operation_key: CreateOperationKey,
@@ -2569,6 +2625,23 @@ impl RunManager {
         }
         self.unpublished_cleanups
             .resolve_fence(&operation_key, &request)?;
+        if let Some(persistence) = &self.persistence {
+            let retired = persistence
+                .creation_retirement(operation_key.clone(), None)
+                .await
+                .map_err(|error| persistence_protocol_error(&error))?;
+            if retired {
+                let mut error = ProtocolError::new(
+                    ErrorCode::CreationRetired,
+                    "the original persistent owner has permanently retired this creation key",
+                );
+                error.creation_failure = Some(ctxmux_protocol::CreationFailure {
+                    operation_key,
+                    disposition: ctxmux_protocol::CommandDisposition::NotApplied,
+                });
+                return Err(error);
+            }
+        }
         let authority = if let CreationRequest::Fork {
             parent,
             plan: ForkPlan::LevelB { .. },
@@ -7763,6 +7836,14 @@ async fn execute_request(
     foreground_bytes: &mut Option<crate::resources::BytePermit>,
 ) -> Result<Response, ProtocolError> {
     match request {
+        Request::RetireCreation { operation_key } => Ok(Response::CreationRetirement {
+            retirement: manager.retire_creation(operation_key).await?,
+        }),
+        Request::ObserveCreationRetirement { operation_key } => {
+            Ok(Response::CreationRetirementObservation {
+                observation: manager.observe_creation_retirement(operation_key).await?,
+            })
+        }
         Request::ObserveCreation { operation_key } => Ok(Response::CreationObservation {
             observation: manager.registry.observe_creation(&operation_key)?,
         }),
@@ -8150,6 +8231,7 @@ mod tests {
 
     mod creation;
     mod creation_recovery;
+    mod creation_retirement;
     mod owner_loss;
     mod persistence_reconciliation;
 

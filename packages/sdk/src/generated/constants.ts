@@ -27,4 +27,6 @@ export const RUNTIME_CAPABILITY_STORAGE_OBSERVATION =
   "services.storage_observation" as const;
 export const RUNTIME_CAPABILITY_CREATION_OBSERVATION =
   "services.creation_observation" as const;
+export const RUNTIME_CAPABILITY_CREATION_RETIREMENT =
+  "services.creation_retirement" as const;
 export const REMOTE_ENDPOINT_CONTRACT_VERSION = 1 as const;

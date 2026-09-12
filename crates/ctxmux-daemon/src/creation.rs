@@ -390,6 +390,27 @@ impl UnpublishedCleanupOwner {
         Ok(())
     }
 
+    /// Retirement cannot overtake an original unpublished physical owner.
+    pub(crate) fn require_no_fence(
+        &self,
+        operation_key: &CreateOperationKey,
+    ) -> Result<(), ProtocolError> {
+        let mut state = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        prune_reaped(&mut state);
+        sync_cleanup_stats(&self.qualification_stats, &state);
+        if state.entries.contains_key(operation_key) {
+            return Err(ProtocolError::new(
+                ErrorCode::BackendUnavailable,
+                "creation retirement is unknown while unpublished native owners remain active",
+            ));
+        }
+        Ok(())
+    }
+
     /// Reserve physical-overlap and rollback ownership after creation-flight
     /// admission but before a child or creation thread starts.
     pub(crate) fn reserve(
@@ -1820,7 +1841,7 @@ impl Drop for LiveResourcePermit {
 /// Incarnation-local fence for an original durable publication that lost its
 /// settlement owner, including a known COMMIT before Registry publication.
 /// Dropping this fence never restores candidates; only a later independent
-/// Runtime can recover the original committed SQLite state.
+/// Runtime can recover the original committed `SQLite` state.
 pub(crate) struct UnresolvedPublicationReservation {
     _state: Arc<RwLock<RegistryState>>,
     _ticket: PublicationTicket,

@@ -533,6 +533,82 @@ impl Client {
         }
     }
 
+    /// Seal an exact creation key in the original persistent Runtime.
+    /// # Errors
+    /// Returns unsupported, exact-key validation, transport or original-owner errors.
+    pub async fn retire_creation(
+        &self,
+        operation_key: CreateOperationKey,
+    ) -> Result<(RuntimeIdentity, ctxmux_protocol::CreationRetirement), ClientError> {
+        let (mut wire, runtime) = self.connect_for_dispatch().await?;
+        validate_runtime_capability_requirements(
+            &runtime,
+            &BTreeMap::from([(
+                ctxmux_protocol::RUNTIME_CAPABILITY_CREATION_RETIREMENT.to_owned(),
+                1,
+            )]),
+        )?;
+        send(
+            &mut wire,
+            &ClientFrame::Request {
+                request: Request::RetireCreation {
+                    operation_key: operation_key.clone(),
+                },
+            },
+        )
+        .await?;
+        match receive(&mut wire).await? {
+            ServerFrame::Response {
+                response: Response::CreationRetirement { retirement },
+            } if retirement.operation_key() == &operation_key => Ok((runtime, retirement)),
+            ServerFrame::Error { error } => Err(error.into()),
+            _ => Err(ClientError::UnexpectedFrame(
+                "expected exact creation retirement",
+            )),
+        }
+    }
+
+    /// Observe an existing fence without dispatching retirement or creation.
+    /// # Errors
+    /// Returns unsupported, transport, exact-key validation or store uncertainty.
+    pub async fn observe_creation_retirement(
+        &self,
+        operation_key: CreateOperationKey,
+    ) -> Result<
+        (
+            RuntimeIdentity,
+            ctxmux_protocol::CreationRetirementObservation,
+        ),
+        ClientError,
+    > {
+        let (mut wire, runtime) = self.connect_for_dispatch().await?;
+        validate_runtime_capability_requirements(
+            &runtime,
+            &BTreeMap::from([(
+                ctxmux_protocol::RUNTIME_CAPABILITY_CREATION_RETIREMENT.to_owned(),
+                1,
+            )]),
+        )?;
+        send(
+            &mut wire,
+            &ClientFrame::Request {
+                request: Request::ObserveCreationRetirement {
+                    operation_key: operation_key.clone(),
+                },
+            },
+        )
+        .await?;
+        match receive(&mut wire).await? {
+            ServerFrame::Response {
+                response: Response::CreationRetirementObservation { observation },
+            } if observation.operation_key() == &operation_key => Ok((runtime, observation)),
+            ServerFrame::Error { error } => Err(error.into()),
+            _ => Err(ClientError::UnexpectedFrame(
+                "expected exact creation retirement observation",
+            )),
+        }
+    }
+
     /// Return the identity of the currently reachable daemon incarnation.
     ///
     /// # Errors

@@ -16,6 +16,7 @@ export type ErrorCode =
   | "unsupported_capability"
   | "target_changed"
   | "creation_conflict"
+  | "creation_retired"
   | "input_operation_conflict"
   | "stop_operation_conflict"
   | "input_cursor_mismatch"
