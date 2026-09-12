@@ -3,6 +3,7 @@
 - Status: accepted and implemented
 - Scope: durability beyond one daemon lifetime
 - Resource-policy amendment: [019](019-resource-policy-and-honest-qualification.md) replaces population/format quotas and fixed byte ceilings with independent configured budgets; the durability boundaries below remain authoritative.
+- Live-fault recovery amendment: the [persistence owner contract](../../architecture.md#persistent-state-and-database-capacity) owns current error classification, exact transaction reconciliation and accepted-work retention; [recoverability and antifragility](../../architecture.md#recoverability-and-antifragility) owns the design requirements. This decision's cold-restart boundary does not limit recovery by the still-live original owner.
 
 ## Context
 
@@ -24,7 +25,7 @@ spill-disabled page-admitted transactions. Each committed extent is authoritativ
 a crash may leave both source and destination durably referenced, and recovery
 validates and resumes that state before serving.
 
-The accepted recovery class is historical Run recovery:
+The cold-restart recovery class established by this decision is historical Run recovery:
 
 - Durable metadata includes `RunId`, its byte-exact creation operation key,
   immutable `RunSpec`, lineage, lifecycle state, source daemon epoch, output
@@ -119,21 +120,15 @@ or torn WAL recovery therefore yields the previous or next complete unit, never
 a lifecycle/cursor/chunk hybrid. A start or fork that cannot reserve one new
 record within the configured record and metadata budgets rejects only that
 unpublished Run; because no row was written, the actor continues serving
-existing Runs and later admissible starts. A typed SQLite `DiskFull`, write-side
-SQLite I/O pressure, or external `StorageFull` from an output append or terminal
-finalize is the retryable storage condition: the single actor keeps that exact
-unit at the head of its ordered work, waits 50 ms,
-and tries again. Its bounded queue then backpressures the PTY reader and child
-rather than admitting an unbounded in-memory durability gap. Daemon shutdown
-cancels the wait. The actor does not retry generic I/O, corruption, replay
-conflict, file-budget, integrity, owner-invariant, or any other database error;
-those failures still latch the actor, freeze the durable cursor, and reject
-later mutations with a typed persistence error. A post-commit start check also
-latches the actor, but its reply carries the committed outcome so the daemon
-must publish that Run and key before returning the error; treating it as an
-uncommitted rollback would permit a second physical child. Already-owned live
-Runs may still be explicitly controlled so storage failure does not strand a
-child behind a false success.
+existing Runs and later admissible starts. Storage faults retain the original
+work and its confirmed durable cursor. Classification, bounded rechecks,
+funding, same-owner reconciliation and permanent-fault refusal follow the
+persistence owner contract linked above, rather than a separate retry-code
+allowlist in this decision. A failed post-commit check cannot turn a committed
+creation into an uncommitted rollback or authorize a second physical child.
+The original publication and outcome must settle at their owners. Existing
+live controls remain separate from durable mutation availability; a storage
+failure does not itself revoke the original child authority.
 
 Retention cursors and byte accounting are format invariants; the selected
 retention budgets are operator policy. The defaults are a 4 MiB per-Run disk
@@ -169,7 +164,9 @@ offsets rebase; neither lifetime output nor sparse-allocation fragmentation
 becomes a new capacity limit. Maintenance runs before append/finalize COMMIT,
 so safe storage-pressure retry cannot repeat an already committed lifecycle
 transition. An uncertain maintenance COMMIT retains every possibly referenced
-file and latches writes even if the underlying error resembles disk-full.
+file and fences dependent writes pending exact original-transaction
+reconciliation, even if the underlying error resembles disk-full. A successful
+probe alone does not resolve that outcome; use the owning recovery contract.
 A missing, shortened, overlapping, symlinked, or unreadable referenced segment
 still fails startup closed.
 
@@ -206,9 +203,10 @@ resource pressure, never corruption. Exact replacement leaves freed pages reusab
 inside the configured main-database ceiling instead of running an uncharged
 post-COMMIT incremental vacuum. A failure discovered before COMMIT rejects
 admission without publishing a Run. Once replacement and the new Run/key row
-commit, a physical-file postcheck failure is a committed error: it latches the
-actor, the daemon still publishes the committed Run/key mapping for retry
-convergence, and later mutations fail closed rather than widening the budget.
+commit, a physical-file postcheck failure retains the committed outcome and
+the original Run/key publication. The persistence owner contract governs
+subsequent reconciliation and mutation admission; no larger budget or repeated
+physical launch may substitute for settling that original work.
 
 Before SQLite open, existing database, WAL, SHM, lock, and replay-generation
 paths must be regular owner-matching files, never symlinks, with no group/other
@@ -318,10 +316,13 @@ Linux pidfds demonstrate stable identity within one boot but are neither portabl
   SQLite transactions plus synced payloads and generation directory entries
   own exact committed-coordinate recovery. High-cardinality, fragmented-row,
   mid-copy crash and uncertain-COMMIT fixtures cover this boundary.
-- Active: deterministic actor faults translate SQLite `DiskFull`, write-side
-  I/O pressure, or external `StorageFull`, retry the same append/finalize before
-  later mutation, and stop waiting on shutdown;
-  the replay-conflict fixture still latches the actor.
+- Active: deterministic actor faults cover storage pressure, removable path
+  failures, exact unknown-COMMIT reconciliation and permanent-fault refusal.
+  `persistence_recovery.rs::removable_replay_path_recovers_same_live_owner_and_cold_process`
+  verifies same-owner path restoration and later cold recovery; the
+  [case study](../case-study-persistence-failure-latch.md#current-implementation-boundary)
+  identifies the wider implemented fault families and qualification limits.
+  Replay conflicts remain explicit refusal, not permission for blind retry.
 - Active: the 4 MiB per-Run replay boundary, state lock, exact schema version,
   owner-only directory/sidecar modes, and symlink rejection are executable.
 - Qualification constants describe operating points, not format or fleet-size

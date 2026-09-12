@@ -39,6 +39,9 @@ let chat history, code comments, or a second planning file become product truth.
    [persistence owner contract](docs/architecture.md#persistent-state-and-database-capacity)
    defines retention, transaction outcomes and capacity refusal; Provider Session
    identity remains owned by embedding clients.
+   Persistence error-handling changes must also follow the owning
+   [recoverability and antifragility contract](docs/architecture.md#recoverability-and-antifragility)
+   for refusal scope, original-owner recovery and behavioral evidence.
 3. Clients use public protocol and SDK boundaries. A first-party client must
    not bypass the same API offered to external clients.
 4. ctxmux is a multiplexer, not an Agent Harness. It does not plan work,

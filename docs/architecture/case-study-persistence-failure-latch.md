@@ -160,6 +160,30 @@ path through same-owner recovery and the consuming service/creation operation.
 This is a gap between the stated recovery principle and its tested fault
 families, not evidence that SQLite transaction durability failed.
 
+## Why the contract and verification missed the failure
+
+At the incident revision `c997296`, `AGENTS.md` already required durable identity,
+real saved-state recovery, shared-owner fault containment and public lifecycle
+tests. However, decision 009 explicitly allowed errors outside its storage-pressure
+allowlist to latch the actor and reject later mutations. The implementation
+therefore followed a concrete failure disposition that did not supply a live
+recovery transition for a removable condition. The high-level recovery goal and
+that detailed contract were incomplete together; this was not merely a missing
+instruction to handle errors.
+
+Existing pressure and cold-restart proofs did not establish recovery after an
+unclassified open failure under the same live owner. Nor could a daemon-only
+proof establish that embedding clients could inspect and complete the original
+creation without replay. The corrective boundary is the owner lifecycle and its
+public consumers, with fault-family counterexamples, rather than more generic
+warnings to be defensive. Repository history establishes these contract and
+coverage gaps; no original agent reasoning trace was reviewed, so it does not
+establish an author's intent, carelessness or deliberate disregard of rules.
+
+The current decision 009 refers to the architecture's owning live-recovery
+contract instead of maintaining the obsolete retry allowlist and permanent-latch
+rule. The entry instructions link that contract directly for persistence changes.
+
 ## How the failure model evolved
 
 The history below comes from `git log -S`, `git log -L` over the classifier and
