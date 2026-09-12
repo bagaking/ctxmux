@@ -1039,7 +1039,13 @@ The incoming image reconstructs its build ID, `platform`, `arch`, and advertised
 capability record from the new image and active persistence mode; they are not
 handoff authority or attestation.
 
-Before extraction, the daemon's upgrade request gate is reversible. Requests
+Before extraction, the daemon's upgrade request gate is reversible.
+Before that gate closes, the original persistence owner validates retained
+history while the listener and live controls continue serving. A historical
+integrity failure refuses this upgrade with the original live owners intact,
+as specified by the [planned exec contract](architecture.md#planned-exec-in-place-upgrade).
+Incoming recovery still validates the complete store; this preflight does not
+promise rollback from a new failure after extraction. Requests
 already admitted retain their permit through owner completion and response
 write, while later attachment commands receive an explicit retryable
 `backend_unavailable` result with `not_applied`. Drain timeout, handoff-file

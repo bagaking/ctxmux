@@ -1041,32 +1041,58 @@ async fn drive_exec_upgrade(
 ) -> Result<Option<Result<(), UpgradeAbort>>, ServerError> {
     let upgrade_manager = Arc::clone(&manager);
     let upgrade_socket = socket_path.clone();
+    let upgrade_listener = Arc::clone(&listener);
     let cancellation = Arc::new(UpgradeCancellation::default());
     let worker_cancellation = Arc::clone(&cancellation);
     let mut upgrade = tokio::task::spawn_blocking(move || {
         perform_exec_upgrade(
             &upgrade_socket,
             &state_dir,
-            &listener,
+            &upgrade_listener,
             listener_identity,
             &upgrade_manager,
             &worker_cancellation,
             &upgrade_target,
         )
     });
-    // Storage retries stay user-cancellable while requests are quiesced.
-    // A timeout must not trade away committed output to make upgrade faster.
-    tokio::select! {
-        result = &mut upgrade => result.map(Some).map_err(|error|
-            ServerError::Shutdown { failures: error.to_string() }),
-        signal = tokio::signal::ctrl_c() => {
-            signal.map_err(|source| ServerError::io(&socket_path, source))?;
-            cancellation.cancel();
-            if let Some(durable) = &manager.persistence { durable.cancel_storage_waits(); }
-            let _ = upgrade.await;
-            manager.shutdown_owned_controls(TMUX_SHUTDOWN_TIMEOUT)?;
-            manager.qualification_stats.finish();
-            Ok(None)
+    // Full history preflight happens before request draining. Keep the same
+    // listener serving new clients; the existing request gate owns the later
+    // quiescence boundary. Storage waits remain user-cancellable throughout.
+    loop {
+        tokio::select! {
+            result = &mut upgrade => return result.map(Some).map_err(|error|
+                ServerError::Shutdown { failures: error.to_string() }),
+            signal = tokio::signal::ctrl_c() => {
+                signal.map_err(|source| ServerError::io(&socket_path, source))?;
+                cancellation.cancel();
+                if let Some(durable) = &manager.persistence { durable.cancel_storage_waits(); }
+                let _ = upgrade.await;
+                manager.shutdown_owned_controls(TMUX_SHUTDOWN_TIMEOUT)?;
+                manager.qualification_stats.finish();
+                return Ok(None);
+            }
+            accepted = listener.accept() => {
+                match accepted {
+                    Ok((stream, _)) => {
+                        let manager = Arc::clone(&manager);
+                        tokio::spawn(async move {
+                            if let Err(error) = handle_connection(stream, manager).await {
+                                let _ = crate::diagnostics::record(format_args!(
+                                    "ctxmuxd connection error: {error}"
+                                ));
+                            }
+                        });
+                    }
+                    Err(error) => {
+                        // Do not abandon an in-flight ownership transfer. Its
+                        // worker remains the sole owner of cancellation/exec.
+                        let _ = crate::diagnostics::record(format_args!(
+                            "ctxmuxd: accept during upgrade failed: {error}"
+                        ));
+                        tokio::time::sleep(ACCEPT_BACKOFF).await;
+                    }
+                }
+            }
         }
     }
 }
@@ -1127,6 +1153,20 @@ fn perform_exec_upgrade(
     }
     ensure_socket_identity(socket_path, listener_identity).map_err(UpgradeAbort::BeforeExtract)?;
     let (handoff_file, exe) = prepare_exec_upgrade(state_dir, upgrade_target)?;
+
+    manager
+        .persistence
+        .as_ref()
+        .expect("persistent upgrade")
+        .preflight_upgrade_history()
+        .map_err(|error| {
+            UpgradeAbort::BeforeExtract(ServerError::Shutdown {
+                failures: format!("retained history rejected upgrade: {error}"),
+            })
+        })?;
+    cancellation
+        .check()
+        .map_err(|failures| UpgradeAbort::BeforeExtract(ServerError::Shutdown { failures }))?;
 
     // Fence new request mutations and wait until every already-admitted request
     // has written its response. The fence is RAII-reversible until extraction,
@@ -10641,6 +10681,19 @@ mod tests {
             .block_on(async {
                 let (persistence, recovered) =
                     super::Persistence::open(directory.join("state")).unwrap();
+                if std::env::var_os("CTXMUX_TEST_UPGRADE_PREFLIGHT_HOLD").is_some() {
+                    super::initialize_diagnostics(super::ResourceLimits::default()).unwrap();
+                    let (reached, release) = persistence.pause_next_upgrade_preflight();
+                    let control = directory.clone();
+                    std::thread::spawn(move || {
+                        reached.recv().unwrap();
+                        fs::write(control.join("preflight-entered"), b"ready").unwrap();
+                        while !control.join("preflight-release").exists() {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        release.send(()).unwrap();
+                    });
+                }
                 let manager = Arc::new(RunManager::persistent(persistence, recovered));
                 let socket = directory.join("sock");
                 let listener = tokio::net::UnixListener::bind(&socket).unwrap();
@@ -10655,6 +10708,151 @@ mod tests {
                 .await
                 .unwrap();
             });
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one held real persistence-owner preflight proves public connections and two original PTYs remain available"
+    )]
+    async fn upgrade_history_preflight_keeps_new_clients_and_two_live_runs_serving() {
+        let temp = tempfile::tempdir().unwrap();
+        let log_path = temp.path().join("daemon.log");
+        let mut child = UpgradeTestChild(
+            Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tests::upgrade_storage_pressure_subprocess",
+                    "--nocapture",
+                ])
+                .env("CTXMUX_TEST_UPGRADE_PRESSURE_DIR", temp.path())
+                .env("CTXMUX_TEST_UPGRADE_PREFLIGHT_HOLD", "1")
+                .env(
+                    "CTXMUX_TEST_UPGRADE_TARGET",
+                    ctxmux_test_support::fixture_executable(),
+                )
+                .env(
+                    "CTXMUX_FIXTURE_HANDOFF_SCHEMA",
+                    super::handoff::HANDOFF_SCHEMA,
+                )
+                .stdout(Stdio::null())
+                .stderr(fs::File::create(&log_path).unwrap())
+                .spawn()
+                .unwrap(),
+        );
+        let first = Client::new(temp.path().join("sock"));
+        let second = Client::new(temp.path().join("sock"));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while first.ping().await.is_err() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|error| {
+            panic!(
+                "fixture did not start: {error}; {}",
+                fs::read_to_string(&log_path).unwrap()
+            )
+        });
+        let identity = first.runtime_info().await.unwrap();
+        let mut runs = Vec::new();
+        for client in [&first, &second] {
+            let run = client.start(long_running_spec()).await.unwrap();
+            let (attachment, _) = client.attach(run.id, 0).await.unwrap();
+            runs.push((run, attachment));
+        }
+        let historical = first
+            .start(RunSpec {
+                program: "/bin/sh".to_owned(),
+                args: vec!["-c".to_owned(), "exit 0".to_owned()],
+                ..long_running_spec()
+            })
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while first.status(historical.id).await.unwrap().state == RunState::Running {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let connection =
+            rusqlite::Connection::open(temp.path().join("state/state.sqlite3")).unwrap();
+        connection
+            .execute(
+                "UPDATE runs SET spec_json='{' WHERE id=?1",
+                [historical.id.to_string()],
+            )
+            .unwrap();
+        drop(connection);
+        let daemon_pid =
+            rustix::process::Pid::from_raw(i32::try_from(child.0.id()).unwrap()).unwrap();
+        rustix::process::kill_process(daemon_pid, rustix::process::Signal::HUP).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !temp.path().join("preflight-entered").exists() {
+                assert!(child.0.try_wait().unwrap().is_none());
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the real persistence actor enters held preflight");
+
+        // Both requests open a fresh public connection while the persistence
+        // owner is held. An old attachment also observes each actual PTY echo.
+        for (index, (run, attachment)) in runs.iter_mut().enumerate() {
+            let client = if index == 0 { &first } else { &second };
+            let bytes = format!("during-history-preflight-{index}\n").into_bytes();
+            tokio::time::timeout(Duration::from_secs(2), async {
+                client.ping().await.unwrap();
+                client.input(run.id, bytes.clone()).await.unwrap();
+                let mut observed = Vec::new();
+                loop {
+                    match attachment.next_event().await.unwrap().unwrap() {
+                        RunEvent::Output { chunk } => observed.extend(chunk.data),
+                        RunEvent::ServiceChanged { .. } => {}
+                        event => panic!("unexpected live event during preflight: {event:?}"),
+                    }
+                    if observed
+                        .windows(bytes.len() - 1)
+                        .any(|part| part == &bytes[..bytes.len() - 1])
+                    {
+                        break;
+                    }
+                }
+            })
+            .await
+            .expect("new client Input and old attachment output progress during preflight");
+            assert!(process_exists(run.pid.unwrap()));
+        }
+        fs::write(temp.path().join("preflight-release"), b"release").unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !fs::read_to_string(&log_path)
+                .unwrap()
+                .contains("retained history rejected upgrade")
+            {
+                assert!(child.0.try_wait().unwrap().is_none());
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            first.runtime_info().await.unwrap().daemon_instance_id,
+            identity.daemon_instance_id
+        );
+        for (run, _) in runs {
+            let status = first.status(run.id).await.unwrap();
+            assert_eq!(status.pid, run.pid);
+            assert_eq!(status.state, RunState::Running);
+        }
+        rustix::process::kill_process(daemon_pid, rustix::process::Signal::INT).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while child.0.try_wait().unwrap().is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

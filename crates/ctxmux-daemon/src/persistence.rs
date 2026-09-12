@@ -750,6 +750,7 @@ struct PersistenceTestHooks {
     cache_spill_restore_unavailable: AtomicBool,
     fail_next_start_before_commit: AtomicBool,
     finalize_barrier: Mutex<Option<FinalizeTestBarrier>>,
+    upgrade_preflight_barrier: Mutex<Option<FinalizeTestBarrier>>,
     maintenance_turn_barrier: Mutex<Option<FinalizeTestBarrier>>,
     /// Stalls the actor inside an append so a test can hold it there while the
     /// queue fills, standing in for a slow fsync.
@@ -1806,6 +1807,17 @@ impl Persistence {
         self.inner.state_lock.as_raw_fd()
     }
 
+    /// Check retained history before the original live owners are relinquished.
+    /// A read-only failure rejects this upgrade, not the serving incarnation.
+    pub(crate) fn preflight_upgrade_history(&self) -> Result<(), PersistenceError> {
+        let (reply, result) = mpsc::sync_channel(0);
+        self.inner
+            .sender
+            .send(Command::PreflightUpgradeHistory { reply })
+            .map_err(|_| PersistenceError::ActorStopped)?;
+        result.recv().map_err(|_| PersistenceError::ActorStopped)?
+    }
+
     /// Drive a synchronous durable-commit barrier: block until every Append
     /// enqueued before this call has been committed. FIFO ordering guarantees
     /// that when the reply returns, the persisted cursor covers all prior
@@ -2323,6 +2335,25 @@ impl Persistence {
     }
 
     #[cfg(test)]
+    pub(crate) fn pause_next_upgrade_preflight(
+        &self,
+    ) -> (mpsc::Receiver<()>, mpsc::SyncSender<()>) {
+        let (reached, observed) = mpsc::sync_channel(0);
+        let (release, resume) = mpsc::sync_channel(0);
+        let previous = mutex_lock(&self.inner.test_hooks.upgrade_preflight_barrier).replace(
+            FinalizeTestBarrier {
+                reached,
+                release: resume,
+            },
+        );
+        assert!(
+            previous.is_none(),
+            "only one upgrade preflight may be paused"
+        );
+        (observed, release)
+    }
+
+    #[cfg(test)]
     pub(crate) fn pause_next_append(&self) -> (mpsc::Receiver<()>, mpsc::SyncSender<()>) {
         let (reached_tx, reached_rx) = mpsc::sync_channel(0);
         let (release_tx, release_rx) = mpsc::sync_channel(0);
@@ -2678,6 +2709,9 @@ enum Command {
     Barrier {
         reply: mpsc::SyncSender<Result<(), PersistenceError>>,
     },
+    PreflightUpgradeHistory {
+        reply: mpsc::SyncSender<Result<(), PersistenceError>>,
+    },
     /// Sent on the append channel purely to break the actor out of a blocking
     /// `recv()` when a lifecycle command arrives on the other channel. Carries
     /// nothing; the loop re-checks the lifecycle channel on its next turn.
@@ -2894,6 +2928,7 @@ fn actor_main(
                                 matches!(
                                     queued,
                                     Command::Barrier { .. }
+                                        | Command::PreflightUpgradeHistory { .. }
                                         | Command::ReadReplay { .. }
                                         | Command::LifecycleWake
                                         | Command::Shutdown
@@ -3850,6 +3885,21 @@ fn actor_main(
                     Err(PersistenceError::PendingPressure(pending_reason.clone()))
                 } else {
                     Ok(())
+                };
+                let _ = reply.send(result);
+            }
+            Command::PreflightUpgradeHistory { reply } => {
+                let result = if let Some(message) = mutex_lock(failure).clone() {
+                    Err(PersistenceError::RetainedFailure {
+                        message,
+                        detail: mutex_lock(storage_failure).clone(),
+                    })
+                } else if capacity_blocked.load(Ordering::Acquire) {
+                    Err(PersistenceError::PendingPressure(pending_reason.clone()))
+                } else {
+                    // This is an observation for one reversible upgrade. Do not
+                    // turn a bad historical view into failure of live controls.
+                    store.preflight_upgrade_history()
                 };
                 let _ = reply.send(result);
             }
@@ -7614,6 +7664,25 @@ impl StateStore {
             &self.shm_path,
             self.admission_limits.resources,
         )
+    }
+
+    fn preflight_upgrade_history(&self) -> Result<(), PersistenceError> {
+        #[cfg(test)]
+        if let Some(barrier) = mutex_lock(&self.test_hooks.upgrade_preflight_barrier).take() {
+            let _ = barrier.reached.send(());
+            let _ = barrier.release.recv();
+        }
+        self.validate_recovery_identity()?;
+        if validate_existing_schema(&self.connection)? != self.runtime_id
+            || read_replay_file_name(&self.connection)? != self.replay_file
+        {
+            return Err(PersistenceError::Corrupt(
+                "persistent identity changed before upgrade".to_owned(),
+            ));
+        }
+        validate_quick_check(&self.connection)?;
+        validate_application_state(&self.connection, &self.replay_dir, &self.replay_file)?;
+        self.validate_files()
     }
 
     /// Remove only unreferenced generations and abandoned append tails. A

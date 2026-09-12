@@ -334,6 +334,12 @@ The key paths converge in the daemon rather than duplicating runtime logic in ea
 
 1. Persistent-mode `SIGHUP` creates an owner-only, immediately unlinked handoff
    file and resolves the current executable before changing daemon admission.
+   The original persistence owner then checks its established store identity,
+   schema, database integrity and retained application/replay history using the
+   same validators as recovery. Existing and newly connecting clients remain
+   served during this read-only preflight. A known historical fault refuses only
+   this upgrade before request draining or descriptor extraction; it does not
+   retire live Runs or latch a new runtime-wide storage failure.
 2. One reversible request gate changes `Open -> Draining`. Already-admitted
    requests retain a permit through owner completion and response write;
    commands arriving on an existing attachment receive an explicit
@@ -357,6 +363,13 @@ The key paths converge in the daemon rather than duplicating runtime logic in ea
    their own output cursor. Handoff/ownership failure after extraction is fail-stop,
    never a partial return to service; recoverable endpoint publication follows the
    [publication owner contract](#socket-publication-and-identity).
+
+The preflight contains faults already observable in the original store. It is
+not an incoming-image rollback mechanism: cold and incoming recovery still run
+their complete validation, and a new filesystem/I/O failure or external mutation
+after preflight can still fail after the irreversible boundary. Writes performed
+between preflight and extraction remain owned by the original persistence actor
+and the existing durable barrier; no unvalidated alternate writer is introduced.
 
 ### Input, resize, output, and exit
 
