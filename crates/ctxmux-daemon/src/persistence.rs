@@ -7441,24 +7441,34 @@ impl StateStore {
             .max(1) as usize;
         loop {
             let candidates = {
-                let mut statement = self.connection.prepare(
-                    "SELECT ordinal, run_id, data_bytes FROM replay_chunks WHERE (?1 IS NULL OR run_id = ?1) ORDER BY ordinal LIMIT ?2"
-                ).map_err(|error| PersistenceError::database_at(&self.connection, error))?;
+                // A specific Run must seek its own prefix, not walk unrelated
+                // global ordinals through an optional-filter OR. Extents are
+                // appended in logical order; clipping and compaction preserve it.
+                let sql = if target.is_some() {
+                    "SELECT ordinal, run_id, data_bytes FROM replay_chunks
+                     WHERE run_id = ?1 ORDER BY start_byte LIMIT ?2"
+                } else {
+                    "SELECT ordinal, run_id, data_bytes FROM replay_chunks
+                     ORDER BY ordinal LIMIT ?1"
+                };
+                let mut statement = self
+                    .connection
+                    .prepare(sql)
+                    .map_err(|error| PersistenceError::database_at(&self.connection, error))?;
+                let decode = |row: &rusqlite::Row<'_>| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?,
+                    ))
+                };
+                let limit = i64::try_from(rows).expect("WAL frame count fits SQLite");
+                let selected = match target {
+                    Some(id) => statement.query_map(params![id, limit], decode),
+                    None => statement.query_map([limit], decode),
+                };
                 let mut remaining = needed;
-                statement
-                    .query_map(
-                        params![
-                            target,
-                            i64::try_from(rows).expect("WAL frame count fits SQLite")
-                        ],
-                        |row| {
-                            Ok((
-                                row.get::<_, i64>(0)?,
-                                row.get::<_, String>(1)?,
-                                row.get::<_, i64>(2)?,
-                            ))
-                        },
-                    )
+                selected
                     .map_err(|error| PersistenceError::database_at(&self.connection, error))?
                     .collect::<Result<Vec<_>, _>>()
                     .map_err(|error| PersistenceError::database_at(&self.connection, error))?
@@ -10437,7 +10447,8 @@ fn prune_run_replay_to(
         .map_err(|error| PersistenceError::database_at(transaction, error))?;
     transaction
         .execute(
-            "DELETE FROM replay_chunks WHERE run_id = ?1 AND end_byte <= ?2",
+            "DELETE FROM replay_chunks
+             WHERE run_id = ?1 AND start_byte < ?2 AND end_byte <= ?2",
             params![id_text, surviving_front],
         )
         .map_err(|error| PersistenceError::database_at(transaction, error))?;
@@ -10462,7 +10473,8 @@ fn prune_run_replay_to(
 /// emptied, which is what preserves the invariant the skip was there to protect.
 const GLOBAL_REPLAY_CANDIDATE_SQL: &str = "SELECT chunk.ordinal, chunk.run_id, chunk.start_byte, chunk.data_bytes
                  FROM replay_chunks AS chunk
-                 WHERE EXISTS(SELECT 1 FROM replay_chunks AS retained
+                 WHERE chunk.ordinal > ?1
+                   AND EXISTS(SELECT 1 FROM replay_chunks AS retained
                         WHERE retained.run_id = chunk.run_id AND retained.start_byte > chunk.start_byte)
                  ORDER BY chunk.ordinal LIMIT 1";
 
@@ -10489,6 +10501,10 @@ fn prune_global_replay_with_row_funding(
     replay_limit: u64,
     mut rows: usize,
 ) -> Result<bool, PersistenceError> {
+    // This apply only retires extents. A skipped singleton cannot acquire a
+    // successor, so its ordinal never needs revisiting in this transaction.
+    // The cursor is discarded with the apply, including every rollback.
+    let mut after_ordinal = i64::MIN;
     loop {
         let total: i64 = transaction
             .prepare_cached(
@@ -10506,7 +10522,7 @@ fn prune_global_replay_with_row_funding(
         let candidate: Option<(i64, String, i64, i64)> = transaction
             .prepare_cached(GLOBAL_REPLAY_CANDIDATE_SQL)
             .and_then(|mut statement| {
-                statement.query_row([], |row| {
+                statement.query_row([after_ordinal], |row| {
                     Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
                 })
             })
@@ -10518,6 +10534,7 @@ fn prune_global_replay_with_row_funding(
             // be met, and shortening a row sheds bytes without emptying a Run.
             return trim_oldest_row(transaction, replay_limit, rows);
         };
+        after_ordinal = ordinal;
         let needed = total - i64::try_from(replay_limit).unwrap_or(i64::MAX);
         let shed = bytes.min(needed);
         if shed == bytes {
@@ -10561,9 +10578,36 @@ fn prune_global_replay_with_row_funding(
 fn trim_oldest_row(
     transaction: &Connection,
     replay_limit: u64,
-    mut rows: usize,
+    rows: usize,
 ) -> Result<bool, PersistenceError> {
-    loop {
+    // Every Run has one extent here. Once a candidate reaches the fair share,
+    // it cannot be largest again while the total is still over quota. If the
+    // share is zero it is removed, and the remaining order is unchanged. Read
+    // this turn's funded candidates once instead of sorting the fleet per row.
+    let candidates = transaction
+        .prepare(
+            "SELECT chunk.ordinal, chunk.run_id, chunk.start_byte, chunk.data_bytes,
+                    chunk.data_offset
+             FROM replay_chunks AS chunk
+             JOIN runs ON runs.id = chunk.run_id
+             ORDER BY runs.replay_bytes DESC, chunk.ordinal LIMIT ?1",
+        )
+        .and_then(|mut statement| {
+            statement
+                .query_map([i64::try_from(rows).unwrap_or(i64::MAX)], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, i64>(3)?,
+                        row.get::<_, i64>(4)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .map_err(|error| PersistenceError::database_at(transaction, error))?;
+    let found_candidates = !candidates.is_empty();
+    for (ordinal, run_id, start_byte, bytes, data_offset) in candidates {
         let (total, runs): (i64, i64) = transaction
             .prepare_cached(
                 "SELECT replay_bytes, replay_runs FROM temp.persistence_accounting WHERE singleton=1",
@@ -10573,35 +10617,6 @@ fn trim_oldest_row(
         if nonnegative_u64(total, "global replay bytes")? <= replay_limit || runs == 0 {
             return Ok(true);
         }
-        if rows == 0 {
-            return Ok(false);
-        }
-        rows -= 1;
-        let largest: Option<(i64, String, i64, i64, i64)> = transaction
-            .query_row(
-                "SELECT chunk.ordinal, chunk.run_id, chunk.start_byte, chunk.data_bytes,
-                        chunk.data_offset
-                 FROM replay_chunks AS chunk
-                 JOIN runs ON runs.id = chunk.run_id
-                 ORDER BY runs.replay_bytes DESC, chunk.ordinal LIMIT 1",
-                [],
-                |row| {
-                    Ok((
-                        row.get(0)?,
-                        row.get(1)?,
-                        row.get(2)?,
-                        row.get(3)?,
-                        row.get(4)?,
-                    ))
-                },
-            )
-            .optional()
-            .map_err(|error| PersistenceError::database_at(transaction, error))?;
-        let Some((ordinal, run_id, start_byte, bytes, data_offset)) = largest else {
-            return Err(PersistenceError::Corrupt(
-                "global replay accounting has no chunks".to_owned(),
-            ));
-        };
         // Fair shares may be empty when the aggregate policy funds fewer
         // bytes than Runs. No hidden one-byte floor can defeat the budget.
         let share =
@@ -10634,6 +10649,20 @@ fn trim_oldest_row(
         }
         shed_run_bytes(transaction, &run_id, shed)?;
     }
+    let total: i64 = transaction
+        .query_row(
+            "SELECT replay_bytes FROM temp.persistence_accounting WHERE singleton=1",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|error| PersistenceError::database_at(transaction, error))?;
+    let within_limit = nonnegative_u64(total, "global replay bytes")? <= replay_limit;
+    if !within_limit && !found_candidates && rows > 0 {
+        return Err(PersistenceError::Corrupt(
+            "global replay accounting has no chunks".to_owned(),
+        ));
+    }
+    Ok(within_limit)
 }
 
 /// Shed `shed` bytes from a Run's replay accounting after its stored bytes were
@@ -13848,6 +13877,268 @@ mod tests {
                     .collect::<Vec<_>>(),
                 expected
             );
+        }
+    }
+
+    fn insert_retirement_fixture(
+        transaction: &rusqlite::Transaction<'_>,
+        sizes: &[i64],
+        file: &str,
+        physical: &mut i64,
+    ) -> RunId {
+        let id = RunId::new();
+        let metadata = insert_test_run(transaction, id, "running", 0);
+        let mut head = 0;
+        for bytes in sizes {
+            transaction.execute(
+                "INSERT INTO replay_chunks(run_id,start_byte,end_byte,data_file,data_offset,data_bytes)
+                 VALUES(?1,?2,?3,?4,?5,?6)",
+                params![id.to_string(), head, head + bytes, file, *physical, bytes],
+            ).unwrap();
+            head += bytes;
+            *physical += bytes;
+        }
+        transaction.execute(
+            "UPDATE runs SET durable_output_bytes=?2,replay_bytes=?2,metadata_bytes=?3 WHERE id=?1",
+            params![id.to_string(), head, metadata],
+        ).unwrap();
+        id
+    }
+
+    fn count_retirement_steps(connection: &Connection) -> Arc<AtomicU64> {
+        let steps = Arc::new(AtomicU64::new(0));
+        let observed = Arc::clone(&steps);
+        connection
+            .progress_handler(
+                1,
+                Some(move || {
+                    observed.fetch_add(1, Ordering::Relaxed);
+                    false
+                }),
+            )
+            .unwrap();
+        steps
+    }
+
+    #[test]
+    fn per_run_retirement_seeks_only_the_affected_prefix() {
+        for extents in [512, 32_768] {
+            let mut connection = test_connection();
+            let tx = connection.transaction().unwrap();
+            let id =
+                insert_retirement_fixture(&tx, &vec![8; extents], "replay-fixture.bin", &mut 0);
+            tx.commit().unwrap();
+            let mut floor = 0;
+            let mut retained = i64::try_from(extents * 8).unwrap();
+            let limit = u64::try_from(retained - 1).unwrap();
+            let steps = count_retirement_steps(&connection);
+            assert!(
+                super::prune_run_replay_to(
+                    &connection,
+                    id,
+                    &id.to_string(),
+                    &mut floor,
+                    &mut retained,
+                    limit
+                )
+                .unwrap()
+            );
+            let work = steps.load(Ordering::Relaxed);
+            connection
+                .progress_handler(0, None::<fn() -> bool>)
+                .unwrap();
+            assert!(
+                work < 1000,
+                "one clipped byte scanned retained suffix: extents={extents}, steps={work}"
+            );
+            assert_eq!(floor, 1);
+            assert_eq!(retained, i64::try_from(limit).unwrap());
+            let first: (i64,i64,i64) = connection.query_row(
+                "SELECT start_byte,data_offset,data_bytes FROM replay_chunks WHERE run_id=?1 ORDER BY start_byte LIMIT 1",
+                [id.to_string()], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
+            ).unwrap();
+            assert_eq!(first, (1, 1, 7));
+            println!("per-Run retirement: extents={extents} steps={work}");
+        }
+    }
+
+    #[test]
+    fn exact_run_pressure_reclamation_skips_unrelated_extents() {
+        for extents in [512, 32_768] {
+            let temp = TempDir::new().unwrap();
+            let (mut store, _) = StateStore::open(
+                &temp.path().join("state"),
+                &AdmissionLimits::OPERATIONAL,
+                None,
+                Arc::new(PersistenceTestHooks::default()),
+            )
+            .unwrap();
+            let tx = store.connection.transaction().unwrap();
+            let mut physical = 0;
+            let neighbor = insert_retirement_fixture(
+                &tx,
+                &vec![8; extents],
+                &store.replay_file,
+                &mut physical,
+            );
+            let target = insert_retirement_fixture(&tx, &[8, 8], &store.replay_file, &mut physical);
+            tx.commit().unwrap();
+            fs::write(
+                store.replay_dir.join(&store.replay_file),
+                vec![b'x'; usize::try_from(physical).unwrap()],
+            )
+            .unwrap();
+            store.truncate_wal_to_zero().unwrap();
+            let steps = count_retirement_steps(&store.connection);
+            assert!(
+                store
+                    .reclaim_confirmed_prefix(1, Some(&target.to_string()))
+                    .unwrap()
+            );
+            let work = steps.load(Ordering::Relaxed);
+            store
+                .connection
+                .progress_handler(0, None::<fn() -> bool>)
+                .unwrap();
+            assert!(
+                work < 5000,
+                "exact Run pressure scanned neighbors: extents={extents}, steps={work}"
+            );
+            for (id, expected_floor, expected_bytes) in [
+                (target, 1, 15),
+                (neighbor, 0, i64::try_from(extents * 8).unwrap()),
+            ] {
+                let actual: (i64, i64) = store
+                    .connection
+                    .query_row(
+                        "SELECT durable_first_available_byte,replay_bytes FROM runs WHERE id=?1",
+                        [id.to_string()],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .unwrap();
+                assert_eq!(actual, (expected_floor, expected_bytes));
+            }
+            println!("exact Run pressure: unrelated_extents={extents} steps={work}");
+        }
+    }
+
+    #[test]
+    fn global_retirement_does_not_rescan_skipped_singletons() {
+        for singletons in [128, 2048] {
+            let mut connection = test_connection();
+            let tx = connection.transaction().unwrap();
+            let mut physical = 0;
+            for _ in 0..singletons {
+                insert_retirement_fixture(&tx, &[8], "replay-fixture.bin", &mut physical);
+            }
+            let target =
+                insert_retirement_fixture(&tx, &[8; 33], "replay-fixture.bin", &mut physical);
+            tx.commit().unwrap();
+            let limit = u64::try_from(physical - 32 * 8).unwrap();
+            for _ in 0..2 {
+                let tx = connection.transaction().unwrap();
+                let steps = count_retirement_steps(&tx);
+                assert!(super::prune_global_replay_with_row_funding(&tx, limit, 33).unwrap());
+                let work = steps.load(Ordering::Relaxed);
+                tx.progress_handler(0, None::<fn() -> bool>).unwrap();
+                assert!(
+                    work < u64::try_from(singletons * 35 + 15_000).unwrap(),
+                    "global retirement revisited singleton prefix: singletons={singletons}, steps={work}"
+                );
+                let actual: (i64, i64) = tx
+                    .query_row(
+                        "SELECT durable_first_available_byte,replay_bytes FROM runs WHERE id=?1",
+                        [target.to_string()],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .unwrap();
+                assert_eq!(actual, (256, 8));
+                assert_eq!(
+                    tx.query_row(
+                        "SELECT count(*) FROM runs WHERE durable_first_available_byte!=0",
+                        [],
+                        |row| row.get::<_, i64>(0)
+                    )
+                    .unwrap(),
+                    1
+                );
+                println!("global ordinal retirement: singletons={singletons} steps={work}");
+                // A second attempt must start from the original committed cut.
+                tx.rollback().unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn global_fair_share_selects_one_funded_candidate_batch() {
+        for singletons in [128, 2048] {
+            let mut connection = test_connection();
+            let tx = connection.transaction().unwrap();
+            let mut physical = 0;
+            for _ in 0..singletons {
+                insert_retirement_fixture(&tx, &[1000], "replay-fixture.bin", &mut physical);
+            }
+            tx.commit().unwrap();
+            let steps = count_retirement_steps(&connection);
+            assert!(
+                !super::prune_global_replay_with_row_funding(
+                    &connection,
+                    u64::try_from(singletons * 999).unwrap(),
+                    33
+                )
+                .unwrap()
+            );
+            let work = steps.load(Ordering::Relaxed);
+            connection
+                .progress_handler(0, None::<fn() -> bool>)
+                .unwrap();
+            assert!(
+                work < u64::try_from(singletons * 70 + 20_000).unwrap(),
+                "fair-share selected the fleet repeatedly: singletons={singletons}, steps={work}"
+            );
+            assert_eq!(connection.query_row("SELECT count(*) FROM replay_chunks WHERE ordinal<=32 AND start_byte=1 AND data_bytes=999",[],|row|row.get::<_,i64>(0)).unwrap(),32);
+            assert_eq!(
+                connection
+                    .query_row("SELECT sum(start_byte) FROM replay_chunks", [], |row| row
+                        .get::<_, i64>(
+                        0
+                    ))
+                    .unwrap(),
+                32
+            );
+            println!("global fair-share retirement: singletons={singletons} steps={work}");
+        }
+    }
+
+    #[test]
+    fn fair_share_batch_preserves_partial_zero_share_and_budget_results() {
+        for (sizes, limit, funding, expected, complete) in [
+            (vec![9, 5, 2], 8, 3, vec![2, 4, 2], true),
+            (vec![9, 5, 2], 2, 3, vec![0, 1, 1], true),
+            (vec![9, 5, 2], 0, 3, vec![0, 0, 0], true),
+            (vec![9, 5, 2], 8, 1, vec![2, 5, 2], false),
+            (vec![4, 4, 4], 9, 2, vec![3, 3, 4], false),
+            (vec![9, 5, 2], 15, 3, vec![8, 5, 2], true),
+        ] {
+            let mut connection = test_connection();
+            let tx = connection.transaction().unwrap();
+            let mut physical = 0;
+            let ids: Vec<_> = sizes
+                .iter()
+                .map(|size| {
+                    insert_retirement_fixture(&tx, &[*size], "replay-fixture.bin", &mut physical)
+                })
+                .collect();
+            tx.commit().unwrap();
+            assert_eq!(
+                super::trim_oldest_row(&connection, limit, funding).unwrap(),
+                complete
+            );
+            for (id, bytes) in ids.iter().zip(expected) {
+                let (retained,floor,head): (i64,i64,i64) = connection.query_row("SELECT replay_bytes,durable_first_available_byte,durable_output_bytes FROM runs WHERE id=?1",[id.to_string()],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?))).unwrap();
+                assert_eq!(retained, bytes);
+                assert_eq!(floor, head - bytes);
+            }
         }
     }
 

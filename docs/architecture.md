@@ -885,6 +885,10 @@ and both its logical and physical end meet the new bytes exactly. Payload remain
 append-only and syncs before the coordinate update commits; uncertain outcomes
 retain the original transaction witness and possibly indexed tail. Interleaved
 Runs or generations remain separate. Existing retained extents need no rewrite.
+Prefix retirement seeks the exact Run's indexed start range. Global retirement
+advances a transaction-local ordinal cursor instead of revisiting skipped
+singletons, and its final-row fair-share pass selects funded candidates once.
+Rollback never carries an uncommitted retirement cursor into the next attempt.
 
 Durable identity, exact creation keys, immutable specs, lineage, terminal facts
 and the last confirmed byte head are correctness requirements. Resource policy
