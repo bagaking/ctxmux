@@ -2343,6 +2343,10 @@ impl RunManager {
                 1,
             ),
             (RUNTIME_CAPABILITY_NATIVE_START.to_owned(), 1),
+            (
+                ctxmux_protocol::RUNTIME_CAPABILITY_NATIVE_INPUT_RANGE.to_owned(),
+                1,
+            ),
             (RUNTIME_CAPABILITY_NATIVE_RECOVERABLE_INPUT.to_owned(), 1),
             (RUNTIME_CAPABILITY_NATIVE_RECOVERABLE_STOP.to_owned(), 1),
             (RUNTIME_CAPABILITY_NATIVE_FORK_LEVEL_A.to_owned(), 1),

@@ -1068,13 +1068,23 @@ function nativeServiceFailure(value: unknown, path: string): void {
   }
 }
 
-function appliedInputRange(value: unknown, path: string): void {
+function appliedInputRange(
+  value: unknown,
+  path: string,
+  allowEmpty = false,
+): void {
   const range = record(value, path);
   exactFields(range, path, ["start_byte", "end_byte"]);
   validateCursorValue(range.start_byte, `${path}.start_byte`);
   validateCursorValue(range.end_byte, `${path}.end_byte`);
-  if ((range.end_byte as number) <= (range.start_byte as number)) {
-    throw invalid(`${path}.end_byte`, "greater than start_byte");
+  if (
+    (range.end_byte as number) < (range.start_byte as number) ||
+    (!allowEmpty && range.end_byte === range.start_byte)
+  ) {
+    throw invalid(
+      `${path}.end_byte`,
+      allowEmpty ? "at least start_byte" : "greater than start_byte",
+    );
   }
 }
 
@@ -1364,12 +1374,8 @@ function controlReceipt(value: unknown, path: string): void {
   const receipt = record(value, path);
   switch (discriminant(receipt, path)) {
     case "input":
-      exactFields(receipt, path, ["type", "written_bytes"]);
-      unsignedInteger(
-        receipt.written_bytes,
-        `${path}.written_bytes`,
-        0xffff_ffff,
-      );
+      exactFields(receipt, path, ["type", "range"]);
+      appliedInputRange(receipt.range, `${path}.range`, true);
       return;
     case "resize":
       exactFields(receipt, path, ["type", "applied_size"]);

@@ -12,13 +12,16 @@ use ts_rs::TS;
 use uuid::Uuid;
 
 /// Current protocol generation developed in this repository.
-pub const PROTOCOL_VERSION: u16 = 23;
+pub const PROTOCOL_VERSION: u16 = 24;
 
 /// Start a daemon-owned native Run.
 pub const RUNTIME_CAPABILITY_NATIVE_START: &str = "native.start";
 
 /// Read one complete native foreground group without changing its Run.
 pub const RUNTIME_CAPABILITY_FOREGROUND_OBSERVATION: &str = "native.foreground_observation";
+
+/// Return the exact applied byte range for one ordinary native Input.
+pub const RUNTIME_CAPABILITY_NATIVE_INPUT_RANGE: &str = "native.input_range";
 
 /// Apply or recover one caller-keyed native Input operation.
 pub const RUNTIME_CAPABILITY_NATIVE_RECOVERABLE_INPUT: &str = "native.recoverable_input";
@@ -617,7 +620,9 @@ pub enum StopOperationKeyError {
     TooLong { actual: usize, maximum: usize },
 }
 
-/// Exact native Input byte range applied by one recoverable operation.
+/// Exact native Input byte range applied by one operation.
+///
+/// Ordinary empty Input has an empty range; recoverable Input is nonempty.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct AppliedInputRange {
     /// Inclusive applied-input cursor before this operation.
@@ -1720,7 +1725,7 @@ pub enum ClientFrame {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ControlReceipt {
     /// The complete input reached the daemon-owned PTY write boundary.
-    Input { written_bytes: u32 },
+    Input { range: AppliedInputRange },
     /// The owning PTY reported this size after the resize attempt.
     Resize { applied_size: TerminalSize },
     /// The native lifecycle owner delivered the requested signal.

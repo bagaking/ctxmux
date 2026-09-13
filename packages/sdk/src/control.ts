@@ -139,9 +139,9 @@ export function decodeInputReceipt(
   if (receipt.type !== "input") {
     throw invalidReceipt("input returned another receipt kind");
   }
-  if (receipt.written_bytes !== expectedBytes) {
+  if (receipt.range.end_byte - receipt.range.start_byte !== expectedBytes) {
     throw invalidReceipt(
-      "input receipt byte count differs from the command payload",
+      "input receipt range differs from the command payload",
     );
   }
   return receipt;

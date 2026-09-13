@@ -656,9 +656,17 @@ export class CtxmuxClient {
       id,
       data: payload,
     });
-    return decodeShortControl(response, (receipt) =>
+    const accepted = decodeShortControl(response, (receipt) =>
       decodeInputReceipt(receipt, payload.length),
     );
+    if (accepted.run.id !== id) {
+      throw new CtxmuxCommandError(
+        "internal",
+        "input response named a different Run",
+        "unknown",
+      );
+    }
+    return accepted;
   }
 
   public async recoverableInput(

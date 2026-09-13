@@ -3109,10 +3109,7 @@ fn reject_child_commands(commands: VecDeque<ChildCommand>, reason: &str, code: E
 fn resolve_input_reply(reply: InputReply, result: RecoverableInputResult) {
     match reply {
         InputReply::Legacy(reply) => {
-            let receipt = result.map(|range| ControlReceipt::Input {
-                written_bytes: u32::try_from(range.end_byte - range.start_byte)
-                    .expect("bounded input frame length fits u32"),
-            });
+            let receipt = result.map(|range| ControlReceipt::Input { range });
             let _ = reply.send(receipt);
         }
         InputReply::Recoverable { completion, .. } => {

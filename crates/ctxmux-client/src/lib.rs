@@ -257,8 +257,8 @@ pub enum AttachmentUnknownReason {
 /// Typed receipt for one complete PTY input write.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InputReceipt {
-    /// Bytes that reached the daemon-owned PTY write boundary.
-    pub written_bytes: u32,
+    /// Original interval at the daemon-owned PTY write boundary.
+    pub range: AppliedInputRange,
 }
 
 /// Typed receipt for one applied PTY resize.
@@ -904,10 +904,16 @@ impl Client {
         data: Vec<u8>,
     ) -> Result<ControlAccepted<InputReceipt>, ClientError> {
         let expected_bytes = data.len();
-        decode_short_control(
+        let accepted = decode_short_control(
             self.control_request(Request::Input { id, data }).await?,
             |receipt| decode_input_receipt(receipt, expected_bytes),
-        )
+        )?;
+        if accepted.run.id != id {
+            return Err(control_request_unknown(
+                ClientError::ProtocolContractViolation("input response named a different Run"),
+            ));
+        }
+        Ok(accepted)
     }
 
     /// Execute or recover one caller-retained native Input operation.
@@ -1518,15 +1524,14 @@ fn decode_input_receipt(
     expected_bytes: usize,
 ) -> Result<InputReceipt, ClientError> {
     match receipt {
-        ControlReceipt::Input { written_bytes }
-            if usize::try_from(*written_bytes).ok() == Some(expected_bytes) =>
+        ControlReceipt::Input { range }
+            if range.end_byte.checked_sub(range.start_byte)
+                == u64::try_from(expected_bytes).ok() =>
         {
-            Ok(InputReceipt {
-                written_bytes: *written_bytes,
-            })
+            Ok(InputReceipt { range: *range })
         }
         ControlReceipt::Input { .. } => Err(ClientError::ProtocolContractViolation(
-            "input receipt byte count differs from the command payload",
+            "input receipt range differs from the command payload",
         )),
         ControlReceipt::Resize { .. }
         | ControlReceipt::Signal { .. }
