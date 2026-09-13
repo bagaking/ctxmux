@@ -264,6 +264,37 @@ mod checkpoint_bytes {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn a_checkpoint_is_reused_only_at_the_same_byte_and_resize() {
+        use super::{RunId, TerminalModel, TerminalSize};
+
+        let id = RunId::new();
+        let mut terminal = TerminalModel::new(id, TerminalSize { rows: 3, cols: 12 });
+        terminal.process(b"original");
+        assert!(terminal.cut(id, 8));
+        let saved = terminal.checkpoint.as_ref().unwrap();
+        assert!(!saved.restore.is_empty());
+        let restore = saved.restore.as_ptr();
+        assert!(terminal.cut(id, 8));
+        assert_eq!(
+            terminal.checkpoint.as_ref().unwrap().restore.as_ptr(),
+            restore
+        );
+
+        terminal.resize(TerminalSize { rows: 4, cols: 12 }, 8);
+        assert!(terminal.cut(id, 8));
+        let resized = &terminal.checkpoint.as_ref().unwrap().checkpoint;
+        assert_eq!(resized.through_byte, 8);
+        assert_eq!(resized.resize_revision, 1);
+        assert_eq!(resized.size.rows, 4);
+
+        terminal.process(b"-tail");
+        assert!(terminal.cut(id, 13));
+        let advanced = &terminal.checkpoint.as_ref().unwrap().checkpoint;
+        assert_eq!(advanced.through_byte, 13);
+        assert_eq!(advanced.resize_revision, 1);
+    }
+
+    #[test]
     fn public_sgr_preserves_all_indexed_colors_and_independent_styles() {
         for index in 0..=u8::MAX {
             for style in 0..32_u8 {
