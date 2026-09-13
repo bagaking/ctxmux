@@ -1232,6 +1232,11 @@ connection's Hello before dispatch, return that owner identity, and reject a
 response naming another Run. Generation 23 adds structured failure facts;
 a missing capability is explicit unsupported, not a failure of the original Run.
 
+SDK `observeStorage(runId, { signal })` accepts local cancellation across Hello
+and the response wait. Cancellation closes only that observation's disposable
+connection; existing Attachments, Input and the original Run remain owned. It
+does not determine storage health or change the public wire generation.
+
 The memory floor and latest byte are one bounded output-facts snapshot. The
 optional persistence object independently samples the actor's first unresolved
 failure, actor completion, advisory queued/owned append command credits, including retained retry debt,

@@ -549,11 +549,14 @@ export class CtxmuxClient {
   }
 
   /** Independent storage owner facts, not a durability receipt or health verdict. */
-  public async observeStorage(runId: RunId): Promise<{
+  public async observeStorage(
+    runId: RunId,
+    options: { readonly signal?: AbortSignal } = {},
+  ): Promise<{
     readonly runtime: RuntimeIdentity;
     readonly observation: RunStorageObservation;
   }> {
-    const { wire, runtime } = await this.#connectForDispatch();
+    const { wire, runtime } = await this.#connectForDispatch(options.signal);
     try {
       const advertised =
         runtime.capabilities[RUNTIME_CAPABILITY_STORAGE_OBSERVATION];
