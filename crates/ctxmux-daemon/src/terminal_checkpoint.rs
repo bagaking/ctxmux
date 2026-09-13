@@ -90,6 +90,17 @@ impl TerminalModel {
 
     /// Export only on attach/barrier or when raw eviction would uncover a fence.
     pub(crate) fn cut(&mut self, id: RunId, through_byte: u64) -> bool {
+        // Original bytes and confirmed resizes are the only changes to this
+        // model. A checkpoint at both heads already describes the same screen.
+        if self.geometry_valid
+            && self.checkpoint.as_ref().is_some_and(|saved| {
+                saved.checkpoint.run_id == id
+                    && saved.checkpoint.through_byte == through_byte
+                    && saved.checkpoint.resize_revision == self.resize_revision
+            })
+        {
+            return true;
+        }
         let Some(seed) = self.parser.basic_restore_geometry_checkpoint() else {
             return false;
         };
