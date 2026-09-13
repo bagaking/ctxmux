@@ -746,8 +746,8 @@ async fn serve_with_publication(
                     continue;
                 }
                 let Some(result) = drive_exec_upgrade(
-                    socket_path.clone(), state_dir.to_path_buf(), Arc::clone(&publication.listener),
-                    publication.guard.identity, Arc::clone(&manager), upgrade_target.clone(), &mut sigchld
+                    socket_path.clone(), state_dir.to_path_buf(), &publication,
+                    Arc::clone(&manager), upgrade_target.clone(), &mut sigchld
                 ).await? else { return Ok(()); };
                 match result {
                     Ok(()) => unreachable!("successful exec replaces the process image"),
@@ -1034,12 +1034,13 @@ fn offer_outstanding_output_before_barrier(
 async fn drive_exec_upgrade(
     socket_path: PathBuf,
     state_dir: PathBuf,
-    listener: Arc<UnixListener>,
-    listener_identity: SocketIdentity,
+    publication: &SocketPublication,
     manager: Arc<RunManager>,
     upgrade_target: Result<PathBuf, String>,
     sigchld: &mut tokio::signal::unix::Signal,
 ) -> Result<Option<Result<(), UpgradeAbort>>, ServerError> {
+    let listener = Arc::clone(&publication.listener);
+    let listener_identity = publication.guard.identity;
     let upgrade_manager = Arc::clone(&manager);
     let upgrade_socket = socket_path.clone();
     let upgrade_listener = Arc::clone(&listener);
@@ -1058,13 +1059,31 @@ async fn drive_exec_upgrade(
     });
     let mut service_tick = tokio::time::interval(SOCKET_PUBLICATION_INTERVAL);
     service_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut publication_repair_requested = false;
     // Full history preflight happens before request draining. Keep the same
     // listener serving new clients; the existing request gate owns the later
     // quiescence boundary. Storage waits remain user-cancellable throughout.
     loop {
         tokio::select! {
             _ = sigchld.recv() => manager.native_runs.owner_wake().wake(),
-            _ = service_tick.tick() => manager.advance_pending_persistence(),
+            _ = service_tick.tick() => {
+                manager.advance_pending_persistence();
+                if !publication_repair_requested
+                    && let Err(error) = ensure_socket_identity(
+                        &publication.guard.path, publication.guard.identity,
+                    )
+                {
+                    publication_repair_requested = true;
+                    let _ = diagnostics::record(format_args!(
+                        "ctxmuxd: cancelling upgrade for original socket publication recovery: {error}"
+                    ));
+                    cancellation.cancel();
+                    if let Some(durable) = &manager.persistence { durable.cancel_upgrade_audit(); }
+                    // Keep signals and live service active while joining the
+                    // worker. Only its real extraction outcome can return us
+                    // to the outer publication owner; never replace this fd.
+                }
+            },
             result = &mut upgrade => return result.map(Some).map_err(|error|
                 ServerError::Shutdown { failures: error.to_string() }),
             signal = tokio::signal::ctrl_c() => {
@@ -1104,20 +1123,24 @@ async fn drive_exec_upgrade(
 
 #[derive(Default)]
 struct UpgradeCancellation {
-    cancelled: Mutex<bool>,
+    // Shared before audit admission, including writer revocation of the audit.
+    cancelled: Arc<AtomicBool>,
+    // Only linearizes cancel against exec; the atomic is the single fact.
+    exec_gate: Mutex<()>,
     #[cfg(test)]
     changed: std::sync::Condvar,
 }
 
 impl UpgradeCancellation {
     fn cancel(&self) {
-        *mutex_lock(&self.cancelled) = true;
+        let _gate = mutex_lock(&self.exec_gate);
+        self.cancelled.store(true, Ordering::Release);
         #[cfg(test)]
         self.changed.notify_all();
     }
 
     fn check(&self) -> Result<(), String> {
-        if *mutex_lock(&self.cancelled) {
+        if self.cancelled.load(Ordering::Acquire) {
             Err("exec-in-place upgrade cancelled".to_owned())
         } else {
             Ok(())
@@ -1163,7 +1186,7 @@ fn perform_exec_upgrade(
         .persistence
         .as_ref()
         .expect("persistent upgrade")
-        .preflight_upgrade_history()
+        .preflight_upgrade_history(Arc::clone(&cancellation.cancelled))
         .map_err(|error| {
             UpgradeAbort::BeforeExtract(ServerError::Shutdown {
                 failures: format!("retained history rejected upgrade: {error}"),
@@ -1335,9 +1358,9 @@ fn perform_exec_upgrade(
     #[cfg(test)]
     if let Some(marker) = std::env::var_os("CTXMUX_TEST_UPGRADE_BEFORE_EXEC") {
         fs::write(marker, b"barrier committed").expect("publish pre-exec cancellation barrier");
-        let mut cancelled = mutex_lock(&cancellation.cancelled);
-        while !*cancelled {
-            cancelled = cancellation.changed.wait(cancelled).unwrap();
+        let mut gate = mutex_lock(&cancellation.exec_gate);
+        while !cancellation.cancelled.load(Ordering::Acquire) {
+            gate = cancellation.changed.wait(gate).unwrap();
         }
     }
 
@@ -1373,14 +1396,14 @@ fn perform_exec_upgrade(
         .arg(serde_json::to_string(&resources).expect("resource policy serializes"));
     // Linearize the last cancel/exec decision. A completed storage barrier
     // must not override cancellation already accepted by the signal handler.
-    let cancelled = mutex_lock(&cancellation.cancelled);
-    if *cancelled {
+    let gate = mutex_lock(&cancellation.exec_gate);
+    if cancellation.cancelled.load(Ordering::Acquire) {
         return Err(UpgradeAbort::AfterExtract(ServerError::Shutdown {
             failures: "exec-in-place upgrade cancelled".to_owned(),
         }));
     }
     let exec_error = command.exec(); // only returns on failure
-    drop(cancelled);
+    drop(gate);
     // Keep the manifest file alive until here so the fd is not closed before exec.
     drop(handoff_file);
     Err(UpgradeAbort::AfterExtract(ServerError::io(
@@ -10900,6 +10923,166 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn upgrade_audit_yields_to_missing_socket_publication() {
+        upgrade_audit_yields_to_publication(false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn upgrade_audit_preserves_foreign_socket_replacement() {
+        upgrade_audit_yields_to_publication(true).await;
+    }
+
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one real two-Run fixture proves audit cancellation, public repair and continued durable service without releasing the audit"
+    )]
+    async fn upgrade_audit_yields_to_publication(foreign_replacement: bool) {
+        let temp = tempfile::tempdir().unwrap();
+        let socket = temp.path().join("sock");
+        let log_path = temp.path().join("daemon.log");
+        let mut child = UpgradeTestChild(
+            Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tests::upgrade_storage_pressure_subprocess",
+                    "--nocapture",
+                ])
+                .env("CTXMUX_TEST_UPGRADE_PRESSURE_DIR", temp.path())
+                .env("CTXMUX_TEST_UPGRADE_PREFLIGHT_HOLD", "1")
+                .env(
+                    "CTXMUX_TEST_UPGRADE_TARGET",
+                    ctxmux_test_support::fixture_executable(),
+                )
+                .env(
+                    "CTXMUX_FIXTURE_HANDOFF_SCHEMA",
+                    super::handoff::HANDOFF_SCHEMA,
+                )
+                .stdout(Stdio::null())
+                .stderr(fs::File::create(&log_path).unwrap())
+                .spawn()
+                .unwrap(),
+        );
+        let client = Client::new(&socket);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while client.ping().await.is_err() {
+                assert!(child.0.try_wait().unwrap().is_none());
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let identity = client.runtime_info().await.unwrap();
+        let mut runs = Vec::new();
+        for _ in 0..2 {
+            let run = client.start(long_running_spec()).await.unwrap();
+            let (attachment, _) = client.attach(run.id, 0).await.unwrap();
+            runs.push((run, attachment));
+        }
+        let daemon_pid =
+            rustix::process::Pid::from_raw(i32::try_from(child.0.id()).unwrap()).unwrap();
+        rustix::process::kill_process(daemon_pid, rustix::process::Signal::HUP).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !temp.path().join("preflight-entered").exists() {
+                assert!(child.0.try_wait().unwrap().is_none());
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        fs::remove_file(&socket).unwrap();
+        if foreign_replacement {
+            fs::write(&socket, b"foreign-publication").unwrap();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !fs::read_to_string(&log_path)
+                    .unwrap()
+                    .contains("socket publication unavailable")
+                {
+                    assert!(child.0.try_wait().unwrap().is_none());
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("cancelled audit returns to original publication owner");
+            assert_eq!(fs::read(&socket).unwrap(), b"foreign-publication");
+            fs::remove_file(&socket).unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while client.ping().await.is_err() {
+                assert!(child.0.try_wait().unwrap().is_none());
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("publication recovers without releasing the held history audit");
+        assert!(!temp.path().join("preflight-release").exists());
+        let restored = client.runtime_info().await.unwrap();
+        assert_eq!(restored.runtime_id, identity.runtime_id);
+        assert_eq!(restored.daemon_instance_id, identity.daemon_instance_id);
+        assert!(
+            fs::read_to_string(&log_path)
+                .unwrap()
+                .contains("upgrade aborted before extract")
+        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            for (index, (run, attachment)) in runs.iter_mut().enumerate() {
+                let bytes = format!("after-publication-repair-{index}\n").into_bytes();
+                attachment.input(bytes.clone()).await.unwrap();
+                let mut observed = Vec::new();
+                while !observed
+                    .windows(bytes.len() - 1)
+                    .any(|part| part == &bytes[..bytes.len() - 1])
+                {
+                    if let RunEvent::Output { chunk } =
+                        attachment.next_event().await.unwrap().unwrap()
+                    {
+                        observed.extend(chunk.data);
+                    }
+                }
+                loop {
+                    let status = client.status(run.id).await.unwrap();
+                    assert_eq!(status.pid, run.pid);
+                    assert_eq!(status.state, RunState::Running);
+                    if status.durable_output_bytes == Some(status.latest_output_bytes)
+                        && status.latest_output_bytes > 0
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                assert!(process_exists(run.pid.unwrap()));
+            }
+            let completed = client
+                .start(RunSpec {
+                    program: "/bin/sh".to_owned(),
+                    args: vec!["-c".to_owned(), "printf publication-created".to_owned()],
+                    ..long_running_spec()
+                })
+                .await
+                .unwrap();
+            while client.status(completed.id).await.unwrap().state == RunState::Running {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let (attachment, saved) = client.attach(completed.id, 0).await.unwrap();
+            assert_eq!(replay_bytes(&saved.replay.chunks), b"publication-created");
+            assert_eq!(saved.run.durable_output_bytes, Some(19));
+            drop(attachment);
+        })
+        .await
+        .expect("original durable Append, Create, ReadReplay and Finalize survive cancellation");
+        rustix::process::kill_process(daemon_pid, rustix::process::Signal::INT).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while child.0.try_wait().unwrap().is_none() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        for (run, _) in runs {
+            assert!(!process_exists(run.pid.unwrap()));
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

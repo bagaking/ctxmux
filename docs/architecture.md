@@ -825,7 +825,14 @@ Native owns this endpoint only; an embedding client's control listener remains
 that client's responsibility.
 
 Planned exec uses the publication owner's current listener/guard pair and
-rechecks its pathname identity before extraction. The required schema-v10
+rechecks its pathname identity before extraction. Its reversible history audit
+must not suspend publication recovery. A missing or unverifiable original
+pathname cancels only that upgrade and its audit, including cancellation before
+the audit reader registers. The serving loop waits for the worker's actual
+before/after-extraction result before the original publication owner may repair
+the endpoint. It never replaces an already prepared listener or uses runtime
+shutdown to cancel an optional upgrade; accepted streams and durable service
+remain owned by the original Runtime. The required schema-v10
 manifest carries both the descriptor and original pathname device/inode. An
 incoming image cannot adopt guard authority from a foreign pathname, even if
 that listener belongs to the same PID. A missing name is republished while the

@@ -660,7 +660,7 @@ pub(crate) struct Persistence {
 struct UpgradeAuditSlot(Mutex<Option<Arc<UpgradeAuditControl>>>);
 
 struct UpgradeAuditControl {
-    cancelled: AtomicBool,
+    cancelled: Arc<AtomicBool>,
     interrupt: rusqlite::InterruptHandle,
     finished: Mutex<bool>,
     changed: Condvar,
@@ -688,9 +688,14 @@ impl UpgradeAuditSlot {
     fn cancel(&self, wait: bool) {
         let current = mutex_lock(&self.0).clone();
         if let Some(current) = current {
+            let mut finished = mutex_lock(&current.finished);
+            if *finished {
+                return;
+            }
+            // Only a still-owned reader may revoke its upgrade. A completed
+            // audit's stale slot must not cancel a later extraction decision.
             current.cancel();
             if wait {
-                let mut finished = mutex_lock(&current.finished);
                 while !*finished {
                     finished = current
                         .changed
@@ -863,6 +868,7 @@ struct PersistenceTestHooks {
     fail_next_start_before_commit: AtomicBool,
     finalize_barrier: Mutex<Option<FinalizeTestBarrier>>,
     upgrade_preflight_barrier: Mutex<Option<FinalizeTestBarrier>>,
+    upgrade_registration_barrier: Mutex<Option<FinalizeTestBarrier>>,
     maintenance_turn_barrier: Mutex<Option<FinalizeTestBarrier>>,
     /// Stalls the actor inside an append so a test can hold it there while the
     /// queue fills, standing in for a slow fsync.
@@ -1843,8 +1849,12 @@ impl Persistence {
 
     pub(crate) fn cancel_storage_waits(&self) {
         self.inner.shutdown.store(true, Ordering::Release);
-        self.inner.upgrade_audit.cancel(false);
+        self.cancel_upgrade_audit();
         let _ = self.inner.sender.try_send(Command::LifecycleWake);
+    }
+
+    pub(crate) fn cancel_upgrade_audit(&self) {
+        self.inner.upgrade_audit.cancel(false);
     }
 
     pub(crate) fn effective_storage_policy(&self) -> EffectiveStoragePolicy {
@@ -1924,11 +1934,14 @@ impl Persistence {
 
     /// Check retained history before the original live owners are relinquished.
     /// A read-only failure rejects this upgrade, not the serving incarnation.
-    pub(crate) fn preflight_upgrade_history(&self) -> Result<(), PersistenceError> {
+    pub(crate) fn preflight_upgrade_history(
+        &self,
+        cancelled: Arc<AtomicBool>,
+    ) -> Result<(), PersistenceError> {
         let (reply, result) = mpsc::sync_channel(0);
         self.inner
             .sender
-            .send(Command::PreflightUpgradeHistory { reply })
+            .send(Command::PreflightUpgradeHistory { cancelled, reply })
             .map_err(|_| PersistenceError::ActorStopped)?;
         let audit = result
             .recv()
@@ -2848,6 +2861,7 @@ enum Command {
         reply: mpsc::SyncSender<Result<(), PersistenceError>>,
     },
     PreflightUpgradeHistory {
+        cancelled: Arc<AtomicBool>,
         reply: mpsc::SyncSender<Result<UpgradeAudit, PersistenceError>>,
     },
     FinishUpgradeHistory {
@@ -4033,7 +4047,7 @@ fn actor_main(
                 };
                 let _ = reply.send(result);
             }
-            Command::PreflightUpgradeHistory { reply } => {
+            Command::PreflightUpgradeHistory { cancelled, reply } => {
                 let result = if let Some(message) = mutex_lock(failure).clone() {
                     Err(PersistenceError::RetainedFailure {
                         message,
@@ -4044,7 +4058,7 @@ fn actor_main(
                 } else {
                     // This is an observation for one reversible upgrade. Do not
                     // turn a bad historical view into failure of live controls.
-                    store.prepare_upgrade_audit()
+                    store.prepare_upgrade_audit(cancelled)
                 };
                 let _ = reply.send(result);
             }
@@ -7915,7 +7929,10 @@ impl StateStore {
         )
     }
 
-    fn prepare_upgrade_audit(&self) -> Result<UpgradeAudit, PersistenceError> {
+    fn prepare_upgrade_audit(
+        &self,
+        cancelled: Arc<AtomicBool>,
+    ) -> Result<UpgradeAudit, PersistenceError> {
         self.require_committed_read()?;
         self.validate_recovery_identity()?;
         if self.upgrade_audit.active() {
@@ -7950,7 +7967,7 @@ impl StateStore {
             ));
         }
         let control = Arc::new(UpgradeAuditControl {
-            cancelled: AtomicBool::new(false),
+            cancelled,
             interrupt: connection.get_interrupt_handle(),
             finished: Mutex::new(false),
             changed: Condvar::new(),
@@ -7961,6 +7978,11 @@ impl StateStore {
         connection
             .progress_handler(1024, Some(move || cancel.cancelled.load(Ordering::Acquire)))
             .map_err(PersistenceError::database)?;
+        #[cfg(test)]
+        if let Some(barrier) = mutex_lock(&self.test_hooks.upgrade_registration_barrier).take() {
+            let _ = barrier.reached.send(());
+            let _ = barrier.release.recv();
+        }
         *mutex_lock(&self.upgrade_audit.0) = Some(Arc::clone(&control));
         Ok(UpgradeAudit {
             connection: Some(connection),
@@ -11373,6 +11395,50 @@ mod tests {
     use crate::resources::ResourceLimits;
 
     #[test]
+    fn upgrade_audit_cancellation_before_registration_is_not_lost() {
+        let temp = TempDir::new().unwrap();
+        let (persistence, _) = Persistence::open(temp.path().join("state")).unwrap();
+        let identity = persistence.runtime_id();
+        let (reached, entered) = std::sync::mpsc::sync_channel(0);
+        let (release, resume) = std::sync::mpsc::sync_channel(0);
+        *mutex_lock(&persistence.inner.test_hooks.upgrade_registration_barrier) =
+            Some(super::FinalizeTestBarrier {
+                reached,
+                release: resume,
+            });
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let worker_cancelled = Arc::clone(&cancelled);
+        let owner = persistence.clone();
+        let (done, result) = std::sync::mpsc::sync_channel(0);
+        let worker = std::thread::spawn(move || {
+            let _ = done.send(owner.preflight_upgrade_history(worker_cancelled));
+        });
+        entered.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(!persistence.inner.upgrade_audit.active());
+        // The real read transaction exists, but its interrupt handle is not
+        // registered. A slot-only interrupt would lose this cancellation.
+        cancelled.store(true, Ordering::Release);
+        persistence.cancel_upgrade_audit();
+        release.send(()).unwrap();
+        let outcome = result.recv_timeout(Duration::from_secs(5)).unwrap();
+        worker.join().unwrap();
+        assert!(outcome.is_err_and(|error| error.to_string().contains("audit cancelled")));
+        assert!(!persistence.inner.upgrade_audit.active());
+        assert!(!persistence.inner.shutdown.load(Ordering::Acquire));
+        assert!(!persistence.is_failed());
+        let next_upgrade = Arc::new(AtomicBool::new(false));
+        persistence
+            .preflight_upgrade_history(Arc::clone(&next_upgrade))
+            .unwrap();
+        persistence.cancel_upgrade_audit();
+        assert!(
+            !next_upgrade.load(Ordering::Acquire),
+            "completed audit slots cannot cancel the later extraction phase"
+        );
+        assert_eq!(persistence.runtime_id(), identity);
+    }
+
+    #[test]
     fn upgrade_audit_snapshot_keeps_durable_consumers_serving() {
         let temp = TempDir::new().unwrap();
         let state = temp.path().join("state");
@@ -11391,7 +11457,9 @@ mod tests {
         persistence.barrier().unwrap();
         let (entered, release) = persistence.pause_next_upgrade_preflight();
         let audit_owner = persistence.clone();
-        let audit = std::thread::spawn(move || audit_owner.preflight_upgrade_history());
+        let audit = std::thread::spawn(move || {
+            audit_owner.preflight_upgrade_history(Arc::new(AtomicBool::new(false)))
+        });
         entered.recv_timeout(Duration::from_secs(5)).unwrap();
         expect_queued(one.append(first.id, replay(vec![chunk(4, b"tail")])));
         expect_queued(two.append(second.id, replay(vec![chunk(5, b"more")])));
@@ -11444,7 +11512,9 @@ mod tests {
                 hooks,
             )
             .unwrap();
-            let audit = store.prepare_upgrade_audit().unwrap();
+            let audit = store
+                .prepare_upgrade_audit(Arc::new(AtomicBool::new(false)))
+                .unwrap();
             let control = Arc::clone(&audit.control);
             let (entered_tx, entered_rx) = std::sync::mpsc::channel();
             let audit_thread = std::thread::spawn(move || {
@@ -11490,7 +11560,9 @@ mod tests {
             hooks,
         )
         .unwrap();
-        let audit = store.prepare_upgrade_audit().unwrap();
+        let audit = store
+            .prepare_upgrade_audit(Arc::new(AtomicBool::new(false)))
+            .unwrap();
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
         let cancel = Arc::clone(&audit.control);
         let entered = std::sync::atomic::AtomicBool::new(false);
@@ -11517,7 +11589,9 @@ mod tests {
         assert!(worker.join().unwrap().is_err());
         assert!(!store.upgrade_audit.active());
         store.truncate_wal_to_zero().unwrap();
-        let fresh = store.prepare_upgrade_audit().unwrap();
+        let fresh = store
+            .prepare_upgrade_audit(Arc::new(AtomicBool::new(false)))
+            .unwrap();
         fresh.validate().unwrap();
     }
 
@@ -11532,7 +11606,9 @@ mod tests {
             hooks,
         )
         .unwrap();
-        let audit = store.prepare_upgrade_audit().unwrap();
+        let audit = store
+            .prepare_upgrade_audit(Arc::new(AtomicBool::new(false)))
+            .unwrap();
         let version = audit.data_version;
         let external = Connection::open(&store.database_path).unwrap();
         external
@@ -11547,7 +11623,9 @@ mod tests {
         external
             .execute("UPDATE runtime_meta SET current_epoch=?1", [&store.epoch])
             .unwrap();
-        let fresh = store.prepare_upgrade_audit().unwrap();
+        let fresh = store
+            .prepare_upgrade_audit(Arc::new(AtomicBool::new(false)))
+            .unwrap();
         let version = fresh.data_version;
         fresh.validate().unwrap();
         drop(fresh);

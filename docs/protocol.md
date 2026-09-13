@@ -1066,7 +1066,12 @@ Before that gate closes, the original persistence owner lends one read-only
 snapshot to the upgrade's history validator. The listener, live controls and
 original durable writer keep serving. Required WAL funding or destructive replay
 maintenance cancels this weak reader and waits for its connection to close;
-only that upgrade is refused, without relaxing storage bounds. A historical
+only that upgrade is refused, without relaxing storage bounds. If the original
+socket publication is lost or cannot be verified, the upgrade yields to the
+same [publication owner](architecture.md#socket-publication-and-identity):
+only the upgrade and its audit are cancelled, and publication repair waits for
+the worker's actual extraction outcome. Healthy durable service is not shut
+down. A historical
 integrity failure or external store change refuses this upgrade with the original live owners intact,
 as specified by the [planned exec contract](architecture.md#planned-exec-in-place-upgrade).
 Incoming recovery still validates the complete store; this preflight does not
