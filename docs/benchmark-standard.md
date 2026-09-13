@@ -74,6 +74,19 @@ consumer/provider acceptance remains separately named. Level B, imported tmux,
 remote endpoints, cross-generation handoff and host-reboot/crash-time PTY
 adoption are never inferred from native Level A tests.
 
+## Routine comparison report
+
+Publish one detailed table for each progress report. The four measurement
+columns are tmux, the last public integration, the frozen benchmark build,
+and the repair build, in that order. Identify all four artifacts. Keep
+every measured metric visible, including first-attempt outcomes, observation
+counts, timing distributions, throughput, memory, storage, CPU, and recovery.
+Give the repair's verdict against the frozen build and the public integration
+on every row. Use matched runs for directional verdicts and label cross-batch
+values as reference evidence. Mark measurements missing or inapplicable and
+preserve the original result when an instrumented run investigates a failure.
+Formal comparison campaigns keep their full baseline matrix and artifacts.
+
 ## Measurement rules
 
 Record every attempted operation, its outcome and monotonic timestamps. A
