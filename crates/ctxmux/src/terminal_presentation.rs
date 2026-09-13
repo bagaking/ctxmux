@@ -234,3 +234,92 @@ fn write_transcript(replay: &[u8], output: &mut impl Write) -> io::Result<()> {
     }
     output.write_all(&replay.as_bytes()[start..])
 }
+
+#[cfg(test)]
+mod tests {
+    use super::PendingCarry;
+
+    #[test]
+    fn diagnostic_and_end_between_live_fragments_cannot_complete_historical_control() {
+        let mut carry = PendingCarry::from_history(b"\x1b[".to_vec());
+        let mut output = Vec::new();
+        carry.write_live(b"0", &mut output).unwrap();
+        assert!(output.is_empty());
+        output.extend_from_slice(b"ctxmux: geometry changed\n");
+        carry.write_live(b"c", &mut output).unwrap();
+        assert_eq!(output, b"ctxmux: geometry changed\n\x1b[0c");
+
+        let mut carry = PendingCarry::from_history(b"\x1b[".to_vec());
+        let mut output = Vec::new();
+        carry.write_live(b"0", &mut output).unwrap();
+        carry.finish(&mut output).unwrap();
+        assert_eq!(output, b"\x180");
+
+        let mut carry = PendingCarry::from_history(b"\x1b[".to_vec());
+        let mut output = Vec::new();
+        carry.finish(&mut output).unwrap();
+        assert!(output.is_empty());
+    }
+
+    #[test]
+    fn split_unicode_cannot_reintroduce_c1_control() {
+        let mut output = Vec::new();
+        let mut carry = PendingCarry::from_history(b"\xc2".to_vec());
+        carry.write_live(b"\x9bc", &mut output).unwrap();
+        assert_eq!(output, "\u{fffd}c".as_bytes());
+
+        let mut output = Vec::new();
+        let mut carry = PendingCarry::from_history(b"\xe6\xb1".to_vec());
+        carry.write_live(b"\x89", &mut output).unwrap();
+        assert_eq!(output, "汉".as_bytes());
+    }
+
+    #[test]
+    fn physical_seed_keeps_generated_controls_and_replaces_c1_in_older_peer_text() {
+        let mut output = Vec::new();
+        super::write_seed(
+            "\x1b]0;title\u{9c}\u{9b}6n\x07\x1b[32m画面".as_bytes(),
+            &mut output,
+        )
+        .unwrap();
+        assert_eq!(
+            output,
+            "\x1b]0;title\u{fffd}\u{fffd}6n\x07\x1b[32m画面".as_bytes()
+        );
+    }
+
+    #[test]
+    fn replay_carry_excludes_completed_effects_and_keeps_supported_partial_sequences() {
+        let cases: &[(&[u8], Option<&[u8]>)] = &[
+            (b"\x1b[6n\x1b[6\r\n\x07", Some(b"\x1b[6")),
+            (b"\x1b]10;?\x1b", Some(b"\x1b")),
+            (b"\x1b]10;?\x1b\\", Some(b"")),
+            (b"\x1bP$qm", Some(b"\x1bP$qm")),
+            (b"\x1bP$qm\x1b", Some(b"\x1b")),
+            (b"\x1b[1?;", None),
+            (b"\xc3(", Some(b"")),
+            (b"\xe6\xb1", Some(b"\xe6\xb1")),
+        ];
+        for (bytes, wanted) in cases {
+            let mut parser = vt100::Parser::new(24, 80, 0);
+            let mut carry = Some(Vec::new());
+            for byte in bytes.iter() {
+                parser.process_tracking_carry(std::slice::from_ref(byte), &mut carry);
+            }
+            assert_eq!(carry.as_deref(), *wanted, "historical bytes {bytes:?}");
+        }
+    }
+
+    #[test]
+    fn only_the_unfinished_sequence_can_exhaust_its_carry_allowance() {
+        for introducer in [b"\x1b[".as_slice(), b"\x1b]", b"\x1bPq"] {
+            let mut parser = vt100::Parser::new(24, 80, 0);
+            let mut carry = Some(Vec::new());
+            parser.process_tracking_carry(introducer, &mut carry);
+            parser.process_tracking_carry(&[b'1'; 4096], &mut carry);
+            assert!(carry.is_none());
+            parser.process_tracking_carry(b"\x1b[6", &mut carry);
+            assert_eq!(carry.as_deref(), Some(b"\x1b[6".as_slice()));
+        }
+    }
+}

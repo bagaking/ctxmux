@@ -230,11 +230,24 @@ async fn controlling_pty_attach_restores_terminal_and_leaves_the_run_alive() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn controlling_pty_attach_paints_current_screen_not_csi_history() {
+    check_controlling_pty_history(TerminalSize { rows: 24, cols: 80 }).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn controlling_pty_attach_projects_verified_history_at_different_geometry() {
+    check_controlling_pty_history(TerminalSize {
+        rows: 39,
+        cols: 101,
+    })
+    .await;
+}
+
 #[allow(
     clippy::too_many_lines,
     reason = "one controlling-PTY attach must keep reconstruction, detach, and cleanup auditable"
 )]
-async fn controlling_pty_attach_paints_current_screen_not_csi_history() {
+async fn check_controlling_pty_history(physical_size: TerminalSize) {
     let directory = tempfile::tempdir().expect("create CLI screen fixture directory");
     let socket = directory.path().join("ctxmux.sock");
     let server = tokio::spawn(ctxmux_daemon::serve(socket.clone()));
@@ -257,7 +270,7 @@ async fn controlling_pty_attach_paints_current_screen_not_csi_history() {
                 "-c".to_owned(),
                 concat!(
                     "trap '' WINCH; stty -echo; ",
-                    "printf 'STALE\\n'; ",
+                    "printf 'STALE\\n\\033[6n\\033[c'; ",
                     "printf '\\033[2J\\033[H'; ",
                     "printf 'READY\\n'; ",
                     "while IFS= read -r _; do :; done"
@@ -302,8 +315,8 @@ async fn controlling_pty_attach_paints_current_screen_not_csi_history() {
 
     let pair = native_pty_system()
         .openpty(PtySize {
-            rows: 24,
-            cols: 80,
+            rows: physical_size.rows,
+            cols: physical_size.cols,
             pixel_width: 0,
             pixel_height: 0,
         })
@@ -353,6 +366,8 @@ async fn controlling_pty_attach_paints_current_screen_not_csi_history() {
         "interactive attach replayed erased CSI history; output={}",
         String::from_utf8_lossy(&mutex_lock(&observed.0))
     );
+    assert!(!contains_bytes(&observed, b"\x1b[6n"));
+    assert!(!contains_bytes(&observed, b"\x1b[c"));
 
     writer
         .write_all(&[0x02, b'd'])
