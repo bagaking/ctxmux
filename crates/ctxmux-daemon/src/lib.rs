@@ -13259,6 +13259,33 @@ mod tests {
     }
 
     #[test]
+    fn terminal_replay_preserves_the_overlap_with_durable_history() {
+        let block = super::REPLAY_CACHE_BLOCK_BYTES;
+        let mut output = OutputLog::new(crate::retention::RetentionBudget::with_limits(
+            u64::MAX,
+            3 * block,
+        ));
+        for byte in b"abc" {
+            output.push(vec![*byte; block]);
+        }
+        let committed = (block + 10) as u64;
+        assert_eq!(output.trim_front_bounded(block + 8, block + 8), block + 8);
+        let replay = output.durable_replay(committed);
+        assert_eq!(replay.chunks.len(), 2);
+        assert_eq!(replay.chunks[0].start_byte, (block + 8) as u64);
+        assert_eq!(replay.chunks[0].data, vec![b'b'; block - 8]);
+        assert_eq!(replay.chunks[1].data, vec![b'c'; block]);
+        assert_eq!(replay.first_available_byte, 0);
+        assert!(!replay.truncated);
+
+        let head = output.mark_source_gap();
+        let replay = output.durable_replay(head);
+        assert!(replay.chunks.is_empty());
+        assert_eq!(replay.latest_output_bytes, head);
+        assert!(replay.truncated);
+    }
+
+    #[test]
     fn replay_keeps_a_tmux_source_gap_visible_to_late_attachments() {
         let mut output =
             OutputLog::with_initial_truncation(crate::retention::RetentionBudget::production());
