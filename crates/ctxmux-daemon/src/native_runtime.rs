@@ -7,7 +7,7 @@ use std::{
     os::unix::net::UnixStream,
     panic::AssertUnwindSafe,
     sync::{
-        Arc, Mutex, Weak,
+        Arc, Mutex, RwLock, Weak,
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     },
@@ -43,7 +43,7 @@ type AfterWait = Box<dyn FnOnce() + Send + 'static>;
 
 #[derive(Clone)]
 pub(crate) struct OwnerWake {
-    writer: Arc<Mutex<Option<UnixStream>>>,
+    writer: Arc<RwLock<Option<UnixStream>>>,
 }
 
 impl OwnerWake {
@@ -53,7 +53,7 @@ impl OwnerWake {
         writer.set_nonblocking(true)?;
         Ok((
             Self {
-                writer: Arc::new(Mutex::new(Some(writer))),
+                writer: Arc::new(RwLock::new(Some(writer))),
             },
             reader,
         ))
@@ -61,28 +61,34 @@ impl OwnerWake {
 
     fn unavailable() -> Self {
         Self {
-            writer: Arc::new(Mutex::new(None)),
+            writer: Arc::new(RwLock::new(None)),
         }
     }
 
     pub(crate) fn wake(&self) {
-        let mut writer_owner = mutex_lock(&self.writer);
-        let Some(writer) = writer_owner.as_mut() else {
+        // The shared lock pins the endpoint through one nonblocking byte write.
+        // Only retiring the failed endpoint needs exclusive access.
+        let result = {
+            let owner = crate::read_lock(&self.writer);
+            let Some(mut writer) = owner.as_ref() else {
+                return;
+            };
+            writer.write(&[1])
+        };
+        let Err(error) = result else {
             return;
         };
-        match writer.write(&[1]) {
-            Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
-            Err(error) if error.kind() == io::ErrorKind::BrokenPipe => {
-                *writer_owner = None;
-            }
-            Err(error) => {
-                let _ = crate::diagnostics::record(format_args!(
-                    "ctxmuxd native owner wake failed: {error}"
-                ));
-                writer.shutdown(std::net::Shutdown::Both).ok();
-                *writer_owner = None;
-            }
+        if error.kind() == io::ErrorKind::WouldBlock {
+            return;
+        }
+        let failed = crate::write_lock(&self.writer).take();
+        if let Some(writer) = failed
+            && error.kind() != io::ErrorKind::BrokenPipe
+        {
+            let _ = crate::diagnostics::record(format_args!(
+                "ctxmuxd native owner wake failed: {error}"
+            ));
+            writer.shutdown(std::net::Shutdown::Both).ok();
         }
     }
 }
