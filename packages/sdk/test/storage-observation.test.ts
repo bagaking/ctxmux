@@ -88,6 +88,60 @@ async function endpoint(reply: (frame: any, socket: Socket) => void) {
 const send = (socket: Socket, value: unknown) =>
   socket.write(JSON.stringify(value) + "\n");
 
+for (const phase of ["hello", "response"] as const) {
+  test(`storage cancellation closes its exact ${phase} wire and leaves the owner readable`, async () => {
+    let entered!: () => void;
+    const reached = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    let closed: Promise<void> | undefined;
+    let hold = true;
+    const owner = await endpoint((message, socket) => {
+      if (hold && (phase === "hello" || message.type === "request")) {
+        closed = new Promise<void>((resolve) => socket.once("close", resolve));
+        entered();
+      } else if (message.type === "hello")
+        send(socket, { type: "hello", runtime });
+      else send(socket, frame(observation));
+    });
+    const controller = new AbortController();
+    const client = new CtxmuxClient({
+      socketPath: owner.socketPath,
+      expectedRuntimeIdentity: runtime,
+    });
+    const original = client.observeStorage(runId, {
+      signal: controller.signal,
+    });
+    void original.catch(() => {});
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await reached;
+      controller.abort(new Error("cancel this reader"));
+      await Promise.race([
+        (async () => {
+          await assert.rejects(original);
+          await closed;
+        })(),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(
+            () => reject(new Error("cancelled storage socket stayed open")),
+            500,
+          );
+        }),
+      ]);
+      hold = false;
+      assert.deepEqual(await client.observeStorage(runId), {
+        runtime,
+        observation,
+      });
+    } finally {
+      clearTimeout(timer);
+      await owner.close();
+      await original.catch(() => {});
+    }
+  });
+}
+
 test("creation failures preserve separate process and transaction outcomes", () => {
   const error = {
     code: "persistence" as const,
