@@ -446,6 +446,50 @@ async fn memory_capacity_rejects_before_spawn_then_replaces_one_quiescent_termin
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn registry_pressure_keeps_the_slot_until_detached_native_descriptors_close() {
+    let manager = Arc::new(RunManager::with_instance_stats_and_resources(
+        ctxmux_protocol::DaemonInstanceId::new(),
+        crate::qualification_stats::QualificationStats::default(),
+        crate::ResourceLimits {
+            live_runs: Some(1),
+            ..crate::ResourceLimits::default()
+        },
+    ));
+    let server = InProcessServer::start(Arc::clone(&manager));
+    let started = server.client.start(long_running_spec()).await.unwrap();
+    let run = manager.pin(started.id).unwrap();
+    let control = run.native_control().unwrap().clone();
+
+    // Hold the PTY owners until a later Native turn confirms the entry and
+    // retirement callback have both finished.
+    server.client.stop_once(started.id).await.unwrap();
+    assert!(control.entry_retired());
+    assert!(manager.native_runs.handoff_ready(started.id).unwrap());
+    assert!(control.master_raw_fd().is_some());
+    drop(control);
+
+    // Hold the exact interleaving after collection detaches handles and before
+    // it drops them outside the Registry lock. Pressure may now race to fund
+    // the next Start with a single available physical slot.
+    let detached = run.detach_collection_resources().unwrap().unwrap();
+    assert!(run.native_control().unwrap().master_raw_fd().is_none());
+    let concurrent = manager
+        .registry
+        .reserve_memory_publication(RunId::new(), None, 256);
+    assert!(
+        concurrent.is_err_and(|error| error.code == ErrorCode::RunCapacity),
+        "Registry pressure released the physical slot before its detached PTY closed"
+    );
+
+    drop(detached);
+    let successor = manager
+        .registry
+        .reserve_memory_publication(RunId::new(), None, 256)
+        .expect("closing the original PTY funds the successor in the same slot");
+    drop(successor);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn removing_a_terminal_run_frees_a_slot_that_a_capacity_rejected_start_then_uses() {
     let (manager, _hook) = capacity_test_manager(1);
     let temp = tempfile::tempdir().expect("create removal capacity fixture");
