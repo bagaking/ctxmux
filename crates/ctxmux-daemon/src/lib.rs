@@ -29,11 +29,13 @@ use std::{
 
 mod adopted_pty;
 mod attachment;
+mod command_connection;
 mod creation;
 mod diagnostics;
 mod fd_budget;
 mod foreground_observation;
 mod handoff;
+mod input_channel;
 mod live_event_journal;
 mod native_control;
 mod native_output;
@@ -2343,6 +2345,10 @@ impl RunManager {
                 1,
             ),
             (RUNTIME_CAPABILITY_NATIVE_START.to_owned(), 1),
+            (
+                ctxmux_protocol::RUNTIME_CAPABILITY_NATIVE_INPUT_CHANNEL.to_owned(),
+                1,
+            ),
             (
                 ctxmux_protocol::RUNTIME_CAPABILITY_NATIVE_INPUT_RANGE.to_owned(),
                 1,
@@ -7823,6 +7829,9 @@ async fn handle_connection(
         UpgradeRequestAdmission::Sealed => return Ok(()),
     };
     match request {
+        Request::OpenInput { id } => {
+            return input_channel::handle(wire, manager, id, request_permit).await;
+        }
         Request::Attach {
             id,
             after_byte,
@@ -8043,7 +8052,9 @@ async fn execute_request(
             Ok(short_control_response(&run, run.signal(signal).await))
         }
         Request::Stop { operation } => recoverable_stop_response(manager, operation).await,
-        Request::Attach { .. } | Request::AttachRecoverableStop { .. } => Err(ProtocolError::new(
+        Request::OpenInput { .. }
+        | Request::Attach { .. }
+        | Request::AttachRecoverableStop { .. } => Err(ProtocolError::new(
             ErrorCode::Internal,
             "attach request reached short-lived request handler",
         )),

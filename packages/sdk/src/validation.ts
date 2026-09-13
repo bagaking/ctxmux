@@ -58,6 +58,10 @@ export function validateServerFrame(value: unknown): ServerFrame {
       exactFields(frame, "$frame", ["type", "response"]);
       response(frame.response, "$frame.response");
       break;
+    case "input_opened":
+      exactFields(frame, "$frame", ["type", "run"]);
+      runInfo(frame.run, "$frame.run");
+      break;
     case "attached":
       exactFields(frame, "$frame", ["type", "snapshot"]);
       attachedHeader(frame.snapshot, "$frame.snapshot");

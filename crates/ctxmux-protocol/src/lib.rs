@@ -12,13 +12,16 @@ use ts_rs::TS;
 use uuid::Uuid;
 
 /// Current protocol generation developed in this repository.
-pub const PROTOCOL_VERSION: u16 = 24;
+pub const PROTOCOL_VERSION: u16 = 25;
 
 /// Start a daemon-owned native Run.
 pub const RUNTIME_CAPABILITY_NATIVE_START: &str = "native.start";
 
 /// Read one complete native foreground group without changing its Run.
 pub const RUNTIME_CAPABILITY_FOREGROUND_OBSERVATION: &str = "native.foreground_observation";
+
+/// Open an exact native Run input connection independent of output.
+pub const RUNTIME_CAPABILITY_NATIVE_INPUT_CHANNEL: &str = "native.input_channel";
 
 /// Return the exact applied byte range for one ordinary native Input.
 pub const RUNTIME_CAPABILITY_NATIVE_INPUT_RANGE: &str = "native.input_range";
@@ -1660,6 +1663,8 @@ pub enum Request {
     /// replacement candidate. It never forces a live Run down: a running,
     /// attached, or otherwise still-owned Run is refused with a typed error.
     Remove { id: RunId },
+    /// Open one native Run input connection without subscribing to output.
+    OpenInput { id: RunId },
     /// Write bytes to a live Run's PTY.
     Input { id: RunId, data: Vec<u8> },
     /// Write one caller-keyed native Input whose result survives reconnect.
@@ -2449,6 +2454,8 @@ pub enum ServerFrame {
     Hello { runtime: RuntimeIdentity },
     /// Result of one request or composite attachment control phase.
     Response { response: Response },
+    /// Exact Run facts from this input-only connection's opening.
+    InputOpened { run: RunInfo },
     /// Initial attachment metadata. Retained output follows as event frames.
     Attached { snapshot: AttachedHeader },
     /// Initial replay lost a prefix while pages were being streamed. The

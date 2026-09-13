@@ -1,6 +1,10 @@
 //! Replay join and correlated control delivery for one attachment connection.
+use super::command_connection::{
+    PendingAdmissions, PendingResults, observe_command_id, pending_result, push_admission,
+    queue_input_admission, send_command_result,
+};
 
-use std::{collections::VecDeque, future::Future, sync::Arc};
+use std::sync::Arc;
 
 use ctxmux_protocol::{
     AttachedHeader, AttachedSnapshot, AttachmentCommandId, AttachmentView, ClientFrame,
@@ -8,14 +12,14 @@ use ctxmux_protocol::{
     OutputReplayHeader, ProtocolError, RecoverableStop, Response, RunEvent, RunId, RunSignal,
     RunState, ServerFrame, TerminalSize,
 };
-use futures_util::{FutureExt, StreamExt, future::BoxFuture, stream::FuturesUnordered};
+use futures_util::StreamExt;
 use tokio::{net::UnixStream, sync::broadcast};
 use tokio_util::codec::{Framed, LinesCodec};
 
 #[cfg(test)]
 use super::AttachmentHookPoint;
 use super::{
-    ConnectionError, ControlResult, LiveEventCursor, Run, RunManager, UpgradeRequestAdmission,
+    ConnectionError, LiveEventCursor, Run, RunManager, UpgradeRequestAdmission,
     UpgradeRequestPermit, control_not_applied, invalid_request, receive, send, send_capped,
     upgrade_retry_error,
 };
@@ -535,95 +539,6 @@ struct ControlState {
     held_terminal: Option<RunEvent>,
 }
 
-struct CompletedCommand {
-    command_id: AttachmentCommandId,
-    outcome: ControlOutcome,
-    permit: Option<UpgradeRequestPermit>,
-    is_stop: bool,
-}
-
-type PendingResult = BoxFuture<'static, CompletedCommand>;
-type PendingResults = FuturesUnordered<PendingResult>;
-// Only the front admission is polled. Receiving later frames stays responsive,
-// but no later command can overtake an unadmitted earlier frame. Receipt waits
-// become independent futures as soon as the daemon queue owns the command.
-struct AdmissionFinished {
-    result: PendingResult,
-}
-struct PendingAdmission {
-    command_id: AttachmentCommandId,
-    is_stop: bool,
-    future: BoxFuture<'static, AdmissionFinished>,
-}
-type PendingAdmissions = VecDeque<PendingAdmission>;
-
-fn pending_result<F>(
-    command_id: AttachmentCommandId,
-    permit: Option<UpgradeRequestPermit>,
-    result: F,
-    is_stop: bool,
-) -> AdmissionFinished
-where
-    F: Future<Output = ControlResult> + Send + 'static,
-{
-    AdmissionFinished {
-        result: async move {
-            CompletedCommand {
-                command_id,
-                outcome: outcome(result.await),
-                permit,
-                is_stop,
-            }
-        }
-        .boxed(),
-    }
-}
-
-fn push_admission<F>(
-    run: &Run,
-    admissions: &mut PendingAdmissions,
-    command_id: AttachmentCommandId,
-    is_stop: bool,
-    future: F,
-) -> Result<(), ctxmux_protocol::ControlFailure>
-where
-    F: Future<Output = AdmissionFinished> + Send + 'static,
-{
-    // Charge the concrete future state and both erased future handles. PTY/
-    // allocator and FuturesUnordered bookkeeping remain separately measured RSS.
-    let bytes = std::mem::size_of_val(&future)
-        + std::mem::size_of::<crate::resources::BytePermit>()
-        + std::mem::size_of::<PendingAdmission>()
-        + std::mem::size_of::<PendingResult>();
-    let memory = run
-        .native_control()
-        .map_err(control_not_applied)?
-        .reserve_control_memory(bytes)
-        .ok_or_else(|| {
-            control_not_applied(ProtocolError::new(
-                ErrorCode::ControlBackpressure,
-                "daemon attachment admission-memory budget is full",
-            ))
-        })?;
-    admissions.push_back(PendingAdmission {
-        command_id,
-        is_stop,
-        future: async move {
-            let admission = future.await;
-            AdmissionFinished {
-                result: async move {
-                    let result = admission.result.await;
-                    drop(memory);
-                    result
-                }
-                .boxed(),
-            }
-        }
-        .boxed(),
-    });
-    Ok(())
-}
-
 enum ControlCommand {
     Input(Vec<u8>),
     Resize(TerminalSize),
@@ -679,33 +594,6 @@ impl ControlState {
         }
         Ok(())
     }
-}
-
-fn queue_input_admission(
-    run: &Arc<Run>,
-    admissions: &mut PendingAdmissions,
-    command_id: AttachmentCommandId,
-    data: Vec<u8>,
-    permit: UpgradeRequestPermit,
-) -> Result<(), ctxmux_protocol::ControlFailure> {
-    let control = run.native_control().map_err(control_not_applied)?.clone();
-    let memory = control.reserve_input_payload(data.len()).ok_or_else(|| {
-        control_not_applied(ProtocolError::new(
-            ErrorCode::ControlBackpressure,
-            "daemon attachment waiting-payload budget is full",
-        ))
-    })?;
-    push_admission(run, admissions, command_id, false, async move {
-        match control.begin_input_async_funded(data, memory).await {
-            Ok(pending) => pending_result(command_id, Some(permit), pending.resolve(), false),
-            Err(failure) => pending_result(
-                command_id,
-                Some(permit),
-                futures_util::future::ready(Err(failure)),
-                false,
-            ),
-        }
-    })
 }
 
 fn observation_closed_failure(recoverable: bool) -> ctxmux_protocol::ControlFailure {
@@ -930,43 +818,6 @@ fn split_snapshot(
         },
     };
     (header, chunks, terminal_state, terminal_restore)
-}
-
-fn observe_command_id(
-    last: &mut Option<AttachmentCommandId>,
-    command_id: AttachmentCommandId,
-) -> Result<(), ProtocolError> {
-    let valid = last.map_or(command_id.get() == 1, |last| command_id.get() > last.get());
-    if !valid {
-        return Err(ProtocolError::new(
-            ErrorCode::InvalidRequest,
-            "attachment command ids must start at 1 and then increase strictly",
-        ));
-    }
-    *last = Some(command_id);
-    Ok(())
-}
-
-fn outcome(result: ControlResult) -> ControlOutcome {
-    match result {
-        Ok(receipt) => ControlOutcome::Accepted { receipt },
-        Err(failure) => ControlOutcome::Rejected { failure },
-    }
-}
-
-async fn send_command_result(
-    wire: &mut Framed<UnixStream, LinesCodec>,
-    command_id: AttachmentCommandId,
-    outcome: ControlOutcome,
-) -> Result<(), ConnectionError> {
-    send(
-        wire,
-        &ServerFrame::CommandResult {
-            command_id,
-            outcome,
-        },
-    )
-    .await
 }
 
 #[cfg(test)]

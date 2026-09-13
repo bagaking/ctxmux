@@ -2,9 +2,7 @@ import { randomUUID } from "node:crypto";
 import {
   asError,
   bytes,
-  commandError,
   CtxmuxCommandError,
-  decodeReceipt,
   protocolError,
   type AttachmentControlAccepted,
   type ByteInput,
@@ -29,7 +27,8 @@ import {
   type RecoverableStopOperation,
 } from "./stop-operation.js";
 import { CtxmuxInvalidFrameError, validateServerFrame } from "./validation.js";
-import { encodeJsonLine, WireClosedError } from "./wire.js";
+import { WireClosedError } from "./wire.js";
+import { PendingCommands, type CommandWire } from "./pending-commands.js";
 import {
   emptyGapCauses,
   unionGapCauses,
@@ -38,15 +37,6 @@ import {
   type AttachmentGapLocalPressure,
 } from "./gap-observation.js";
 
-const MAX_ATTACHMENT_COMMAND_ID = 0xffff_ffff;
-// Per-attachment pipeline windows bound queued envelopes and payload while a
-// peer is slow. Count limits cover empty/small commands; byte limits cover large
-// commands. Exhaustion is explicit backpressure before enqueue, with recoverable
-// command identity preserved. These windows do not cap fleet/lifetime work;
-// independent short-client requests use the same public protocol.
-const MAX_PENDING_COMMANDS = 64;
-const MAX_PENDING_INPUT_COMMANDS = 32;
-const MAX_PENDING_INPUT_BYTES = 1024 * 1024;
 /** Per-attachment retained logical representation, not V8 heap/RSS. Binary
  * payload and UTF-8 JSON metadata have independent windows. Defaults derive
  * from the admitted protocol payload unit, not an event population requirement.
@@ -129,13 +119,6 @@ export class CtxmuxAttachmentObservationUnavailableError extends Error {
   }
 }
 
-interface AttachmentWire {
-  send(value: unknown): Promise<void>;
-  sendEncoded(payload: string): Promise<void>;
-  receive(): Promise<unknown>;
-  close(): void;
-}
-
 const runEventSources = new WeakMap<object, RunId>();
 
 /** @internal Bind one event to the Attachment owner used by Integration tests. */
@@ -156,8 +139,8 @@ export function runEventSource(event: RunEvent): RunId | undefined {
 
 /** Live TypeScript attachment to one daemon-owned Run. */
 export class Attachment {
-  readonly #wire: AttachmentWire;
-  readonly #pending = new Map<AttachmentCommandId, PendingCommand>();
+  readonly #wire: CommandWire;
+  readonly #commands: PendingCommands;
   readonly #events: (QueuedEvent | undefined)[] = [];
   #eventHead = 0;
   readonly #viewResources: AttachmentViewResourcePolicy;
@@ -176,9 +159,6 @@ export class Attachment {
     "runtimeId" | "daemonInstanceId"
   > | null;
   #state: AttachmentState = "open";
-  #nextCommandId: AttachmentCommandId | undefined = 1;
-  #pendingInputCommands = 0;
-  #pendingInputBytes = 0;
   #queuedEventBytes = 0;
   #eventWaiter: EventWaiter | undefined;
   #pendingOutputGap: QueuedEvent | undefined;
@@ -187,14 +167,13 @@ export class Attachment {
   #observationDiscontinuitySeen = false;
   #eventStreamEnded = false;
   #eventError: Error | undefined;
-  #pendingDrainedResolve: (() => void) | undefined;
   #detachAcknowledgementResolve: (() => void) | undefined;
   #detachAcknowledgementReject: ((error: Error) => void) | undefined;
   #detachPromise: Promise<void> | undefined;
   public readonly snapshot: AttachedSnapshot;
 
   public constructor(
-    wire: AttachmentWire,
+    wire: CommandWire,
     snapshot: AttachedSnapshot,
     resources: AttachmentViewResources = {},
     runtime?: RuntimeIdentity,
@@ -202,6 +181,11 @@ export class Attachment {
   ) {
     this.#viewResources = attachmentViewResourcePolicy(resources);
     this.#wire = wire;
+    this.#commands = new PendingCommands(
+      wire,
+      (error, code) => this.#terminate(error, code),
+      32,
+    );
     this.snapshot = snapshot;
     // Headers and synthetic terminal seeds advertise a position; only original
     // decoded replay chunks prove Output receipt and API delivery. An empty
@@ -285,7 +269,7 @@ export class Attachment {
       return;
     }
     this.#state = "closed";
-    this.#failPendingUnknown("attachment closed locally", "io");
+    this.#commands.close("attachment closed locally", "io");
     this.#finishEvents();
     this.#rejectDetach(
       new Error("attachment closed before detach acknowledgement"),
@@ -355,7 +339,7 @@ export class Attachment {
       throw new Error("attachment is already closed");
     }
     this.#state = "detaching";
-    await this.#waitForPendingCommands();
+    await this.#commands.drained();
     if (this.#isClosed()) {
       throw this.#eventError ?? new Error("attachment closed while detaching");
     }
@@ -387,81 +371,7 @@ export class Attachment {
         ),
       );
     }
-    if (this.#nextCommandId === undefined) {
-      return Promise.reject(new Error("attachment command IDs are exhausted"));
-    }
-    const localLimit = this.#admissionLimit(kind, inputBytes);
-    if (localLimit !== undefined) {
-      return Promise.reject(
-        new CtxmuxCommandError(
-          "control_backpressure",
-          `attachment command rejected by local ${localLimit} bound`,
-          "not_applied",
-        ),
-      );
-    }
-
-    const commandId = this.#nextCommandId;
-    let encodedFrame: string;
-    try {
-      encodedFrame = encodeJsonLine(frame(commandId));
-    } catch (error) {
-      return Promise.reject(
-        new CtxmuxCommandError(
-          "invalid_request",
-          asError(error).message,
-          "not_applied",
-        ),
-      );
-    }
-    this.#nextCommandId =
-      commandId === MAX_ATTACHMENT_COMMAND_ID ? undefined : commandId + 1;
-    const promise = new Promise<AttachmentControlAccepted<R>>(
-      (resolve, reject) => {
-        this.#pending.set(commandId, {
-          kind,
-          inputBytes,
-          resolve: (receipt) => resolve({ commandId, receipt: receipt as R }),
-          reject,
-        });
-      },
-    );
-    if (kind === "input") {
-      this.#pendingInputCommands += 1;
-      this.#pendingInputBytes += inputBytes;
-    }
-    void this.#sendCommand(encodedFrame);
-    return promise;
-  }
-
-  #admissionLimit(
-    kind: ControlReceipt["type"],
-    inputBytes: number,
-  ): string | undefined {
-    if (this.#pending.size >= MAX_PENDING_COMMANDS) {
-      return "total pending commands";
-    }
-    if (
-      kind === "input" &&
-      this.#pendingInputCommands >= MAX_PENDING_INPUT_COMMANDS
-    ) {
-      return "pending input commands";
-    }
-    if (
-      kind === "input" &&
-      inputBytes > MAX_PENDING_INPUT_BYTES - this.#pendingInputBytes
-    ) {
-      return "pending input bytes";
-    }
-    return undefined;
-  }
-
-  async #sendCommand(encodedFrame: string): Promise<void> {
-    try {
-      await this.#wire.sendEncoded(encodedFrame);
-    } catch (error) {
-      this.#terminate(asError(error), "io");
-    }
+    return this.#commands.issue<R>(kind, inputBytes, frame);
   }
 
   async #receivePump(): Promise<void> {
@@ -475,12 +385,12 @@ export class Attachment {
             }
             break;
           case "command_result":
-            if (!this.#settleCommand(frame.command_id, frame.outcome)) {
+            if (!this.#commands.settle(frame.command_id, frame.outcome)) {
               return;
             }
             break;
           case "detached":
-            if (this.#state !== "detaching" || this.#pending.size !== 0) {
+            if (this.#state !== "detaching" || this.#commands.size !== 0) {
               this.#protocolViolation(
                 "detach acknowledgement arrived outside a drained detach",
                 "$frame.detached",
@@ -518,66 +428,6 @@ export class Attachment {
         );
       }
     }
-  }
-
-  #settleCommand(
-    commandId: AttachmentCommandId,
-    outcome: Extract<
-      ServerFrame,
-      { readonly type: "command_result" }
-    >["outcome"],
-  ): boolean {
-    const pending = this.#pending.get(commandId);
-    if (pending === undefined) {
-      this.#protocolViolation(
-        "command result ID is unknown or already completed",
-        "$frame.command_result.command_id",
-      );
-      return false;
-    }
-    if (outcome.type === "rejected") {
-      this.#removePending(commandId, pending);
-      pending.reject(commandError(outcome.failure, commandId));
-      return true;
-    }
-    let receipt: ControlReceipt;
-    try {
-      receipt = decodeReceipt(
-        pending.kind,
-        outcome.receipt,
-        pending.inputBytes,
-      );
-    } catch (error) {
-      this.#protocolViolation(asError(error).message, "$frame.command_result");
-      return false;
-    }
-    this.#removePending(commandId, pending);
-    pending.resolve(receipt);
-    return true;
-  }
-
-  #removePending(
-    commandId: AttachmentCommandId,
-    pending: PendingCommand,
-  ): void {
-    this.#pending.delete(commandId);
-    if (pending.kind === "input") {
-      this.#pendingInputCommands -= 1;
-      this.#pendingInputBytes -= pending.inputBytes;
-    }
-    if (this.#pending.size === 0) {
-      this.#pendingDrainedResolve?.();
-      this.#pendingDrainedResolve = undefined;
-    }
-  }
-
-  #waitForPendingCommands(): Promise<void> {
-    if (this.#pending.size === 0) {
-      return Promise.resolve();
-    }
-    return new Promise((resolve) => {
-      this.#pendingDrainedResolve = resolve;
-    });
   }
 
   #offerEvent(event: RunEvent): boolean {
@@ -847,27 +697,13 @@ export class Attachment {
       return;
     }
     this.#state = "closed";
-    this.#failPendingUnknown(error.message, code);
+    this.#commands.close(error.message, code);
     if (!cleanEventEof) {
       this.#eventError = error;
     }
     this.#finishEvents();
     this.#rejectDetach(error);
     this.#wire.close();
-  }
-
-  #failPendingUnknown(message: string, code: ErrorCode): void {
-    const pending = [...this.#pending.entries()];
-    this.#pending.clear();
-    this.#pendingInputCommands = 0;
-    this.#pendingInputBytes = 0;
-    this.#pendingDrainedResolve?.();
-    this.#pendingDrainedResolve = undefined;
-    for (const [commandId, command] of pending) {
-      command.reject(
-        new CtxmuxCommandError(code, message, "unknown", commandId),
-      );
-    }
   }
 
   #finishEvents(): void {
@@ -906,13 +742,6 @@ export class Attachment {
 }
 
 type AttachmentState = "open" | "detaching" | "closed";
-
-interface PendingCommand {
-  readonly kind: ControlReceipt["type"];
-  readonly inputBytes: number;
-  readonly resolve: (receipt: ControlReceipt) => void;
-  readonly reject: (error: Error) => void;
-}
 
 interface QueuedEvent {
   readonly event: AttachmentEvent;

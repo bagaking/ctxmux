@@ -5,6 +5,7 @@ import type { ControlOutcome } from "./ControlOutcome.js";
 import type { ProtocolError } from "./ProtocolError.js";
 import type { Response } from "./Response.js";
 import type { RunEvent } from "./RunEvent.js";
+import type { RunInfo } from "./RunInfo.js";
 import type { RuntimeIdentity } from "./RuntimeIdentity.js";
 
 /**
@@ -13,6 +14,7 @@ import type { RuntimeIdentity } from "./RuntimeIdentity.js";
 export type ServerFrame =
   | { type: "hello"; runtime: RuntimeIdentity }
   | { type: "response"; response: Response }
+  | { type: "input_opened"; run: RunInfo }
   | { type: "attached"; snapshot: AttachedHeader }
   | {
       type: "replay_window";

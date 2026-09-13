@@ -1,3 +1,4 @@
+import { InputChannel } from "./input-channel.js";
 import { randomUUID } from "node:crypto";
 
 import {
@@ -781,6 +782,25 @@ export class CtxmuxClient {
       }),
       decodeSignalReceipt,
     );
+  }
+
+  /** Open one exact Run's input-only wire without replay or output observation. */
+  public async openInput(id: RunId): Promise<InputChannel> {
+    const { wire, runtime } = await this.#connectForDispatch();
+    try {
+      await wire.send({
+        type: "request",
+        request: { type: "open_input", id },
+      } satisfies ClientFrame);
+      const frame = serverFrame(await wire.receive());
+      if (frame.type === "error") throw protocolError(frame.error);
+      if (frame.type !== "input_opened" || frame.run.id !== id)
+        throw unexpected("exact Run input opening", frame.type);
+      return new InputChannel(wire, frame.run, runtime);
+    } catch (error) {
+      wire.close();
+      throw error;
+    }
   }
 
   public async attach(id: RunId, afterByte = 0): Promise<Attachment> {

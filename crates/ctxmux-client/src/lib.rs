@@ -4,9 +4,11 @@
 compile_error!("the first ctxmux native transport currently requires Unix sockets");
 
 mod attachment;
+mod input_channel;
 mod terminal_seed;
 
 pub use attachment::{Attachment, AttachmentEventLimits};
+pub use input_channel::InputChannel;
 pub use terminal_seed::{TerminalSeedLimits, TerminalSeedResourceError};
 
 use std::{
@@ -1195,6 +1197,30 @@ impl Client {
             }
             ServerFrame::Error { error } => Err(error.into()),
             _ => Err(ClientError::UnexpectedFrame("expected attached snapshot")),
+        }
+    }
+
+    /// Open an exact native Run input wire without replay or event observation.
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] if identity qualification or opening fails.
+    pub async fn open_input(&self, id: RunId) -> Result<InputChannel, ClientError> {
+        let (mut wire, runtime) = self.connect_for_dispatch().await?;
+        send(
+            &mut wire,
+            &ClientFrame::Request {
+                request: Request::OpenInput { id },
+            },
+        )
+        .await?;
+        match receive(&mut wire).await? {
+            ServerFrame::InputOpened { run } if run.id == id => {
+                Ok(InputChannel::new(wire, run, runtime))
+            }
+            ServerFrame::Error { error } => Err(error.into()),
+            _ => Err(ClientError::UnexpectedFrame(
+                "expected exact Run input opening",
+            )),
         }
     }
 
