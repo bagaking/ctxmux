@@ -112,8 +112,23 @@ data version still matches the version preceding validation. An intervening
 external commit refuses cleanup without changing the replay files; the write
 transaction prevents a new SQLite writer from invalidating the summary during
 cleanup. Maintenance after coordinate mutation collects its own current
-references. File safety checks and both complete application validations remain
-in force; no summary survives startup or serves as a durable cache.
+references. The post-normalization check still validates every Run's metadata,
+state, logical replay window and physical file bounds, plus the serving epoch.
+It reuses the first physical non-overlap proof because startup only reconciles
+lifecycle fields, publishes the epoch and, under page pressure, deletes complete
+confirmed prefix extents. No startup operation moves or extends surviving
+coordinates. A final writer exclusion and the same data-version fence prevent
+external SQL changes from borrowing this proof. No summary survives startup or
+serves as a durable cache.
+
+Filesystem funding is sampled separately from preparing an actual write.
+Optional generation packing and pressure-driven replay replacement are not
+startup prerequisites. The same persistence actor schedules them in bounded
+idle turns after initialization, preserving readable mixed-generation history
+while they proceed. A fragmented single generation also schedules an idle
+turn; if current retained bytes leave no useful space to reclaim, that turn
+clears its scheduling hint rather than spinning. Existing transaction funding,
+uncertain-outcome handling and original ordered debt remain authoritative.
 
 The persistence actor batches ordered output without adding a per-Run thread.
 Its bounded 1,024-command queue applies backpressure to the PTY reader instead

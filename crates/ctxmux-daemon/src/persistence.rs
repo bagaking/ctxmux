@@ -4337,6 +4337,14 @@ fn replay_payload(replay: &OutputReplay) -> usize {
     replay.chunks.iter().map(|chunk| chunk.data.len()).sum()
 }
 
+/// One filesystem observation for the next write. Sampling it never retires
+/// history or starts compaction; only the write owner consumes that funding.
+struct StorageWorkFunding {
+    available: u64,
+    scratch: u64,
+    compact: bool,
+}
+
 struct StartupRunningRow {
     id: String,
     metadata_bytes: u64,
@@ -4846,9 +4854,14 @@ impl StateStore {
     /// observation, not a reservation against unrelated host writers.
     #[allow(
         clippy::too_many_lines,
-        reason = "one owner resolves exact filesystem scratch, configured quotas and atomic prefix retirement together"
+        reason = "one observation derives filesystem scratch and both effective quotas without durable mutation"
     )]
-    fn prepare_storage_work(&mut self, payload: u64) -> Result<(), PersistenceError> {
+    fn observe_storage_funding(
+        &self,
+        payload: u64,
+    ) -> Result<StorageWorkFunding, PersistenceError> {
+        #[cfg(test)]
+        STORAGE_FUNDING_OBSERVATIONS.set(STORAGE_FUNDING_OBSERVATIONS.get() + 1);
         self.validate_recovery_identity()?;
         let resources = self.admission_limits.resources;
         let previous = self.effective_storage_policy();
@@ -4940,7 +4953,17 @@ impl StateStore {
             ));
             return Err(error);
         }
-        if compact {
+        Ok(StorageWorkFunding {
+            available,
+            scratch: work,
+            compact,
+        })
+    }
+
+    fn prepare_storage_work(&mut self, payload: u64) -> Result<(), PersistenceError> {
+        let funding = self.observe_storage_funding(payload)?;
+        let aggregate = self.effective_storage_policy().durable_replay_bytes;
+        if funding.compact {
             loop {
                 let retained: i64 = self
                     .connection
@@ -4956,14 +4979,14 @@ impl StateStore {
                 }
                 if !self.reclaim_confirmed_prefix(retained - aggregate, None)? {
                     return Err(PersistenceError::FilesystemCapacity {
-                        available: Some(available),
-                        required: work.saturating_add(retained),
+                        available: Some(funding.available),
+                        required: funding.scratch.saturating_add(retained),
                         detail: "confirmed suffix has no funded replacement scratch".to_owned(),
                     });
                 }
                 let _ = crate::diagnostics::record(format_args!(
                     "filesystem pressure retired oldest confirmed replay prefix; configured replay={:?}; effective replay={aggregate}; confirmed heads and recovery metadata preserved",
-                    resources.durable_replay_bytes
+                    self.admission_limits.resources.durable_replay_bytes
                 ));
             }
             self.force_compaction = true;
@@ -5174,6 +5197,7 @@ impl StateStore {
             }
         }
         store.validate_recovery_policy()?;
+        let validated_data_version = validated_replay.data_version;
         store.replay_cleanup_needed = !store.normalize_validated_replay_files(validated_replay)?;
         // A valid WAL left by the old unbounded maintenance path can exceed
         // today's write window. Recover/checkpoint it after integrity checks
@@ -5183,8 +5207,8 @@ impl StateStore {
         // but do not reject valid readable state merely because optional
         // compaction/append scratch is absent. Actual startup dirty-page work
         // still uses its existing WAL proof and cannot fake an epoch commit.
-        let prepared = store.prepare_storage_work(0);
-        let compact_funded = store.optional_recovery_maintenance(prepared)?;
+        let funding = store.observe_storage_funding(0).map(|_| ());
+        store.observe_recovery_funding(funding)?;
         let effective = store.effective_storage_policy();
         let _ = crate::diagnostics::record(format_args!(
             "storage configured database={:?}, replay={:?}, per_run={:?}; resolved database={} replay={} per_run={}; allowances observe available filesystem funding, not reserved host space",
@@ -5195,10 +5219,10 @@ impl StateStore {
             effective.durable_replay_bytes,
             effective.durable_run_output_bytes
         ));
-        if compact_funded {
-            let compacted = store.maybe_compact_replay();
-            store.optional_recovery_maintenance(compacted)?;
-        }
+        // Existing mixed generations and fragmented single generations are
+        // optional work for the same actor's idle turns, never a readiness gate.
+        store.compaction_pending |= file_len(&store.replay_dir.join(&store.replay_file))?
+            > store.replay_compaction_trigger_bytes();
         validate_physical_limits(
             state_dir,
             &store.replay_dir,
@@ -5208,8 +5232,7 @@ impl StateStore {
             admission_limits.resources,
         )?;
         store.normalize_startup()?;
-        validate_application_state(&store.connection, &store.replay_dir, &store.replay_file)?;
-        store.validate_operational_state()?;
+        store.validate_normalized_startup(validated_data_version)?;
         let recovered = load_recovered_bounded(
             &store.connection,
             &store.replay_dir,
@@ -5219,24 +5242,23 @@ impl StateStore {
         Ok((store, recovered))
     }
 
-    /// Optional replacement work cannot take away valid cold reads merely
-    /// because its proven-old physical write needs more host funding. Necessary
-    /// startup mutations keep their own actual page and commit proofs below.
-    fn optional_recovery_maintenance(
+    /// A resource observation cannot take away valid cold reads. Necessary
+    /// startup mutations still prove their own actual page and commit funding.
+    fn observe_recovery_funding(
         &mut self,
         result: Result<(), PersistenceError>,
-    ) -> Result<bool, PersistenceError> {
+    ) -> Result<(), PersistenceError> {
         match result.map_err(|error| self.write_capacity_error(error)) {
-            Ok(()) => Ok(true),
+            Ok(()) => Ok(()),
             Err(
                 error @ (PersistenceError::FilesystemCapacity { .. }
                 | PersistenceError::StorageUnavailable { .. }),
             ) => {
                 self.replay_cleanup_needed = true;
                 let _ = crate::diagnostics::record(format_args!(
-                    "optional recovery maintenance deferred: {error}"
+                    "recovery write funding unconfirmed: {error}"
                 ));
-                Ok(false)
+                Ok(())
             }
             Err(error) => Err(error),
         }
@@ -5638,6 +5660,36 @@ impl StateStore {
             Err(rollback_error) => Err(PersistenceError::Mutation(format!(
                 "{error}; startup normalization rollback failed: {rollback_error}"
             ))),
+        }
+    }
+
+    /// Startup changes only Run lifecycle fields and the epoch. A FULL retry
+    /// may delete complete confirmed prefix extents; it never moves or extends
+    /// surviving coordinates. These operations preserve the first full physical
+    /// non-overlap proof. Recheck every logical window and file bound, without
+    /// sorting all physical extents a second time. External SQL commits cannot
+    /// inherit that proof, even if they happened after initial file cleanup.
+    fn validate_normalized_startup(
+        &self,
+        validated_data_version: i64,
+    ) -> Result<(), PersistenceError> {
+        self.connection
+            .execute_batch("BEGIN IMMEDIATE")
+            .map_err(|error| PersistenceError::database_at(&self.connection, error))?;
+        let result = (|| {
+            if read_data_version(&self.connection)? != validated_data_version {
+                return Err(PersistenceError::Mutation(
+                    "persistent database changed during startup normalization".to_owned(),
+                ));
+            }
+            validate_run_records(&self.connection, &self.replay_dir)?;
+            self.validate_operational_state()
+        })();
+        let rollback = self.rollback_original_transaction();
+        match (result, rollback) {
+            (Ok(()), Ok(())) => Ok(()),
+            (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
+            (Err(error), Err(rollback_error)) => Err(combine_errors(&error, &rollback_error)),
         }
     }
 
@@ -7108,7 +7160,9 @@ impl StateStore {
             )));
         }
         self.prepare_storage_work(payload as u64)?;
-        self.compact_replay_step()?;
+        // This turn already funded payload and replacement scratch. Only idle
+        // maintenance needs a separate filesystem observation of its own.
+        self.compact_replay(Some(1))?;
         // Old and replacement generations share one scratch allowance. If
         // foreground writes consume that headroom, finish admitted maintenance
         // before accepting more payload, rather than latching ordinary growth.
@@ -8109,7 +8163,31 @@ impl StateStore {
     }
 
     fn compact_replay_step(&mut self) -> Result<(), PersistenceError> {
-        let result = self.compact_replay(Some(1));
+        let result = self.observe_storage_funding(0).and_then(|funding| {
+            let aggregate = self.effective_storage_policy().durable_replay_bytes;
+            let retained: i64 = self
+                .connection
+                .query_row(
+                    "SELECT replay_bytes FROM temp.persistence_accounting WHERE singleton=1",
+                    [],
+                    |row| row.get(0),
+                )
+                .map_err(|error| PersistenceError::database_at(&self.connection, error))?;
+            let retained = nonnegative_u64(retained, "confirmed replay funding")?;
+            if funding.compact && retained > aggregate {
+                if self.reclaim_confirmed_prefix(retained - aggregate, None)? {
+                    // Prefix retirement is its own bounded owner turn. Sample
+                    // funding again before copying any replacement payload.
+                    return Ok(());
+                }
+                return Err(PersistenceError::FilesystemCapacity {
+                    available: Some(funding.available),
+                    required: funding.scratch.saturating_add(retained),
+                    detail: "confirmed suffix has no funded replacement scratch".to_owned(),
+                });
+            }
+            self.compact_replay(Some(1))
+        });
         if result.is_err() {
             self.replay_cleanup_needed = true;
         }
@@ -8171,6 +8249,7 @@ impl StateStore {
                     .saturating_sub(nonnegative_u64(indexed, "indexed replay bytes")?)
                     < self.replay_compaction_trigger_bytes() / 2
             {
+                self.compaction_pending = false;
                 return Ok(());
             }
             let new_file = format!("replay-{}.bin", Uuid::new_v4());
@@ -9013,6 +9092,19 @@ fn validate_application_state_with_replay_files(
     active_replay_file: &str,
 ) -> Result<ValidatedReplayFiles, PersistenceError> {
     let data_version = read_data_version(connection)?;
+    validate_run_records(connection, replay_dir)?;
+    let referenced = validate_replay_extents(connection, replay_dir, active_replay_file)?;
+    Ok(ValidatedReplayFiles {
+        data_version,
+        referenced,
+    })
+}
+
+#[allow(clippy::too_many_lines)]
+fn validate_run_records(
+    connection: &Connection,
+    replay_dir: &Path,
+) -> Result<(), PersistenceError> {
     if validate_creation_retirement_domain(connection)? {
         let mut statement = connection
             .prepare("SELECT operation_key FROM creation_retirements")
@@ -9163,11 +9255,13 @@ fn validate_application_state_with_replay_files(
             truncated != 0,
         )?;
     }
-    let referenced = validate_replay_extents(connection, replay_dir, active_replay_file)?;
-    Ok(ValidatedReplayFiles {
-        data_version,
-        referenced,
-    })
+    Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    static REPLAY_GEOMETRY_VALIDATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static STORAGE_FUNDING_OBSERVATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Every durable extent is produced by the single append-only writer. A
@@ -9180,6 +9274,8 @@ fn validate_replay_extents(
     replay_dir: &Path,
     active_replay_file: &str,
 ) -> Result<HashMap<String, u64>, PersistenceError> {
+    #[cfg(test)]
+    REPLAY_GEOMETRY_VALIDATIONS.set(REPLAY_GEOMETRY_VALIDATIONS.get() + 1);
     validate_state_file(&replay_dir.join(active_replay_file))?;
     let mut referenced = HashMap::new();
     let mut file_size = 0_u64;
@@ -11613,6 +11709,229 @@ mod tests {
         }
         transaction.commit().unwrap();
         store
+    }
+
+    fn replay_coordinates(store: &StateStore) -> Vec<(i64, String, i64, i64, String, i64, i64)> {
+        store.connection.prepare(
+            "SELECT ordinal, run_id, start_byte, end_byte, data_file, data_offset, data_bytes FROM replay_chunks ORDER BY ordinal",
+        ).unwrap().query_map([], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?,row.get(6)?)))
+            .unwrap().collect::<Result<Vec<_>, _>>().unwrap()
+    }
+
+    #[test]
+    fn startup_serves_mixed_generations_before_optional_compaction() {
+        let temp = TempDir::new().unwrap();
+        let state_dir = temp.path().join("state");
+        let seeded = startup_replay_summary_fixture(&state_dir, 4096);
+        let before = replay_coordinates(&seeded);
+        drop(seeded);
+        super::REPLAY_GEOMETRY_VALIDATIONS.set(0);
+        let hooks = Arc::new(PersistenceTestHooks::default());
+        let (mut store, recovered) = StateStore::open(
+            &state_dir,
+            &AdmissionLimits::OPERATIONAL,
+            None,
+            Arc::clone(&hooks),
+        )
+        .unwrap();
+        assert_eq!(
+            super::REPLAY_GEOMETRY_VALIDATIONS.get(),
+            1,
+            "one full physical geometry proof before publication, not a second global sort"
+        );
+        assert_eq!(
+            replay_coordinates(&store),
+            before,
+            "startup must not migrate or retire indexed bytes"
+        );
+        assert_eq!(recovered.len(), 2);
+        assert!(recovered.iter().all(|run| {
+            run.replay
+                .chunks
+                .iter()
+                .flat_map(|chunk| &chunk.data)
+                .all(|byte| *byte == b'x')
+        }));
+        assert_eq!(hooks.compaction_storage_attempts.load(Ordering::Acquire), 0);
+        assert!(store.compaction_pending);
+        while store.compaction_pending {
+            store.compact_replay_step().unwrap();
+        }
+        assert!(hooks.compaction_storage_attempts.load(Ordering::Acquire) > 0);
+        assert_eq!(fs::read_dir(&store.replay_dir).unwrap().count(), 1);
+        let after = load_recovered(&store.connection, &store.replay_dir).unwrap();
+        for original in recovered {
+            assert_eq!(
+                after
+                    .iter()
+                    .find(|run| run.info.id == original.info.id)
+                    .unwrap()
+                    .replay,
+                original.replay
+            );
+        }
+    }
+
+    #[test]
+    fn startup_schedules_fragmented_single_generation_without_moving_it() {
+        let temp = TempDir::new().unwrap();
+        let state_dir = temp.path().join("state");
+        let seeded = startup_replay_summary_fixture(&state_dir, 1024);
+        seeded.connection.execute("DELETE FROM runs WHERE id IN (SELECT run_id FROM replay_chunks WHERE data_file != ?1)", [&seeded.replay_file]).unwrap();
+        let before = replay_coordinates(&seeded);
+        drop(seeded);
+        let (mut store, recovered) = StateStore::open(
+            &state_dir,
+            &AdmissionLimits::OPERATIONAL,
+            None,
+            Arc::new(PersistenceTestHooks::default()),
+        )
+        .unwrap();
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(replay_coordinates(&store), before);
+        assert!(
+            store.compaction_pending,
+            "single-generation fragmentation must retain its idle work trigger"
+        );
+        while store.compaction_pending {
+            store.compact_replay_step().unwrap();
+        }
+        assert_eq!(
+            file_len(&store.replay_dir.join(&store.replay_file)).unwrap(),
+            4096
+        );
+        assert_eq!(
+            load_recovered(&store.connection, &store.replay_dir).unwrap()[0].replay,
+            recovered[0].replay
+        );
+    }
+
+    #[test]
+    fn append_reuses_its_funding_for_bounded_compaction() {
+        let temp = TempDir::new().unwrap();
+        let (mut store, _) = StateStore::open(
+            &temp.path().join("state"),
+            &AdmissionLimits::OPERATIONAL,
+            None,
+            Arc::new(PersistenceTestHooks::default()),
+        )
+        .unwrap();
+        let ids = insert_valid_replay_test_runs(&mut store);
+        super::STORAGE_FUNDING_OBSERVATIONS.set(0);
+        store
+            .append_batch(&[(
+                ids[0],
+                replay(vec![chunk(0, b"original")]),
+                Arc::new(AtomicU64::new(0)),
+            )])
+            .unwrap();
+        assert_eq!(
+            super::STORAGE_FUNDING_OBSERVATIONS.get(),
+            1,
+            "one append must not resample the filesystem for an already funded maintenance step"
+        );
+        assert_eq!(
+            load_recovered(&store.connection, &store.replay_dir)
+                .unwrap()
+                .iter()
+                .find(|run| run.info.id == ids[0])
+                .unwrap()
+                .replay,
+            replay(vec![chunk(0, b"original")])
+        );
+    }
+
+    #[test]
+    fn startup_idle_hint_clears_when_live_bytes_need_no_compaction() {
+        let temp = TempDir::new().unwrap();
+        let state_dir = temp.path().join("state");
+        let seeded = startup_replay_summary_fixture(&state_dir, 1024);
+        seeded.connection.execute("DELETE FROM runs WHERE id IN (SELECT run_id FROM replay_chunks WHERE data_file != ?1)", [&seeded.replay_file]).unwrap();
+        seeded
+            .connection
+            .execute("UPDATE replay_chunks SET data_offset=start_byte", [])
+            .unwrap();
+        OpenOptions::new()
+            .write(true)
+            .open(seeded.replay_dir.join(&seeded.replay_file))
+            .unwrap()
+            .set_len(4096)
+            .unwrap();
+        let before = replay_coordinates(&seeded);
+        drop(seeded);
+        let hooks = Arc::new(PersistenceTestHooks::default());
+        let (mut store, recovered) = StateStore::open(
+            &state_dir,
+            &AdmissionLimits::OPERATIONAL,
+            None,
+            Arc::clone(&hooks),
+        )
+        .unwrap();
+        assert!(store.compaction_pending);
+        store.compact_replay_step().unwrap();
+        assert!(
+            !store.compaction_pending,
+            "a size hint without physical waste must not create endless idle work"
+        );
+        assert_eq!(hooks.compaction_storage_attempts.load(Ordering::Acquire), 0);
+        assert_eq!(replay_coordinates(&store), before);
+        assert_eq!(
+            load_recovered(&store.connection, &store.replay_dir).unwrap()[0].replay,
+            recovered[0].replay
+        );
+    }
+
+    #[test]
+    fn startup_geometry_proof_refuses_late_external_alias() {
+        let temp = TempDir::new().unwrap();
+        let mut store = startup_replay_summary_fixture(&temp.path().join("state"), 4);
+        let validated = super::validate_application_state_with_replay_files(
+            &store.connection,
+            &store.replay_dir,
+            &store.replay_file,
+        )
+        .unwrap();
+        let version = validated.data_version;
+        store.normalize_validated_replay_files(validated).unwrap();
+        store.normalize_startup().unwrap();
+        let external = Connection::open(&store.database_path).unwrap();
+        external
+            .execute(
+                "UPDATE replay_chunks SET data_file=?1 WHERE data_file != ?1",
+                [&store.replay_file],
+            )
+            .unwrap();
+        // Both logical Run windows still pass. Only the first geometry proof's
+        // version fence can prevent an external writer from borrowing it.
+        super::validate_run_records(&store.connection, &store.replay_dir).unwrap();
+        let error = store.validate_normalized_startup(version).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("changed during startup normalization")
+        );
+        assert!(store.connection.is_autocommit());
+    }
+
+    #[test]
+    fn startup_postconditions_keep_run_semantic_validation() {
+        let temp = TempDir::new().unwrap();
+        let mut store = startup_replay_summary_fixture(&temp.path().join("state"), 4);
+        let validated = super::validate_application_state_with_replay_files(
+            &store.connection,
+            &store.replay_dir,
+            &store.replay_file,
+        )
+        .unwrap();
+        let version = validated.data_version;
+        store.normalize_validated_replay_files(validated).unwrap();
+        store.normalize_startup().unwrap();
+        store
+            .connection
+            .execute("UPDATE runs SET replay_bytes=replay_bytes+1", [])
+            .unwrap();
+        assert!(store.validate_normalized_startup(version).is_err());
+        assert!(store.connection.is_autocommit());
     }
 
     #[test]
@@ -15755,13 +16074,15 @@ mod tests {
             "the crash must exercise a durable mixed-generation state"
         );
         drop(connection);
-        let (reopened, recovered) = StateStore::open(
+        let (mut reopened, recovered) = StateStore::open(
             &state_dir,
             &AdmissionLimits::OPERATIONAL,
             None,
             Arc::new(PersistenceTestHooks::default()),
         )
-        .expect("resume partially committed migration");
+        .expect("recover readable partially committed migration");
+        assert!(reopened.compaction_pending);
+        assert_eq!(fs::read_dir(&reopened.replay_dir).unwrap().count(), 2);
         let bytes = recovered[0]
             .replay
             .chunks
@@ -15774,6 +16095,9 @@ mod tests {
                 .map(|index| u8::try_from(index % 251).unwrap())
                 .collect::<Vec<_>>()
         );
+        while reopened.compaction_pending {
+            reopened.compact_replay_step().unwrap();
+        }
         assert_eq!(
             file_len(&reopened.replay_dir.join(&reopened.replay_file)).unwrap(),
             u64::try_from(count).unwrap()
@@ -15914,7 +16238,7 @@ mod tests {
                 String::from_utf8_lossy(&output.stderr)
             );
 
-            let (reopened, recovered) = StateStore::open(
+            let (mut reopened, recovered) = StateStore::open(
                 &state_dir,
                 &AdmissionLimits::OPERATIONAL,
                 None,
@@ -15923,6 +16247,9 @@ mod tests {
             .expect("reopen after replay compaction crash");
             assert_eq!(recovered.len(), 1);
             assert_eq!(recovered[0].replay, expected_replay);
+            while reopened.compaction_pending {
+                reopened.compact_replay_step().unwrap();
+            }
             let generation_files = fs::read_dir(&reopened.replay_dir)
                 .expect("read replay generations after crash recovery")
                 .map(|entry| entry.expect("read replay generation entry").path())
@@ -15949,13 +16276,14 @@ mod tests {
         let phase = env::var(REPLAY_COMPACTION_CRASH_PHASE)
             .expect("replay compaction crash helper receives a phase");
         let state_dir = PathBuf::from(state_dir);
-        let (_store, _recovered) = StateStore::open(
+        let (mut store, _recovered) = StateStore::open(
             &state_dir,
             &AdmissionLimits::OPERATIONAL,
             None,
             Arc::new(PersistenceTestHooks::default()),
         )
         .expect("open replay compaction crash helper store");
+        store.maybe_compact_replay().unwrap();
         panic!("replay compaction crash hook did not terminate at {phase}");
     }
 
@@ -19175,10 +19503,10 @@ mod tests {
     #[test]
     #[allow(
         clippy::too_many_lines,
-        reason = "both actual optional cold-maintenance paths prove rollback and necessary startup commit before original identity and byte recovery"
+        reason = "low and ample funding preserve startup identity and reads before an actual idle-copy FULL"
     )]
     fn policy_controlled_optional_compaction_full_preserves_cold_metadata_and_bytes() {
-        for (inline_prepare, database_full) in
+        for (low_funding, database_full) in
             [(false, false), (true, false), (false, true), (true, true)]
         {
             let temp = TempDir::new().unwrap();
@@ -19212,10 +19540,10 @@ mod tests {
             store.force_compaction = true;
             store.compact_replay_step().unwrap();
             assert!(store.compaction_pending);
-            if inline_prepare {
-                // Real unindexed garbage leaves a fundable compacted suffix.
-                // The low-positive observation forces prepare(0)'s compaction;
-                // otherwise the later optional pending-migration path runs it.
+            if low_funding {
+                // Keep both low-positive and ample funding cases. Startup
+                // removes abandoned tails, but never requires generation copy;
+                // the actual idle migration must still face the injected FULL.
                 use std::io::Write;
                 let mut source = OpenOptions::new().append(true).open(old_source).unwrap();
                 source
@@ -19226,7 +19554,7 @@ mod tests {
             let expected_identity = load_recovered(&store.connection, &store.replay_dir).unwrap();
             drop(store);
             hooks.filesystem_available_override_plus_one.store(
-                if inline_prepare {
+                if low_funding {
                     28 * 1024 * 1024 + 1
                 } else {
                     64 * 1024 * 1024 + 1
@@ -19285,9 +19613,9 @@ mod tests {
                     .collect::<Vec<_>>(),
                 vec![0x43; 2 * MAX_TRANSACTION_PAYLOAD_BYTES]
             );
-            assert!(
-                hooks.compaction_storage_attempts.load(Ordering::Acquire) >= 2,
-                "the optional recovery path must encounter an actual copied batch before controlled write FULL"
+            wait_for_persistence(
+                || hooks.compaction_storage_attempts.load(Ordering::Acquire) >= 2,
+                "idle maintenance must encounter the real copied batch and controlled write FULL after startup is available",
             );
             assert!(!reopened.is_failed());
             let durable = reopened

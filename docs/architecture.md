@@ -875,8 +875,23 @@ Bounded replay reads, including startup hot-tail loading and idempotent byte
 comparison, seek the exact Run's predecessor extent through the existing
 Run/start-byte index before traversing the requested range. A partial first
 extent remains included; unrelated retained prefixes do not enlarge that work.
-This range optimization does not skip either startup application validation or
-the complete replay-geometry checks.
+Cold recovery checks every Run and the complete physical replay geometry once.
+After normalization it rechecks all Run semantics, logical replay windows,
+file bounds and operational invariants. Normalization changes lifecycle fields
+and the epoch; a page-pressure retry can remove complete confirmed prefix
+extents, but cannot move or extend surviving coordinates. That preserves the
+first non-overlap proof without a second global extent sort. The final check
+holds a SQLite writer exclusion and rejects an intervening external commit
+using the original connection's data version. This proof is local to startup,
+not a durable validity cache.
+
+Sampling filesystem funding does not retire history or copy replay payload.
+Cold recovery leaves optional compaction to the persistence actor's existing
+idle turns, including fragmented single generations and interrupted migrations.
+Each turn resamples funding, retires only a funded prefix when necessary, and
+copies at most the existing maintenance work unit. Valid mixed generations
+remain readable before compaction finishes; readiness does not depend on that
+optional work.
 
 Producer chunk and transaction boundaries are not durable index boundaries.
 Within the existing 64 KiB packing target, a committed extent can extend only
