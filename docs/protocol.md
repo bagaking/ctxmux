@@ -1470,9 +1470,10 @@ such as the missing predecessor of the oldest retained wrapped row. An
 unavailable or unverified prior state is shown as a text transcript.
 
 The initial raw replay does not run through the physical terminal's live
-control path. Only supported unfinished lexical carry can follow the seed
-before live output, without repeating a completed control or an already
-applied control character. Carry reuses a bounded parser buffer allowance;
+control path. The CLI holds the supported unfinished lexical prefix until
+original live output completes it. It does not repeat a completed control or
+an already applied control character. Diagnostics, detach and terminal exit
+cannot complete a historical prefix. Carry reuses a bounded parser allowance;
 unavailable carry is reported without revoking live keyboard input. The
 CLI follows live output on the same attachment and uses the ordinary Native
 input/resize path only when stdin and stdout are both terminals. Piped output
