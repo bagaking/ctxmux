@@ -5955,7 +5955,14 @@ impl Run {
         if let Some(durable) = persistence
             && !durable.is_failed()
             && durable.queue_has_room()
-            && mutex_lock(&self.state).is_running()
+            && if self.native_runs.is_some() {
+                // The same persistence transition fences native terminal
+                // publication. Its ordinal closes the original append lane
+                // without making the shared reactor wait for Run metadata.
+                self.terminal_ordinal.get().is_none()
+            } else {
+                mutex_lock(&self.state).is_running()
+            }
         {
             // The offered watermark advances only on acceptance. A refusal
             // leaves all outstanding original bytes for the next funded offer.
