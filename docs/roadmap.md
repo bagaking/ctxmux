@@ -161,6 +161,15 @@ Acceptance:
 - reconnect receives enough state and subsequent output to continue operating;
 - unsupported or invalid lifecycle operations fail explicitly.
 
+### M1 ordinary Input applied ranges
+
+Ordinary short-request and Attachment Input expose the writer's exact applied
+range through the public Rust and TypeScript SDKs. Each SDK validates the
+interval against its own command's encoded byte length, including empty ordinary
+input. Bounded native consumers cover multiple writers and attachments; receipt
+checks cover later snapshots, out-of-order replies and unknown result loss.
+This slice does not add retry or alter the recoverable Input ledger.
+
 ### M1 operation hardening — recoverable native Input
 
 Close response-loss ambiguity for one independently valuable mutation before

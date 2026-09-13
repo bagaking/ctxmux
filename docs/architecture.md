@@ -41,7 +41,7 @@ CLI                  TypeScript host              future editor / automation
  |                         |                                  |
  +----------- public versioned protocol / SDK ----------------+
                               |
-                    Unix domain socket (v20)
+                    Unix domain socket (v24)
                               |
                     long-lived ctxmux daemon
                     - RunManager / RunRegistry / Run identity
@@ -384,8 +384,11 @@ and the existing durable barrier; no unvalidated alternate writer is introduced.
 Short-lived operations and attached frames use the same daemon-private native
 control owner. Attachment `input`, `resize`, and `stop` frames carry a
 connection-local command ID and receive a separate correlated result rather
-than a Run event. Input acceptance means the complete payload crossed the PTY
-write boundary; resize acceptance reports `resize -> get_size` readback from
+than a Run event. Input acceptance reports the original writer's exact applied
+byte range after the complete payload crossed the PTY write boundary. Ordinary
+empty input reports an empty range without a write. The public
+[receipt contract](protocol.md#control-correlation-and-owner-receipts) does not
+infer ranges from later snapshots or response arrival order; resize acceptance reports `resize -> get_size` readback from
 the owning PTY; stop acceptance remains distinct from the later `Exited`
 event. A lost command-ID-only result has unknown disposition and is never
 permission to replay an ordinary Input, Resize, Signal, or Stop operation.

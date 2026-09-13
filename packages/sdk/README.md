@@ -505,7 +505,7 @@ const attachment = await client.attach(run.id);
 
 const input = await attachment.input("printf 'hello\\n'\n");
 const resize = await attachment.resize({ cols: 100, rows: 30 });
-console.log(input.commandId, input.receipt.written_bytes);
+console.log(input.commandId, input.receipt.range);
 console.log(resize.commandId, resize.receipt.applied_size);
 
 for await (const event of attachment.events()) {
@@ -530,8 +530,14 @@ or block control correlation. Pending controls are bounded to 64 commands, of
 which at most 32 may be input, with at most 1 MiB of raw input pending; this
 keeps capacity available for resize, interrupt, and stop.
 
-An input receipt proves that all reported bytes reached the daemon-owned PTY
-write boundary, not that the child consumed or interpreted them. A resize
+An input receipt contains `range: { start_byte, end_byte }`: the original
+writer's half-open applied byte interval. Its length equals the encoded payload
+length; empty ordinary input returns an empty interval without writing bytes.
+This proves the complete payload reached the daemon-owned PTY write boundary,
+not that the child consumed or interpreted it. A later Run snapshot may include
+other writers, and replies can arrive out of interval order; neither is used to
+reconstruct or monotonically validate this command's range. Protocol generation
+24 advertises `native.input_range: 1`; there is no count-only fallback. A resize
 receipt contains the size read back from the owning PTY, which may differ from
 the request. An interrupt receipt proves the native owner delivered `SIGINT` to
 the Run's current foreground process group. A stop receipt reports `graceful`

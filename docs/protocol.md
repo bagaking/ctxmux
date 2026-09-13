@@ -1,4 +1,4 @@
-# Local Protocol Generation 23
+# Local Protocol Generation 24
 
 This document describes the currently implemented local daemon boundary. It is
 pre-stable: obsolete contracts are replaced directly rather than preserved with
@@ -123,6 +123,7 @@ The initial availability record is:
 | Exact key                                  | `daemon` | `state_dir` |
 | ------------------------------------------ | -------: | ----------: |
 | `native.start`                             |        1 |           1 |
+| `native.input_range`                       |        1 |           1 |
 | `native.recoverable_input`                 |        1 |           1 |
 | `native.recoverable_stop`                  |        1 |           1 |
 | `native.fork_level_a`                      |        1 |           1 |
@@ -624,10 +625,18 @@ because its original expected cursor is stale and fails before mutation.
 
 Receipts name the precise owner boundary reached:
 
-- `input { written_bytes }` is accepted only when the complete input reached the
-  daemon-owned PTY write boundary. The count equals that command's input length;
-  a partial write is never an accepted receipt. It does not prove that the child
-  read or interpreted those bytes.
+- `input { range: { start_byte, end_byte } }` carries the original writer's
+  half-open applied interval in generation 24 (`native.input_range: 1`).
+  Acceptance means the complete input reached the daemon-owned PTY write
+  boundary; `end_byte - start_byte` equals that command's encoded byte length.
+  Ordinary empty Input returns `[cursor, cursor)` without writing PTY bytes.
+  A partial write is never accepted, and acceptance does not prove that the
+  child read or interpreted the bytes. The range belongs to this command: a
+  later `RunInfo.applied_input_bytes` may already include other writers and
+  cannot reconstruct it. SDKs validate each correlated range independently;
+  reply arrival order does not imply interval order. Losing an ordinary result
+  remains unknown and never authorizes replay. Recoverable Input retains its
+  separate nonempty operation, CAS and retained-result contract.
 - `resize { applied_size }` is the terminal size read back from the owning PTY
   after resize. It lets clients detect and repair requested-versus-applied
   drift rather than treating the requested size as fact.
