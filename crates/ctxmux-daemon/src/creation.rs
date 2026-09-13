@@ -65,23 +65,18 @@ impl TerminalPublicationOwner {
 
     /// Assign the ordinal and make the terminal state visible under one lock.
     ///
-    /// The state write must stay inside the `next` critical section: that is
-    /// the whole point of this owner, and dropping the guard first would let a
-    /// later ordinal become visible before an earlier one.
-    ///
-    /// Taking the `Mutex<RunState>` rather than a closure is deliberate. A
-    /// closure lets a caller run anything at all while a daemon-wide lock is
-    /// held, including acquiring further locks, which is how a cross-thread
-    /// cycle gets built by accident. The only work this owner ever needs to
-    /// cover is one state write, so it takes exactly that and the escape hatch
-    /// closes: `next -> state` is now the complete set of edges this function
-    /// can produce, and it is checkable by reading the signature.
+    /// Wait for the Run's state before taking the daemon-wide order lock.
+    /// Keep that order lock until the state lock has been released so the
+    /// next publication cannot become observable ahead of this one.
     pub(crate) fn publish(
         &self,
         ordinal: &OnceLock<TerminalOrdinal>,
         state: &Mutex<RunState>,
         terminal: RunState,
     ) {
+        let mut state = state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut next = self
             .next
             .lock()
@@ -92,9 +87,8 @@ impl TerminalPublicationOwner {
         ordinal
             .set(TerminalOrdinal(*next))
             .expect("one Run publishes terminal state once");
-        *state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = terminal;
+        *state = terminal;
+        drop(state);
     }
 }
 
@@ -1057,86 +1051,71 @@ mod tests {
 
     #[test]
     fn terminal_ordinal_matches_visible_publication_order() {
-        // The contract: the ordinal and the visible state move together, so a
-        // higher ordinal can never be seen beside an older state. Proving it
-        // means catching `publish` mid-flight and showing `next` is still held
-        // while the state write is outstanding.
-        //
-        // `publish` takes the state mutex rather than a closure, so the way to
-        // stall it mid-flight is to hold that mutex. This is a stronger probe
-        // than the closure version it replaced: back then the test supplied the
-        // blocking code itself, so it only demonstrated that a closure could
-        // block. Here the stall comes from the real lock on the real write, and
-        // the state we read back afterwards is the state `publish` wrote.
         let owner = TerminalPublicationOwner::default();
-        let first_ordinal = Arc::new(OnceLock::new());
+        let first_ordinal = OnceLock::new();
         let second_ordinal = OnceLock::new();
-        let first_state = Arc::new(Mutex::new(RunState::Running));
+        let first_state = Mutex::new(RunState::Running);
         let second_state = Mutex::new(RunState::Running);
 
-        let first_state_guard = first_state.lock().expect("hold the first state");
-
-        let first_owner = owner.clone();
-        let first_cell = Arc::clone(&first_ordinal);
-        let first_state_handle = Arc::clone(&first_state);
-        let first = thread::spawn(move || {
-            first_owner.publish(
-                &first_cell,
-                &first_state_handle,
-                RunState::Exited {
-                    code: 1,
-                    signal: None,
-                },
-            );
+        let held_first = first_state.lock().unwrap();
+        let held_sequence = owner.next.lock().unwrap();
+        let (published, publication) = std::sync::mpsc::channel();
+        let (second_has_state, second_was_visible) = thread::scope(|scope| {
+            scope.spawn(|| {
+                owner.publish(
+                    &first_ordinal,
+                    &first_state,
+                    RunState::Exited {
+                        code: 1,
+                        signal: None,
+                    },
+                );
+            });
+            scope.spawn(|| {
+                owner.publish(
+                    &second_ordinal,
+                    &second_state,
+                    RunState::Exited {
+                        code: 2,
+                        signal: None,
+                    },
+                );
+                published.send(()).unwrap();
+            });
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let second_has_state = loop {
+                if matches!(second_state.try_lock(), Err(TryLockError::WouldBlock)) {
+                    break second_ordinal.get().is_none();
+                }
+                if Instant::now() >= deadline {
+                    break false;
+                }
+                thread::yield_now();
+            };
+            drop(held_sequence);
+            let second_was_visible = publication.recv_timeout(Duration::from_secs(3)).is_ok()
+                && first_ordinal.get().is_none()
+                && matches!(
+                    *second_state.lock().unwrap(),
+                    RunState::Exited { code: 2, .. }
+                );
+            drop(held_first);
+            (second_has_state, second_was_visible)
         });
 
-        // The publisher has claimed its ordinal and is now blocked on the state
-        // write this thread is holding. `next` must still be held: releasing it
-        // here would let a later publisher take a higher ordinal and make its
-        // state visible first, which is the exact inversion this owner exists
-        // to prevent.
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let mut publication_is_locked = false;
-        while Instant::now() < deadline {
-            if first_ordinal.get().is_some()
-                && matches!(owner.next.try_lock(), Err(TryLockError::WouldBlock))
-            {
-                publication_is_locked = true;
-                break;
-            }
-            thread::sleep(Duration::from_millis(10));
-        }
         assert!(
-            publication_is_locked,
-            "the terminal owner remains locked through visible state publication"
-        );
-
-        drop(first_state_guard);
-        first.join().expect("first publisher remains live");
-        assert!(
-            matches!(
-                *first_state.lock().expect("read the published state"),
-                RunState::Exited { code: 1, .. }
-            ),
-            "publish writes the terminal state it was given"
-        );
-
-        owner.publish(
-            &second_ordinal,
-            &second_state,
-            RunState::Exited {
-                code: 2,
-                signal: None,
-            },
+            second_has_state,
+            "a publisher must reach its own state before the order lock"
         );
         assert!(
-            matches!(
-                *second_state.lock().expect("read the second state"),
-                RunState::Exited { code: 2, .. }
-            ),
-            "the second publication is visible once it completes"
+            second_was_visible,
+            "the held Run must not delay another terminal publication"
         );
-        assert!(first_ordinal.get() < second_ordinal.get());
+        assert!(matches!(
+            *first_state.lock().unwrap(),
+            RunState::Exited { code: 1, .. }
+        ));
+        assert!(second_ordinal.get().unwrap() < first_ordinal.get().unwrap());
     }
 
     /// The terminal-ordinal single-set contract, asserted directly.
