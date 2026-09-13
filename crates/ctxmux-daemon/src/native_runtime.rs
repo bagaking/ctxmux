@@ -1941,7 +1941,8 @@ fn poll_and_read_outputs(
     if count > 0 {
         *fair_start = (start + 1) % count;
     }
-    Ok(owner_woken)
+    // A ready PTY can win poll even when a Stop deadline is already due.
+    Ok(owner_woken || deadline.is_some_and(|deadline| Instant::now() >= deadline))
 }
 
 fn detach_active_workers(active: &mut HashMap<u64, thread::JoinHandle<()>>) {
