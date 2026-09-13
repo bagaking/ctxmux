@@ -76,16 +76,41 @@ adoption are never inferred from native Level A tests.
 
 ## Routine comparison report
 
-Publish one detailed table for each progress report. The four measurement
-columns are tmux, the last public integration, the frozen benchmark build,
-and the repair build, in that order. Identify all four artifacts. Keep
-every measured metric visible, including first-attempt outcomes, observation
-counts, timing distributions, throughput, memory, storage, CPU, and recovery.
-Give the repair's verdict against the frozen build and the public integration
-on every row. Use matched runs for directional verdicts and label cross-batch
-values as reference evidence. Mark measurements missing or inapplicable and
-preserve the original result when an instrumented run investigates a failure.
-Formal comparison campaigns keep their full baseline matrix and artifacts.
+Lead each benchmark progress report with the result and link the full
+comparison view by default. A short summary travels with that view. The four
+measurement columns are tmux, the last public integration, the frozen
+benchmark build, and the repair build, in that order. Identify the exact
+artifacts and the workload, fault, retention policy and environment for each
+scenario. The formal comparison view uses five measurement columns for tmux,
+the last public integration, the last stable build, the last iteration and
+the current candidate.
+
+Give every row its metric and unit. Say whether higher or lower is better,
+the outcome must pass, the value must match an expectation, or the row is
+context only. State the denominator and conditions when the direction depends
+on matched work, equal retention or a successful outcome. Give the repair's
+verdict against the frozen build and the public integration on every row.
+Label cross-batch values as references and distinguish unmeasured, unrecorded,
+inapplicable and semantically different results. Where exact equivalence is
+unavailable, show the costs and identify the capability and measurement
+boundary.
+
+Keep all measured rows and an explicit coverage status for each dimension
+under [What a result must establish](#what-a-result-must-establish). Include
+first-attempt Stop and Remove, complete shutdown, final child census, failures
+and unknown outcomes separately. Show responsiveness at idle and under load,
+mixed and burst throughput, CPU, peak and post-cleanup memory, allocated
+storage and block writes. Where output is durable, include cost per verified
+retained byte and per committed byte, and link comparable sparse and dense
+workloads. Include recovery and fault isolation with original Run and byte
+evidence. Keep protocol-level responsiveness and production-client
+keyboard-to-visible echo under their own measurement scopes.
+
+Show planned but unqualified cells and their blocking preconditions in the
+same view. Preserve the original result when an instrumented run investigates
+a failure. Separate the gate result from the direction of a measured change,
+and identify the priority and effect of any open qualification gap. Keep
+P2 and P3 findings visible without making them release gates by default.
 
 ### Public terminal probe and desktop echo
 
