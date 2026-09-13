@@ -12,7 +12,7 @@ use ctxmux_protocol::{
 pub(crate) fn write_history(
     snapshot: &AttachedSnapshot,
     output: &mut impl Write,
-) -> io::Result<()> {
+) -> io::Result<PendingCarry> {
     let TerminalContinuation::BasicVt {
         checkpoint,
         resizes,
@@ -22,7 +22,8 @@ pub(crate) fn write_history(
             "ctxmux: terminal continuation is {:?}; displaying a text transcript of retained output",
             snapshot.terminal
         );
-        return transcript(snapshot, output);
+        transcript(snapshot, output)?;
+        return Ok(PendingCarry::default());
     };
     let source_size = resizes.last().map_or(checkpoint.size, |resize| resize.size);
     let physical_size = super::current_terminal_size(source_size).map_err(io::Error::other)?;
@@ -32,7 +33,8 @@ pub(crate) fn write_history(
         && resizes.is_empty()
         && snapshot.replay.chunks.is_empty()
     {
-        return write_seed(&snapshot.terminal_restore, output);
+        write_seed(&snapshot.terminal_restore, output)?;
+        return Ok(PendingCarry::default());
     }
 
     if let Some((paint, carry)) = project(snapshot, physical_size) {
@@ -50,20 +52,95 @@ pub(crate) fn write_history(
             );
         }
         write_seed(&paint, output)?;
-        if let Some(carry) = carry {
-            output.write_all(&carry)?;
-        } else {
+        if carry.is_none() {
             eprintln!(
                 "ctxmux: unfinished terminal sequence could not be continued; the live Run input remains available"
             );
         }
-        return Ok(());
+        return Ok(PendingCarry::from_history(carry.unwrap_or_default()));
     }
 
     eprintln!(
         "ctxmux: retained Basic VT state could not be restored; displaying a text transcript of the retained tail"
     );
-    transcript(snapshot, output)
+    transcript(snapshot, output)?;
+    Ok(PendingCarry::default())
+}
+
+/// Owns only the initial replay/live seam. Diagnostics, detach and a terminal
+/// lifecycle event cannot supply completion bytes for an old control prefix.
+#[derive(Default)]
+pub(crate) struct PendingCarry(Option<Carry>);
+
+struct Carry {
+    parser: vte::Parser,
+    bytes: Vec<u8>,
+    history_bytes: usize,
+}
+
+struct Ignore;
+impl vte::Perform for Ignore {}
+
+impl PendingCarry {
+    fn from_history(bytes: Vec<u8>) -> Self {
+        if bytes.is_empty() {
+            return Self::default();
+        }
+        let mut parser = vte::Parser::new();
+        for byte in bytes.iter().copied() {
+            parser.advance(&mut Ignore, byte);
+        }
+        Self(Some(Carry {
+            parser,
+            history_bytes: bytes.len(),
+            bytes,
+        }))
+    }
+
+    pub(crate) fn write_live(&mut self, bytes: &[u8], output: &mut impl Write) -> io::Result<()> {
+        let Some(carry) = &mut self.0 else {
+            return output.write_all(bytes);
+        };
+        for (offset, byte) in bytes.iter().copied().enumerate() {
+            if carry.bytes.len() + offset >= vte::MAX_OSC_RAW {
+                eprintln!(
+                    "ctxmux: the initial live output did not complete the historical sequence within the carry allowance"
+                );
+                self.finish(output)?;
+                return output.write_all(bytes);
+            }
+            carry.parser.advance(&mut Ignore, byte);
+            if carry.parser.is_ground() {
+                carry.bytes.extend_from_slice(&bytes[..=offset]);
+                if std::str::from_utf8(&carry.bytes).is_ok() {
+                    // The C1 code point can itself straddle the history/live
+                    // seam. Apply the same 7-bit presentation rule to the
+                    // complete seam before exposing it to the physical TTY.
+                    write_seed(&carry.bytes, output)?;
+                } else {
+                    write_transcript(&carry.bytes[carry.history_bytes..], output)?;
+                }
+                self.0 = None;
+                return output.write_all(&bytes[offset + 1..]);
+            }
+        }
+        carry.bytes.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    pub(crate) fn finish(&mut self, output: &mut impl Write) -> io::Result<()> {
+        let Some(carry) = self.0.take() else {
+            return Ok(());
+        };
+        // No history prefix reached the TTY. Preserve any held live bytes as
+        // text so the outer shell cannot finish their old control sequence.
+        let live = &carry.bytes[carry.history_bytes..];
+        if !live.is_empty() {
+            write_transcript(live, output)?;
+            output.flush()?;
+        }
+        Ok(())
+    }
 }
 
 fn project(
@@ -139,11 +216,14 @@ fn write_seed(seed: &[u8], output: &mut impl Write) -> io::Result<()> {
 }
 
 fn transcript(snapshot: &AttachedSnapshot, output: &mut impl Write) -> io::Result<()> {
-    let replay = replay_bytes(&snapshot.replay.chunks);
+    write_transcript(&replay_bytes(&snapshot.replay.chunks), output)
+}
+
+fn write_transcript(replay: &[u8], output: &mut impl Write) -> io::Result<()> {
     // Cancel any unfinished control on the outer terminal before emitting the
     // inert transcript. Preserve printable UTF-8 and line structure.
     output.write_all(b"\x18")?;
-    let replay = String::from_utf8_lossy(&replay);
+    let replay = String::from_utf8_lossy(replay);
     let mut start = 0;
     for (offset, character) in replay.char_indices() {
         if character.is_control() && !matches!(character, '\r' | '\n' | '\t') {

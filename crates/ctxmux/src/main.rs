@@ -25,6 +25,7 @@ use tokio::{
 
 mod daemon;
 mod terminal_presentation;
+use terminal_presentation::PendingCarry;
 
 fn usage() -> &'static str {
     "ctxmux — context-aware local Run multiplexer
@@ -583,14 +584,15 @@ async fn attach(client: &Client, mut args: Vec<OsString>) -> Result<(), String> 
         .then(RawModeGuard::enable)
         .transpose()?;
     let mut stdout = io::stdout().lock();
-    if physical_terminal {
+    let mut carry = if physical_terminal {
         terminal_presentation::write_history(&snapshot, &mut stdout)
-            .map_err(|error| format!("failed to write terminal history: {error}"))?;
+            .map_err(|error| format!("failed to write terminal history: {error}"))?
     } else {
         stdout
             .write_all(&replay_bytes(&snapshot.replay.chunks))
             .map_err(|error| format!("failed to write output: {error}"))?;
-    }
+        PendingCarry::default()
+    };
     stdout
         .flush()
         .map_err(|error| format!("failed to flush output: {error}"))?;
@@ -598,9 +600,14 @@ async fn attach(client: &Client, mut args: Vec<OsString>) -> Result<(), String> 
         return Ok(());
     }
     if !interactive {
-        return follow_output(&attachment, &mut stdout).await;
+        let followed = follow_output(&attachment, &mut stdout, &mut carry).await;
+        return followed.and(carry.finish(&mut stdout).map_err(|error| error.to_string()));
     }
-    match follow_terminal(&attachment, &snapshot.run, &mut stdout).await? {
+    let followed = follow_terminal(&attachment, &snapshot.run, &mut stdout, &mut carry).await;
+    let finished = carry.finish(&mut stdout);
+    let exit = followed?;
+    finished.map_err(|error| error.to_string())?;
+    match exit {
         TerminalExit::Detach => attachment.detach().await.map_err(|error| error.to_string()),
         TerminalExit::Ended => Ok(()),
         TerminalExit::InputUnsettled {
@@ -670,6 +677,7 @@ async fn follow_terminal(
     attachment: &ctxmux_client::Attachment,
     run: &RunInfo,
     stdout: &mut io::StdoutLock<'_>,
+    carry: &mut PendingCarry,
 ) -> Result<TerminalExit, String> {
     let input_enabled = run.capabilities.input;
     let mut applied_size = apply_initial_terminal_size(attachment, run).await?;
@@ -696,7 +704,7 @@ async fn follow_terminal(
                         pending_input.as_ref(), &mut input_rx, TerminalExit::Ended,
                     ));
                 };
-                if !write_event(event, stdout)? {
+                if !write_event(event, stdout, carry)? {
                     return Ok(finish_terminal_input(
                         pending_input.as_ref(), &mut input_rx, TerminalExit::Ended,
                     ));
@@ -784,24 +792,29 @@ async fn apply_initial_terminal_size(
 async fn follow_output(
     attachment: &ctxmux_client::Attachment,
     stdout: &mut io::StdoutLock<'_>,
+    carry: &mut PendingCarry,
 ) -> Result<(), String> {
     while let Some(event) = attachment
         .next_event()
         .await
         .map_err(|error| error.to_string())?
     {
-        if !write_event(event, stdout)? {
+        if !write_event(event, stdout, carry)? {
             return Ok(());
         }
     }
     Ok(())
 }
 
-fn write_event(event: RunEvent, stdout: &mut impl Write) -> Result<bool, String> {
+fn write_event(
+    event: RunEvent,
+    stdout: &mut impl Write,
+    carry: &mut PendingCarry,
+) -> Result<bool, String> {
     match event {
         RunEvent::Output { chunk } => {
-            stdout
-                .write_all(&chunk.data)
+            carry
+                .write_live(&chunk.data, stdout)
                 .and_then(|()| stdout.flush())
                 .map_err(|error| format!("failed to write output: {error}"))?;
             Ok(true)
@@ -1230,8 +1243,12 @@ mod tests {
 
     #[test]
     fn cli_fails_closed_on_non_output_observation_discontinuity() {
-        let error = write_event(RunEvent::ObservationDiscontinuity, &mut Vec::new())
-            .expect_err("CLI cannot repair non-output semantics with byte replay");
+        let error = write_event(
+            RunEvent::ObservationDiscontinuity,
+            &mut Vec::new(),
+            &mut super::PendingCarry::default(),
+        )
+        .expect_err("CLI cannot repair non-output semantics with byte replay");
         assert!(error.contains("non-output observations"));
         assert!(error.contains("cannot reconstruct"));
     }

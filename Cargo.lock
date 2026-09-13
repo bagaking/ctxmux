@@ -116,6 +116,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "vt100",
+ "vte",
 ]
 
 [[package]]
