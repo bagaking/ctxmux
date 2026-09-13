@@ -7501,18 +7501,24 @@ impl OutputLog {
 
     fn replay_page(&self, after_byte: u64, through: u64) -> OutputReplay {
         // A work unit fits worst-case JSON byte inflation inside MAX_FRAME_BYTES.
-        let first = after_byte.max(self.first_available_byte());
+        let first_available_byte = self.first_available_byte();
+        let first = after_byte.max(first_available_byte);
         let last = through.min(first.saturating_add(64 * 1024));
         let mut replay = OutputReplay {
             chunks: Vec::new(),
-            first_available_byte: self.first_available_byte(),
+            first_available_byte,
             latest_output_bytes: through.min(self.latest_output_bytes()),
-            truncated: after_byte < self.first_available_byte()
+            truncated: after_byte < first_available_byte
                 || self
                     .source_gap_after_byte
                     .is_some_and(|gap| after_byte <= gap),
         };
-        for chunk in &self.chunks {
+        // Original byte offsets stay ordered through trim and recovery.
+        let first_chunk = self.chunks.partition_point(|chunk| chunk.end_byte <= first);
+        for chunk in self.chunks.range(first_chunk..) {
+            if chunk.start_byte >= last {
+                break;
+            }
             let start = chunk.start_byte.max(first);
             let end = chunk.end_byte.min(last);
             if start < end {
