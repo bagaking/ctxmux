@@ -5560,14 +5560,7 @@ impl Run {
             return;
         }
         if let Some(RunControl::Native(control)) = &self.incarnation_control {
-            let permit = match self.live_permit.try_lock() {
-                Ok(permit) => permit,
-                Err(TryLockError::Poisoned(error)) => error.into_inner(),
-                Err(TryLockError::WouldBlock) => return,
-            };
-            if let Ok(resources) = Self::detach_closed_native_resources(control, permit) {
-                drop(resources);
-            }
+            self.release_closed_native_resources(control);
         } else if self
             .incarnation_control
             .as_ref()
@@ -5577,6 +5570,17 @@ impl Run {
             })
         {
             mutex_lock(&self.live_permit).take();
+        }
+    }
+
+    fn release_closed_native_resources(&self, control: &NativeControlOwner) {
+        let permit = match self.live_permit.try_lock() {
+            Ok(permit) => permit,
+            Err(TryLockError::Poisoned(error)) => error.into_inner(),
+            Err(TryLockError::WouldBlock) => return,
+        };
+        if let Ok(resources) = Self::detach_closed_native_resources(control, permit) {
+            drop(resources);
         }
     }
 
@@ -5596,8 +5600,10 @@ impl Run {
     fn native_entry_retired(&self) {
         if let Some(RunControl::Native(control)) = &self.incarnation_control {
             control.mark_entry_retired();
+            // The physical reap and quiescence fence owns descriptor release.
+            // Retirement runs on the shared owner and never reads RunState.
+            self.release_closed_native_resources(control);
         }
-        self.release_closed_resources();
         self.terminal_visible.notify_waiters();
     }
 
