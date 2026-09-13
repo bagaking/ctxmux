@@ -631,6 +631,9 @@ The important guarantees are behavioral, not implied by lock types.
   The owner that closes the descriptors returns the permit after both close.
   Removal and replacement carry that ownership outside the Registry write
   lock. Concurrent resource reclamation sees the same transfer.
+  On entry retirement the shared Native owner releases physical resources
+  using the child reap and control quiescence. Reading public Run state
+  remains part of Stop visibility and Registry collection.
 - Start and Fork keys use fixed random-hashed async stripes. A leader resolves
   an existing match or conflict before dispatch, so duplicates occupy neither
   Tokio workers nor creation threads while the unique unbound request launches.
