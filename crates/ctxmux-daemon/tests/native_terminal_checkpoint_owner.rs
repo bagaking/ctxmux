@@ -19,10 +19,17 @@ struct Daemon {
 }
 impl Daemon {
     async fn new(persistent: bool) -> Self {
+        Self::with_resources(persistent, None).await
+    }
+
+    async fn with_resources(persistent: bool, resources: Option<&str>) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let socket = directory.path().join("ctxmux.sock");
         let mut command = Command::new(env!("CARGO_BIN_EXE_ctxmuxd"));
         command.arg("--socket").arg(&socket);
+        if let Some(resources) = resources {
+            command.arg("--resource-limits").arg(resources);
+        }
         if persistent {
             command
                 .arg("--state-dir")
@@ -255,7 +262,10 @@ fn restore(snapshot: &AttachedSnapshot) -> vt100::Parser {
 }
 #[tokio::test]
 async fn native_normal_history_survives_raw_eviction_and_new_attachment() {
-    let daemon = Daemon::new(false).await;
+    // The fixture writes beyond 4 MiB. Make eviction independent of the
+    // production budget so it cannot turn into an ordinary replay test.
+    let resources = serde_json::json!({ "run_output_bytes": 4 * 1024 * 1024 });
+    let daemon = Daemon::with_resources(false, Some(&resources.to_string())).await;
     let run = daemon.client.start(spec(false)).await.unwrap();
     wait_ready(&daemon.client, run.id).await;
     let (view, snapshot) = daemon.client.attach_terminal(run.id, 0).await.unwrap();
