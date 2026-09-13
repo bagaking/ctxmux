@@ -18,11 +18,11 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, OwnedSemaphorePermit, Semaphore, watch};
 
 use super::{
-    Run, RunControl, STOP_ACK_TIMEOUT, TERMINAL_VISIBILITY_GRACE, control_not_applied,
-    control_unknown, read_lock, write_lock,
+    DetachedRunResources, Run, RunControl, STOP_ACK_TIMEOUT, TERMINAL_VISIBILITY_GRACE,
+    control_not_applied, control_unknown, read_lock, write_lock,
 };
 use crate::ResourceLimits;
-use crate::native_control::{ControlResult, DetachedNativeDescriptors};
+use crate::native_control::ControlResult;
 use crate::qualification_stats::{Gauge as QualificationGauge, QualificationStats};
 
 const CREATION_STRIPES: usize = 64;
@@ -2243,22 +2243,26 @@ impl RunRegistry {
             .record_candidate_fences(candidates.len());
         sync_registry_stats(&self.qualification_stats, &state);
 
-        let detached = candidates
-            .iter()
-            .filter_map(|candidate| state.runs.get(candidate))
-            .map(|entry| entry.run.detach_collection_descriptors())
-            .collect::<Result<Vec<_>, _>>();
-        let detached = match detached {
-            Ok(detached) => detached,
-            Err(error) => {
-                restore_reservation(&mut state, ticket);
-                sync_registry_stats(&self.qualification_stats, &state);
-                return Err(ProtocolError::new(
-                    ErrorCode::Internal,
-                    format!("failed to fence retained Run replacement: {error}"),
-                ));
+        let mut detached = Vec::with_capacity(candidates.len());
+        for candidate in &candidates {
+            let entry = state
+                .runs
+                .get(candidate)
+                .expect("fenced collection candidate remains retained");
+            match entry.run.detach_collection_resources() {
+                Ok(resources) => detached.extend(resources),
+                Err(error) => {
+                    restore_reservation(&mut state, ticket);
+                    sync_registry_stats(&self.qualification_stats, &state);
+                    drop(state);
+                    drop(detached);
+                    return Err(ProtocolError::new(
+                        ErrorCode::Internal,
+                        format!("failed to fence retained Run replacement: {error}"),
+                    ));
+                }
             }
-        };
+        }
         let live_resources = Arc::clone(&state.live_resources);
         live_resources.fetch_add(1, Ordering::AcqRel);
         drop(state);
@@ -2650,7 +2654,7 @@ impl RunRegistry {
             .get(&id)
             .expect("validated removal candidate remains Registry-owned")
             .run
-            .detach_collection_descriptors()
+            .detach_collection_resources()
             .map_err(|error| {
                 ProtocolError::new(
                     ErrorCode::Internal,
@@ -2965,7 +2969,7 @@ fn take_removable_entry(
         .get(&id)
         .expect("validated removal candidate remains Registry-owned")
         .run
-        .detach_collection_descriptors()
+        .detach_collection_resources()
         .map_err(|error| {
             ProtocolError::new(
                 ErrorCode::Internal,
@@ -2978,13 +2982,11 @@ fn take_removable_entry(
     })
 }
 
-/// Owned Registry entry plus any detached native descriptors, dropped together
-/// outside the Registry lock so each descriptor closes exactly once. The fields
-/// are never read: the type exists only to carry both owners past the lock and
-/// drop them there.
+/// Carry the removed Registry entry and its detached Native resources out of
+/// the Registry lock before dropping them.
 struct RemovedEntry {
+    _detached: Option<DetachedRunResources>,
     _entry: RegistryEntry,
-    _detached: Option<DetachedNativeDescriptors>,
 }
 
 /// RAII owner of one in-flight durable removal fence.

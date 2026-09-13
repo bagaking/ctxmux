@@ -19,7 +19,7 @@ use std::{
     },
     path::{Path, PathBuf},
     sync::{
-        Arc, Condvar, Mutex, OnceLock, RwLock,
+        Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock, TryLockError,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc,
     },
@@ -4056,6 +4056,14 @@ struct Run {
     retention_budget: RetentionBudget,
 }
 
+/// A closed Native Run's physical resources, taken together under its permit
+/// lock. The recipient closes them after releasing that lock.
+struct DetachedRunResources {
+    // Fields drop in declaration order: close the PTY before funding another Run.
+    _descriptors: DetachedNativeDescriptors,
+    _permit: Option<creation::LiveResourcePermit>,
+}
+
 struct LiveEventOwner {
     budget: crate::resources::ByteBudget,
     state: Mutex<LiveEventState>,
@@ -5552,9 +5560,13 @@ impl Run {
             return;
         }
         if let Some(RunControl::Native(control)) = &self.incarnation_control {
-            if let Ok(descriptors) = control.detach_closed_descriptors_after_owner_fence() {
-                drop(descriptors);
-                mutex_lock(&self.live_permit).take();
+            let permit = match self.live_permit.try_lock() {
+                Ok(permit) => permit,
+                Err(TryLockError::Poisoned(error)) => error.into_inner(),
+                Err(TryLockError::WouldBlock) => return,
+            };
+            if let Ok(resources) = Self::detach_closed_native_resources(control, permit) {
+                drop(resources);
             }
         } else if self
             .incarnation_control
@@ -5566,6 +5578,17 @@ impl Run {
         {
             mutex_lock(&self.live_permit).take();
         }
+    }
+
+    fn detach_closed_native_resources(
+        control: &NativeControlOwner,
+        mut permit: MutexGuard<'_, Option<creation::LiveResourcePermit>>,
+    ) -> Result<DetachedRunResources, String> {
+        let descriptors = control.detach_closed_descriptors_after_owner_fence()?;
+        Ok(DetachedRunResources {
+            _descriptors: descriptors,
+            _permit: permit.take(),
+        })
     }
 
     /// Called after the sole Native runtime removes and drops this Run's entry.
@@ -6247,11 +6270,12 @@ impl Run {
         backend_is_quiescent.then_some(ordinal)
     }
 
-    fn detach_collection_descriptors(&self) -> Result<Option<DetachedNativeDescriptors>, String> {
+    fn detach_collection_resources(&self) -> Result<Option<DetachedRunResources>, String> {
         match &self.incarnation_control {
-            Some(RunControl::Native(control)) => control
-                .detach_closed_descriptors_after_owner_fence()
-                .map(Some),
+            Some(RunControl::Native(control)) => {
+                Self::detach_closed_native_resources(control, mutex_lock(&self.live_permit))
+                    .map(Some)
+            }
             Some(RunControl::Tmux(control)) => {
                 control.closed_quiescence_result()?;
                 Ok(None)
@@ -6483,8 +6507,11 @@ impl Run {
         loop {
             match self.unpublished_cleanup_result() {
                 Ok(()) => {
-                    let descriptors = control.detach_closed_descriptors_after_owner_fence()?;
-                    drop(descriptors);
+                    let resources = Self::detach_closed_native_resources(
+                        control,
+                        mutex_lock(&self.live_permit),
+                    )?;
+                    drop(resources);
                     return Ok(());
                 }
                 Err(error) if Instant::now() >= deadline => {
