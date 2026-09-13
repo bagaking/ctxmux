@@ -1314,14 +1314,17 @@ pub struct OutputChunk {
 /// replacement explicit: persistence and native owners continue to use raw
 /// `Vec<u8>`, while JSON frames carry one canonical padded base64 string.
 mod output_chunk_bytes {
-    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use base64::{Engine as _, display::Base64Display, engine::general_purpose::STANDARD};
     use serde::{Deserialize, Deserializer, Serializer, de::Error as _};
 
     pub(super) fn serialize<S>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
     {
-        serializer.serialize_str(&STANDARD.encode(bytes))
+        if bytes.is_empty() {
+            return serializer.serialize_str("");
+        }
+        serializer.collect_str(&Base64Display::new(bytes, &STANDARD))
     }
 
     pub(super) fn deserialize<'de, D>(deserializer: D) -> Result<Vec<u8>, D::Error>
