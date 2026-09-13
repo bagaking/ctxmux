@@ -118,6 +118,7 @@ test(
       "native.execute_materialized_level_b": 1,
       "native.fork_level_a": 1,
       "native.input_range": 1,
+      "native.input_channel": 1,
       "native.recoverable_input": 1,
       "native.recoverable_stop": 1,
       "native.start": 1,

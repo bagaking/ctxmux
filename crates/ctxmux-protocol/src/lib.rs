@@ -2785,7 +2785,7 @@ mod tests {
     fn generation_20_service_facts_preserve_lifecycle_and_nullable_authority() {
         use super::{NativeInputPhase, NativeOwnerStatus, NativeServiceFailure};
 
-        assert_eq!(PROTOCOL_VERSION, 24);
+        assert_eq!(PROTOCOL_VERSION, 25);
         let mut run = sample_run_info();
         let service = run.native_service.as_mut().unwrap();
         service.revision = 7;
@@ -3086,7 +3086,7 @@ mod tests {
                     "runtimeId": "018f47f2-9df7-7f5f-8f2d-d3353f114aea",
                     "runtimeIdPersistence": "daemon",
                     "buildId": "ctxmuxd/0.1.0",
-                    "protocolGeneration": 24,
+                    "protocolGeneration": 25,
                     "platform": "linux",
                     "arch": "x86_64",
                     "capabilities": {

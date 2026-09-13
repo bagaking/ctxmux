@@ -3766,3 +3766,156 @@ test("ordinary Attachment Input accepts reverse receipt arrival with original ra
   });
   attachment.close();
 });
+
+test("input channel observes bounded capacity, cancellation and close without queuing payloads", async (context) => {
+  const received = deferred<void>();
+  let count = 0;
+  const daemon = await mockDaemon(context, async (socket) => {
+    const peer = new MockPeer(socket);
+    await peer.handshake();
+    assert.deepEqual(await peer.receive(), {
+      type: "request",
+      request: { type: "open_input", id: RUN_ID },
+    });
+    peer.send({ type: "input_opened", run: runInfo() });
+    for (let id = 1; id <= 64; id += 1) {
+      assert.deepEqual(await peer.receive(), {
+        type: "input",
+        command_id: id,
+        data: [id],
+      });
+      count += 1;
+    }
+    received.resolve();
+  });
+  const channel = await new CtxmuxClient({
+    socketPath: daemon.socketPath,
+  }).openInput(RUN_ID);
+  const edited = channel.snapshot;
+  edited.id = OTHER_RUN_ID;
+  if (edited.spec) edited.spec.cwd = "/invented";
+  const identity = channel.runtime;
+  identity.runtimeId = OTHER_RUN_ID;
+  assert.equal(channel.snapshot.id, RUN_ID);
+  assert.equal(channel.snapshot.spec?.cwd, runInfo().spec.cwd);
+  assert.notEqual(channel.runtime.runtimeId, OTHER_RUN_ID);
+  await assert.rejects(
+    channel.waitWritable(MAX_FRAME_BYTES),
+    (error: unknown) =>
+      error instanceof CtxmuxCommandError &&
+      error.disposition === "not_applied",
+  );
+  // This length can fit one-digit bytes, but these actual bytes cannot fit.
+  await channel.waitWritable(300_000);
+  await assert.rejects(
+    channel.input(new Uint8Array(300_000).fill(255)),
+    (error: unknown) =>
+      error instanceof CtxmuxCommandError &&
+      error.disposition === "not_applied",
+  );
+  const sent = Array.from({ length: 64 }, (_, index) =>
+    channel.input(new Uint8Array([index + 1])).catch((error) => error),
+  );
+  await received.promise;
+  assert.equal(
+    count,
+    64,
+    "input-only channel has no Attachment 32-slot reserve",
+  );
+  await assert.rejects(
+    channel.input("x"),
+    (error: unknown) =>
+      error instanceof CtxmuxCommandError &&
+      error.code === "control_backpressure" &&
+      error.disposition === "not_applied",
+  );
+  const abort = new AbortController();
+  const cancelled = channel.waitWritable(1, abort.signal);
+  abort.abort();
+  await assert.rejects(
+    cancelled,
+    (error: unknown) =>
+      error instanceof CtxmuxCommandError &&
+      error.disposition === "not_applied",
+  );
+  const waiting = channel.waitWritable(1);
+  channel.close();
+  await channel.closed;
+  await assert.rejects(
+    waiting,
+    (error: unknown) =>
+      error instanceof CtxmuxCommandError &&
+      error.disposition === "not_applied",
+  );
+  for (const result of await Promise.all(sent))
+    assert.ok(
+      result instanceof CtxmuxCommandError && result.disposition === "unknown",
+    );
+  assert.equal(count, 64, "capacity failure never sends or retries");
+});
+
+test("input channel refunds one byte window and rejects a foreign opening before input", async (context) => {
+  let count = 0;
+  const firstSent = deferred<void>(),
+    secondSent = deferred<void>(),
+    release = deferred<void>();
+  const daemon = await mockDaemon(context, async (socket) => {
+    const peer = new MockPeer(socket);
+    await peer.handshake();
+    await peer.receive();
+    peer.send({ type: "input_opened", run: runInfo() });
+    const first = (await peer.receive()) as { data: number[] };
+    assert.equal(first.data.length, 300_000);
+    count += 1;
+    firstSent.resolve();
+    // Three such payloads fit the raw byte window; the fourth waits for release.
+    await peer.receive();
+    await peer.receive();
+    count += 2;
+    await release.promise;
+    peer.send({
+      type: "command_result",
+      command_id: 1,
+      outcome: {
+        type: "accepted",
+        receipt: { type: "input", range: { start_byte: 0, end_byte: 300_000 } },
+      },
+    });
+    await peer.receive();
+    count += 1;
+    secondSent.resolve();
+  });
+  const channel = await new CtxmuxClient({
+    socketPath: daemon.socketPath,
+  }).openInput(RUN_ID);
+  const pending = Array.from({ length: 3 }, () =>
+    channel.input(new Uint8Array(300_000)).catch((error) => error),
+  );
+  await firstSent.promise;
+  let writable = false;
+  const waiting = channel.waitWritable(300_000).then(() => {
+    writable = true;
+  });
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(writable, false);
+  release.resolve();
+  await waiting;
+  pending.push(channel.input(new Uint8Array(300_000)).catch((error) => error));
+  await secondSent.promise;
+  assert.equal(count, 4);
+  channel.close();
+  await Promise.all(pending);
+  const wrong = await mockDaemon(context, async (socket) => {
+    const peer = new MockPeer(socket);
+    await peer.handshake();
+    await peer.receive();
+    peer.send({
+      type: "input_opened",
+      run: { ...runInfo(), id: OTHER_RUN_ID },
+    });
+  });
+  await assert.rejects(
+    new CtxmuxClient({ socketPath: wrong.socketPath }).openInput(RUN_ID),
+    /exact Run input opening/,
+  );
+});

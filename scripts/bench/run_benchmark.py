@@ -27,7 +27,7 @@ import uuid
 
 from metrics import ByteOracle, expected_burst, summarize
 
-PROTOCOL = 24
+PROTOCOL = 25
 FRAME_BYTES = 1024 * 1024  # Public protocol structural frame budget.
 VT_SAVE = b"\x1b[2J\x1b[24;80H\x1b7\xe4\xb8\xade\xcc\x81"
 VT_RESTORE = b"\x1b8\x1b[0mX\r\n"
