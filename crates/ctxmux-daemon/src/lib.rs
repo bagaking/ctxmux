@@ -11791,6 +11791,71 @@ mod tests {
         assert_eq!(replay_bytes(&output.replay(0).chunks), b"beforeafter");
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn output_during_metadata_read_does_not_stall_another_real_run() {
+        let temp = tempfile::tempdir().unwrap();
+        let (persistence, recovered) = Persistence::open(temp.path().join("state")).unwrap();
+        let server = InProcessServer::start(Arc::new(RunManager::persistent(
+            persistence.clone(),
+            recovered,
+        )));
+        let gate = temp.path().join("write-now");
+        let script = format!(
+            "import os,time,tty\ntty.setraw(0)\nos.write(1,b'READY')\nwhile not os.path.exists({gate:?}): time.sleep(.001)\nos.write(1,b'held-metadata')\nwhile os.read(0,1): pass\n"
+        );
+        let first = server
+            .client
+            .start(RunSpec {
+                program: "/usr/bin/python3".to_owned(),
+                args: vec!["-u".to_owned(), "-c".to_owned(), script],
+                ..long_running_spec()
+            })
+            .await
+            .unwrap();
+        let second = server.client.start(RunSpec {
+            program: "/usr/bin/python3".to_owned(),
+            args: vec!["-u".to_owned(), "-c".to_owned(),
+                      "import os,tty\ntty.setraw(0)\nos.write(1,b'READY')\nwhile True:\n b=os.read(0,1)\n if not b:break\n os.write(1,b)\n".to_owned()],
+            ..long_running_spec()
+        }).await.unwrap();
+        expect_original_raw(&server.client, &first, b"READY").await;
+        expect_original_raw(&server.client, &second, b"READY").await;
+        persistence.barrier().unwrap();
+        let first_owner = server.manager.get(first.id).unwrap();
+        let first_reader = Arc::clone(&first_owner);
+        let (locked, observed_lock) = tokio::sync::oneshot::channel();
+        let (release, wait_release) = std::sync::mpsc::channel();
+        let guard = tokio::task::spawn_blocking(move || {
+            let _metadata = crate::mutex_lock(&first_owner.state);
+            locked.send(()).unwrap();
+            wait_release.recv().ok();
+        });
+        observed_lock.await.unwrap();
+        std::fs::write(&gate, b"go").unwrap();
+        let completion = tokio::time::timeout(Duration::from_secs(3), async {
+            while first_reader.output.snapshot().latest_output_bytes < 18 {
+                tokio::task::yield_now().await;
+            }
+            server.client.input(second.id, b"B".to_vec()).await.unwrap();
+            expect_original_raw(&server.client, &second, b"READYB").await;
+        })
+        .await;
+        release.send(()).unwrap();
+        guard.await.unwrap();
+        assert!(
+            completion.is_ok(),
+            "a real neighbor stalled behind the metadata lock of the producing Run"
+        );
+        expect_original_raw(&server.client, &first, b"READYheld-metadata").await;
+        persistence.barrier().unwrap();
+        for run in [&first, &second] {
+            let terminal = server.client.stop_once(run.id).await.unwrap().run;
+            assert_eq!(terminal.pid, run.pid);
+            assert!(!terminal.state.is_running());
+            assert!(!process_exists(run.pid.unwrap()));
+        }
+    }
+
     async fn expect_original_raw(client: &Client, original: &RunInfo, expected: &[u8]) {
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
