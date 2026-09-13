@@ -1195,10 +1195,14 @@ mod tests {
                     command_id,
                     outcome:
                         ControlOutcome::Accepted {
-                            receipt: ControlReceipt::Input { written_bytes },
+                            receipt: ControlReceipt::Input { range },
                         },
                 } => {
-                    assert!(receipts.insert(command_id.get(), written_bytes).is_none());
+                    assert!(
+                        receipts
+                            .insert(command_id.get(), range.end_byte - range.start_byte)
+                            .is_none()
+                    );
                 }
                 ServerFrame::Event {
                     event: RunEvent::Output { chunk },
@@ -1221,7 +1225,7 @@ mod tests {
         );
         for (index, payload) in payloads.iter().enumerate() {
             assert_eq!(
-                receipts[&(u32::try_from(index).unwrap() + 1)] as usize,
+                usize::try_from(receipts[&(u32::try_from(index).unwrap() + 1)]).unwrap(),
                 payload.len()
             );
         }
@@ -1465,7 +1469,11 @@ mod tests {
         }
         let mut wire = raw_view(&socket, run.id, deadline).await;
         let receipt = second_client.input(run.id, original.clone()).await.unwrap();
-        assert_eq!(receipt.receipt.written_bytes as usize, original.len());
+        let range = receipt.receipt.range;
+        assert_eq!(
+            usize::try_from(range.end_byte - range.start_byte).unwrap(),
+            original.len()
+        );
         while second_client
             .status(run.id)
             .await

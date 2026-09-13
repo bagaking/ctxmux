@@ -2778,7 +2778,7 @@ mod tests {
     fn generation_20_service_facts_preserve_lifecycle_and_nullable_authority() {
         use super::{NativeInputPhase, NativeOwnerStatus, NativeServiceFailure};
 
-        assert_eq!(PROTOCOL_VERSION, 23);
+        assert_eq!(PROTOCOL_VERSION, 24);
         let mut run = sample_run_info();
         let service = run.native_service.as_mut().unwrap();
         service.revision = 7;
@@ -3079,7 +3079,7 @@ mod tests {
                     "runtimeId": "018f47f2-9df7-7f5f-8f2d-d3353f114aea",
                     "runtimeIdPersistence": "daemon",
                     "buildId": "ctxmuxd/0.1.0",
-                    "protocolGeneration": 23,
+                    "protocolGeneration": 24,
                     "platform": "linux",
                     "arch": "x86_64",
                     "capabilities": {
@@ -3822,7 +3822,12 @@ mod tests {
     fn short_lived_control_responses_share_the_receipt_and_failure_contract() {
         let accepted = Response::ControlAccepted {
             run: sample_run_info(),
-            receipt: ControlReceipt::Input { written_bytes: 3 },
+            receipt: ControlReceipt::Input {
+                range: AppliedInputRange {
+                    start_byte: 0,
+                    end_byte: 3,
+                },
+            },
         };
         assert_eq!(
             decode_frame::<Response>(&encode_frame(&accepted).unwrap()).unwrap(),
@@ -3832,7 +3837,7 @@ mod tests {
         assert_eq!(accepted_value["type"], "control_accepted");
         assert_eq!(
             accepted_value["receipt"],
-            serde_json::json!({"type": "input", "written_bytes": 3})
+            serde_json::json!({"type": "input", "range": { "start_byte": 0, "end_byte": 3 }})
         );
 
         let rejected = Response::ControlRejected {

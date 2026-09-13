@@ -8844,7 +8844,15 @@ mod tests {
             .input(b"readopt\n".to_vec())
             .await
             .expect("original request reaches the real adopted master after funding returns");
-        assert_eq!(receipt, ControlReceipt::Input { written_bytes: 8 });
+        assert_eq!(
+            receipt,
+            ControlReceipt::Input {
+                range: ctxmux_protocol::AppliedInputRange {
+                    start_byte: 0,
+                    end_byte: 8
+                }
+            }
+        );
         let info = run.info();
         assert_eq!(info.applied_input_bytes, Some(8));
         assert_eq!(info.pid, Some(child_pid));
@@ -10612,7 +10620,8 @@ mod tests {
             .unwrap();
         assert_eq!(receipt.run.id, second.id);
         assert_eq!(receipt.run.pid, second.pid);
-        assert_eq!(receipt.receipt.written_bytes, 14);
+        let range = receipt.receipt.range;
+        assert_eq!(range.end_byte - range.start_byte, 14);
         assert!(receipt.run.state.is_running());
         let (_, facts) = server.client.observe_storage(first.id).await.unwrap();
         let observed = facts.persistence.unwrap();
@@ -11905,7 +11914,8 @@ mod tests {
             list.iter()
                 .any(|row| row.id == runs[0].id && row.pid == runs[0].pid)
         );
-        assert_eq!(healthy.unwrap().receipt.written_bytes, 1);
+        let range = healthy.unwrap().receipt.range;
+        assert_eq!(range.end_byte - range.start_byte, 1);
         expect_original_raw(&clients[1], &runs[1], b"B:READY\nB:h\n").await;
         drop(held);
         let (input, resize) = tokio::time::timeout(Duration::from_secs(5), async {
@@ -11913,7 +11923,8 @@ mod tests {
         })
         .await
         .expect("same original requests resume after the actual unlock");
-        assert_eq!(input.unwrap().unwrap().receipt.written_bytes, 11);
+        let range = input.unwrap().unwrap().receipt.range;
+        assert_eq!(range.end_byte - range.start_byte, 11);
         resize.unwrap().unwrap();
         let mut expected = b"A:READY\n".to_vec();
         for byte in b"not-applied" {
@@ -12136,15 +12147,8 @@ mod tests {
             .unwrap();
         other.detach().await.unwrap();
         for (client, run) in clients.iter().zip(&runs) {
-            assert_eq!(
-                client
-                    .input(run.id, vec![3])
-                    .await
-                    .unwrap()
-                    .receipt
-                    .written_bytes,
-                1
-            );
+            let range = client.input(run.id, vec![3]).await.unwrap().receipt.range;
+            assert_eq!(range.end_byte - range.start_byte, 1);
             tokio::time::timeout(Duration::from_secs(5), async {
                 while process_exists(run.pid.unwrap()) {
                     tokio::task::yield_now().await;
@@ -12226,7 +12230,8 @@ mod tests {
             .unwrap()
             .fail_next_process_for_test();
         let accepted = clients[0].input(runs[0].id, b"!".to_vec()).await.unwrap();
-        assert_eq!(accepted.receipt.written_bytes, 1);
+        let range = accepted.receipt.range;
+        assert_eq!(range.end_byte - range.start_byte, 1);
         expect_original_raw(&clients[0], &runs[0], b"A:READY\nA:!\n").await;
         let reported = expect_local_derivation_fault(&live, &before_service).await;
         live.detach().await.unwrap();
@@ -14323,7 +14328,11 @@ mod tests {
     ) {
         let input = [data, b"\n"].concat();
         let receipt = client.input(original.id, input.clone()).await.unwrap();
-        assert_eq!(receipt.receipt.written_bytes as usize, input.len());
+        let range = receipt.receipt.range;
+        assert_eq!(
+            usize::try_from(range.end_byte - range.start_byte).unwrap(),
+            input.len()
+        );
         assert_eq!(receipt.run.id, original.id);
         assert_eq!(receipt.run.pid, original.pid);
         assert!(receipt.run.state.is_running());

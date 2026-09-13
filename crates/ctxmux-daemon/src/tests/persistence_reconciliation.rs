@@ -54,16 +54,14 @@ async fn public_unknown_append_preserves_two_live_runs_and_cold_bytes() {
     wait_durable(&server.client, second.id, second_bytes.len() as u64).await;
     for (committed, byte) in [(false, b'x'), (true, b'y')] {
         persistence.hold_maintenance_commit_probe_for_test(committed);
-        assert_eq!(
-            server
-                .client
-                .input(first.id, vec![byte])
-                .await
-                .unwrap()
-                .receipt
-                .written_bytes,
-            1
-        );
+        let range = server
+            .client
+            .input(first.id, vec![byte])
+            .await
+            .unwrap()
+            .receipt
+            .range;
+        assert_eq!(range.end_byte - range.start_byte, 1);
         first_bytes.extend_from_slice(&[b'A', b':', byte, b'\n']);
         tokio::time::timeout(Duration::from_secs(5), async {
             while !persistence.is_failed() {
@@ -80,16 +78,14 @@ async fn public_unknown_append_preserves_two_live_runs_and_cold_bytes() {
             second.pid
         );
         assert!(process_exists(first.pid.unwrap()) && process_exists(second.pid.unwrap()));
-        assert_eq!(
-            server
-                .client
-                .input(second.id, vec![byte])
-                .await
-                .unwrap()
-                .receipt
-                .written_bytes,
-            1
-        );
+        let range = server
+            .client
+            .input(second.id, vec![byte])
+            .await
+            .unwrap()
+            .receipt
+            .range;
+        assert_eq!(range.end_byte - range.start_byte, 1);
         second_bytes.extend_from_slice(&[b'B', b':', byte, b'\n']);
         expect_original_raw(&server.client, &first, &first_bytes).await;
         expect_original_raw(&server.client, &second, &second_bytes).await;
@@ -198,16 +194,14 @@ async fn public_unknown_finalize_preserves_physical_stop_and_healthy_control() {
             !process_exists(first.pid.unwrap()),
             "physical Stop already occurred; no retry may signal a replacement"
         );
-        assert_eq!(
-            server
-                .client
-                .input(second.id, b"h".to_vec())
-                .await
-                .unwrap()
-                .receipt
-                .written_bytes,
-            1
-        );
+        let range = server
+            .client
+            .input(second.id, b"h".to_vec())
+            .await
+            .unwrap()
+            .receipt
+            .range;
+        assert_eq!(range.end_byte - range.start_byte, 1);
         expect_original_raw(&server.client, &second, b"B:READY\nB:h\n").await;
         let (_, observation) = server.client.observe_storage(first.id).await.unwrap();
         assert!(observation.persistence.unwrap().first_failure.is_some());
@@ -329,16 +323,14 @@ async fn actor_loss_preserves_accepted_raw_bytes_and_neighbor_control() {
     wait_durable(&server.client, second.id, 8).await;
     let (paused, release) = persistence.pause_next_append();
     persistence.lose_actor_at_for_test(ActorLossPoint::BeforeAppend);
-    assert_eq!(
-        server
-            .client
-            .input(first.id, b"x".to_vec())
-            .await
-            .unwrap()
-            .receipt
-            .written_bytes,
-        1
-    );
+    let range = server
+        .client
+        .input(first.id, b"x".to_vec())
+        .await
+        .unwrap()
+        .receipt
+        .range;
+    assert_eq!(range.end_byte - range.start_byte, 1);
     tokio::task::spawn_blocking(move || paused.recv_timeout(Duration::from_secs(5)).unwrap())
         .await
         .unwrap();
@@ -379,16 +371,14 @@ async fn actor_loss_preserves_accepted_raw_bytes_and_neighbor_control() {
             .collect::<Vec<_>>(),
         b"A:x\n"
     );
-    assert_eq!(
-        server
-            .client
-            .input(second.id, b"h".to_vec())
-            .await
-            .unwrap()
-            .receipt
-            .written_bytes,
-        1
-    );
+    let range = server
+        .client
+        .input(second.id, b"h".to_vec())
+        .await
+        .unwrap()
+        .receipt
+        .range;
+    assert_eq!(range.end_byte - range.start_byte, 1);
     expect_original_raw(&server.client, &second, b"B:READY\nB:h\n").await;
     assert!(process_exists(first.pid.unwrap()) && process_exists(second.pid.unwrap()));
     assert_eq!(server.client.status(first.id).await.unwrap().pid, first.pid);
@@ -427,29 +417,25 @@ async fn committed_raw_window_resumes_without_another_input() {
         .as_ref()
         .unwrap()
         .pause_next_append();
-    assert_eq!(
-        server
-            .client
-            .input(run.id, b"x".to_vec())
-            .await
-            .unwrap()
-            .receipt
-            .written_bytes,
-        1
-    );
+    let range = server
+        .client
+        .input(run.id, b"x".to_vec())
+        .await
+        .unwrap()
+        .receipt
+        .range;
+    assert_eq!(range.end_byte - range.start_byte, 1);
     tokio::task::spawn_blocking(move || paused.recv_timeout(Duration::from_secs(5)).unwrap())
         .await
         .unwrap();
-    assert_eq!(
-        server
-            .client
-            .input(neighbor.id, b"h".to_vec())
-            .await
-            .unwrap()
-            .receipt
-            .written_bytes,
-        1
-    );
+    let range = server
+        .client
+        .input(neighbor.id, b"h".to_vec())
+        .await
+        .unwrap()
+        .receipt
+        .range;
+    assert_eq!(range.end_byte - range.start_byte, 1);
     expect_original_raw(&server.client, &neighbor, b"N:READY\nN:h\n").await;
     assert!(
         server

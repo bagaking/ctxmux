@@ -668,7 +668,7 @@ try {
   ));
   assert.deepEqual((await attachment.input("ping\n")).receipt, {
     type: "input",
-    written_bytes: 5,
+    range: { start_byte: 0, end_byte: 5 },
   });
   ({ observed, lastByte } = await waitForText(
     attachment,
@@ -682,7 +682,7 @@ try {
   });
   assert.deepEqual((await attachment.input("after\n")).receipt, {
     type: "input",
-    written_bytes: 6,
+    range: { start_byte: 5, end_byte: 11 },
   });
   ({ observed, lastByte } = await waitForText(
     attachment,

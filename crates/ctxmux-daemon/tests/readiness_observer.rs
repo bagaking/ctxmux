@@ -115,9 +115,10 @@ async fn prove_serving_without_observer(observer: Stdio, shape: &str) {
         .input(run.id, bytes.clone())
         .await
         .expect("public Input");
+    let range = result.receipt.range;
     assert_eq!(
-        result.receipt.written_bytes,
-        u32::try_from(bytes.len()).unwrap()
+        range.end_byte - range.start_byte,
+        u64::try_from(bytes.len()).unwrap()
     );
     expected.extend(&bytes);
     exact_replay(&client, run.id, &expected).await;

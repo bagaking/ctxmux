@@ -2352,9 +2352,10 @@ async fn public_pause_emits_exact_gap_and_requests_control_mode_continue() {
         .input(healthy.id, b"SECOND_AFTER_GAP".to_vec())
         .await
         .unwrap();
+    let range = receipt.receipt.range;
     assert_eq!(
-        receipt.receipt.written_bytes,
-        u32::try_from(b"SECOND_AFTER_GAP".len()).expect("fixture input fits its receipt")
+        range.end_byte - range.start_byte,
+        u64::try_from(b"SECOND_AFTER_GAP".len()).expect("fixture input fits its receipt")
     );
     timeout(scaled(Duration::from_secs(5)), async {
         loop {

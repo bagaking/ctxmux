@@ -1479,12 +1479,13 @@ async fn attachment_pipeline_preserves_raw_bytes_applied_size_and_stop_ordering(
         let input_results = join_all(window.iter().cloned().map(|data| {
             let attachment = &attachment;
             async move {
-                let expected_bytes = u32::try_from(data.len()).expect("fixture chunk fits u32");
+                let expected_bytes = u64::try_from(data.len()).expect("fixture chunk fits u64");
                 let accepted = attachment
                     .input(data)
                     .await
                     .expect("pipeline input accepted");
-                assert_eq!(accepted.receipt.written_bytes, expected_bytes);
+                let range = accepted.receipt.range;
+                assert_eq!(range.end_byte - range.start_byte, expected_bytes);
                 accepted.command_id.get()
             }
         }));
@@ -4550,9 +4551,10 @@ async fn upgrade_drains_crossing_input_through_its_ack_response() {
         .expect("crossing Input ACK precedes upgrade resume")
         .expect("join crossing Input task")
         .expect("crossing Input receives its unique accepted result");
+    let range = accepted.receipt.range;
     assert_eq!(
-        accepted.receipt.written_bytes,
-        u32::try_from(INPUT_BYTES).expect("fixture input length fits u32")
+        range.end_byte - range.start_byte,
+        u64::try_from(INPUT_BYTES).expect("fixture input length fits u64")
     );
 
     let resume = daemon.wait_resume_signal(10).await;

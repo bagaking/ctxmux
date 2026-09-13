@@ -154,7 +154,10 @@ test(
       views.push(slowView);
       assert.equal(slowView.snapshot.replay.latest_output_bytes, readyA.length);
       const applied = await slowView.input("bulk\n");
-      assert.equal(applied.receipt.written_bytes, 5);
+      assert.equal(
+        applied.receipt.range.end_byte - applied.receipt.range.start_byte,
+        5,
+      );
       const fullA = Buffer.concat([readyA, burst]);
       bytesA = await readExact(a, fullA.length, bytesA);
       assert.deepEqual(bytesA, fullA);
@@ -244,11 +247,10 @@ test(
       views.push(aAgain, bAgain);
       assert.equal(aAgain.snapshot.run.pid, runs[0]!.pid);
       assert.equal(bAgain.snapshot.run.pid, runs[1]!.pid);
-      assert.equal(
-        (await healthy.input(runs[0]!.id, new Uint8Array([3]))).receipt
-          .written_bytes,
-        1,
-      );
+      const interruptRange = (
+        await healthy.input(runs[0]!.id, new Uint8Array([3]))
+      ).receipt.range;
+      assert.equal(interruptRange.end_byte - interruptRange.start_byte, 1);
       await slow.interrupt(runs[1]!.id);
       for (const [view, head, name] of [
         [aAgain, fullA.length, "A"],

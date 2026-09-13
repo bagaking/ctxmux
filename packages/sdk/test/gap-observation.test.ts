@@ -146,7 +146,7 @@ class ControlledWire {
       command_id: command.command_id,
       outcome: {
         type: "accepted",
-        receipt: { type: "input", written_bytes: bytes },
+        receipt: { type: "input", range: { start_byte: 0, end_byte: bytes } },
       },
     });
   }
@@ -385,7 +385,7 @@ test("Gap diagnostics consume envelope funding and preserve issued input ACK und
   wire.output(0, 2);
   wire.ackInput(1);
   const accepted = await pending;
-  assert.equal(accepted.receipt.written_bytes, 1);
+  assert.equal(accepted.receipt.range.end_byte, 1);
   await assert.rejects(
     attachment.nextEvent(),
     (error) =>

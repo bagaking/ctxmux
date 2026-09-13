@@ -191,7 +191,11 @@ async fn write_exact(client: &Client, id: RunId, bytes: &[u8]) {
     let accepted = result(client.input(id, bytes.to_vec()), "public input").await;
     assert_eq!(accepted.run.id, id);
     assert_eq!(
-        usize::try_from(accepted.receipt.written_bytes).unwrap(),
+        usize::try_from({
+            let range = accepted.receipt.range;
+            range.end_byte - range.start_byte
+        })
+        .unwrap(),
         bytes.len()
     );
 }

@@ -302,7 +302,8 @@ async fn native_alternate_sgr_and_normal_history_survive_new_attachment() {
     assert!(parser.screen().cell(1, 0).unwrap().bold());
     let before = daemon.client.status(run.id).await.unwrap();
     let receipt = view.input(b"x".to_vec()).await.unwrap();
-    assert_eq!(receipt.receipt.written_bytes, 1);
+    let range = receipt.receipt.range;
+    assert_eq!(range.end_byte - range.start_byte, 1);
     timeout(Duration::from_secs(5), async {
         while daemon
             .client
@@ -441,24 +442,11 @@ async fn native_planned_exec_keeps_known_state_same_daemon_pid_child_pty_and_inp
     assert!(parser.screen().cell(1, 0).unwrap().faint());
     let (second, second_snapshot) = daemon.client.attach_terminal(other.id, 0).await.unwrap();
     assert_eq!(second_snapshot.run.pid, other.pid);
-    assert_eq!(
-        second
-            .input(b"z".to_vec())
-            .await
-            .unwrap()
-            .receipt
-            .written_bytes,
-        1
-    );
+    let range = second.input(b"z".to_vec()).await.unwrap().receipt.range;
+    assert_eq!(range.end_byte - range.start_byte, 1);
     second.detach().await.unwrap();
-    assert_eq!(
-        view.input(b"x".to_vec())
-            .await
-            .unwrap()
-            .receipt
-            .written_bytes,
-        1
-    );
+    let range = view.input(b"x".to_vec()).await.unwrap().receipt.range;
+    assert_eq!(range.end_byte - range.start_byte, 1);
     timeout(Duration::from_secs(5), async {
         while daemon
             .client
@@ -513,14 +501,8 @@ async fn native_checkpoint_file_failure_refuses_exec_before_extract_and_keeps_ol
     daemon.sighup();
     daemon.wait_log("aborted before").await;
     assert_eq!(daemon.client.status(run.id).await.unwrap().pid, run.pid);
-    assert_eq!(
-        view.input(b"x".to_vec())
-            .await
-            .unwrap()
-            .receipt
-            .written_bytes,
-        1
-    );
+    let range = view.input(b"x".to_vec()).await.unwrap().receipt.range;
+    assert_eq!(range.end_byte - range.start_byte, 1);
     timeout(Duration::from_secs(5), async {
         while daemon
             .client
@@ -607,14 +589,8 @@ async fn native_local_seed_pressure_preserves_two_original_runs_and_raw_controls
     assert!(matches!(limited.attach_terminal(first.id, 0).await,
         Err(ClientError::TerminalSeedResource(TerminalSeedResourceError::RestoreLimit { requested_bytes, limit_bytes: 0 })) if requested_bytes > 0));
     for (view, original) in [(&raw, &first), (&other, &second)] {
-        assert_eq!(
-            view.input(b"Z".to_vec())
-                .await
-                .unwrap()
-                .receipt
-                .written_bytes,
-            1
-        );
+        let range = view.input(b"Z".to_vec()).await.unwrap().receipt.range;
+        assert_eq!(range.end_byte - range.start_byte, 1);
         timeout(Duration::from_secs(5), async {
             loop {
                 if let Some(RunEvent::Output { chunk }) = view.next_event().await.unwrap() {

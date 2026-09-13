@@ -300,39 +300,18 @@ async fn two_runs_two_clients_keep_ordered_output_input_and_ctrl_c_after_one_der
         second.status(b.id).await.unwrap().current_size,
         Some(TerminalSize { rows: 6, cols: 15 })
     );
-    assert_eq!(
-        a_view
-            .input(b"a".to_vec())
-            .await
-            .unwrap()
-            .receipt
-            .written_bytes,
-        1
-    );
-    assert_eq!(
-        b_view
-            .input(b"b".to_vec())
-            .await
-            .unwrap()
-            .receipt
-            .written_bytes,
-        1
-    );
+    let range = a_view.input(b"a".to_vec()).await.unwrap().receipt.range;
+    assert_eq!(range.end_byte - range.start_byte, 1);
+    let range = b_view.input(b"b".to_vec()).await.unwrap().receipt.range;
+    assert_eq!(range.end_byte - range.start_byte, 1);
     wait_exact(&first, a.id, b"A:READY\nA:a\n").await;
     wait_exact(&second, b.id, b"B:READY\nB:b\n").await;
     a_view
         .resize(TerminalSize { rows: 7, cols: 13 })
         .await
         .unwrap();
-    assert_eq!(
-        a_view
-            .input(b"!".to_vec())
-            .await
-            .unwrap()
-            .receipt
-            .written_bytes,
-        1
-    );
+    let range = a_view.input(b"!".to_vec()).await.unwrap().receipt.range;
+    assert_eq!(range.end_byte - range.start_byte, 1);
     wait_exact(&first, a.id, b"A:READY\nA:a\nA:!\n").await;
     let (fresh, snapshot) = second.attach_terminal(a.id, 0).await.unwrap();
     if fault == "none" {
@@ -354,30 +333,21 @@ async fn two_runs_two_clients_keep_ordered_output_input_and_ctrl_c_after_one_der
         );
     }
     fresh.detach().await.unwrap();
-    assert_eq!(
-        b_view
-            .input(b"c".to_vec())
-            .await
-            .unwrap()
-            .receipt
-            .written_bytes,
-        1
-    );
+    let range = b_view.input(b"c".to_vec()).await.unwrap().receipt.range;
+    assert_eq!(range.end_byte - range.start_byte, 1);
     wait_exact(&second, b.id, b"B:READY\nB:b\nB:c\n").await;
     // Ordinary client/view release does not transfer or stop either native Run.
     a_view.detach().await.unwrap();
     drop(first);
     assert_eq!(second.status(a.id).await.unwrap().pid, a.pid);
     assert_eq!(second.status(b.id).await.unwrap().pid, b.pid);
-    assert_eq!(
-        second
-            .input(a.id, b"z".to_vec())
-            .await
-            .unwrap()
-            .receipt
-            .written_bytes,
-        1
-    );
+    let range = second
+        .input(a.id, b"z".to_vec())
+        .await
+        .unwrap()
+        .receipt
+        .range;
+    assert_eq!(range.end_byte - range.start_byte, 1);
     let live_a = wait_exact(&second, a.id, b"A:READY\nA:a\nA:!\nA:z\n").await;
     assert_eq!(live_a.state, RunState::Running);
     assert_eq!(live_a.applied_input_bytes, Some(3));
@@ -386,37 +356,16 @@ async fn two_runs_two_clients_keep_ordered_output_input_and_ctrl_c_after_one_der
         Some(TerminalSize { rows: 7, cols: 13 })
     );
     // A real PTY Ctrl+C, rather than a signal from the test process.
-    assert_eq!(
-        second
-            .input(a.id, vec![3])
-            .await
-            .unwrap()
-            .receipt
-            .written_bytes,
-        1
-    );
+    let range = second.input(a.id, vec![3]).await.unwrap().receipt.range;
+    assert_eq!(range.end_byte - range.start_byte, 1);
     wait_exact(&second, a.id, b"A:READY\nA:a\nA:!\nA:z\nA:CTRL_C\n").await;
-    assert_eq!(
-        b_view
-            .input(b"d".to_vec())
-            .await
-            .unwrap()
-            .receipt
-            .written_bytes,
-        1
-    );
+    let range = b_view.input(b"d".to_vec()).await.unwrap().receipt.range;
+    assert_eq!(range.end_byte - range.start_byte, 1);
     let live_b = wait_exact(&second, b.id, b"B:READY\nB:b\nB:c\nB:d\n").await;
     assert_eq!(live_b.state, RunState::Running);
     assert_eq!(live_b.pid, b.pid);
-    assert_eq!(
-        b_view
-            .input(b"q".to_vec())
-            .await
-            .unwrap()
-            .receipt
-            .written_bytes,
-        1
-    );
+    let range = b_view.input(b"q".to_vec()).await.unwrap().receipt.range;
+    assert_eq!(range.end_byte - range.start_byte, 1);
     wait_exact(&second, b.id, b"B:READY\nB:b\nB:c\nB:d\nB:q\n").await;
     timeout(Duration::from_secs(5), async {
         loop {

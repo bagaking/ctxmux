@@ -1815,6 +1815,125 @@ mod runtime_tests {
 
     use super::{ClientError, PROTOCOL_VERSION};
 
+    #[test]
+    fn ordinary_input_range_validates_each_command_without_cursor_order() {
+        use ctxmux_protocol::{AppliedInputRange, ControlReceipt};
+        for (start_byte, end_byte, length, valid) in [
+            (13, 15, 2, true),
+            (10, 13, 3, true),
+            (15, 15, 0, true),
+            (15, 14, 1, false),
+            (10, 12, 3, false),
+            (u64::MAX - 1, u64::MAX, 1, true),
+        ] {
+            let range = AppliedInputRange {
+                start_byte,
+                end_byte,
+            };
+            let result = super::decode_input_receipt(&ControlReceipt::Input { range }, length);
+            assert_eq!(result.is_ok(), valid, "{range:?}");
+            if valid {
+                assert_eq!(result.unwrap().range, range);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn ordinary_input_public_client_rejects_wrong_ranges_and_run_as_unknown() {
+        use ctxmux_protocol::{
+            AppliedInputRange, ControlReceipt, RunBackend, RunCapabilities, RunId, RunInfo,
+            RunState, ServerFrame, encode_frame,
+        };
+        use futures_util::{SinkExt, StreamExt};
+        // Original intervals need not equal a later Run cursor. Missing replies
+        // and mismatched identities are unknown; there is no automatic replay.
+        for (start_byte, end_byte, payload, wrong_run, reply, valid) in [
+            (9, 12, vec![1, 2, 3], false, true, true),
+            (12, 12, vec![], false, true, true),
+            (12, 11, vec![1], false, true, false),
+            (12, 14, vec![1, 2, 3], false, true, false),
+            (12, 15, vec![1, 2, 3], true, true, false),
+            (12, 15, vec![1, 2, 3], false, false, false),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let socket = directory.path().join("input.sock");
+            let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+            let requested = RunId::new();
+            let server = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut wire =
+                    tokio_util::codec::Framed::new(stream, tokio_util::codec::LinesCodec::new());
+                wire.next().await.unwrap().unwrap();
+                wire.send(
+                    encode_frame(&ServerFrame::Hello {
+                        runtime: runtime_identity(),
+                    })
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+                wire.next().await.unwrap().unwrap();
+                if reply {
+                    let run = RunInfo {
+                        id: if wrong_run { RunId::new() } else { requested },
+                        spec: None,
+                        lineage: None,
+                        backend: RunBackend::Native,
+                        capabilities: RunCapabilities::NATIVE,
+                        pid: None,
+                        state: RunState::Running,
+                        latest_output_bytes: 0,
+                        durable_output_bytes: None,
+                        first_available_byte: 0,
+                        attachments: 0,
+                        applied_input_bytes: Some(100),
+                        current_size: None,
+                        native_service: None,
+                    };
+                    wire.send(
+                        encode_frame(&ServerFrame::Response {
+                            response: Response::ControlAccepted {
+                                run,
+                                receipt: ControlReceipt::Input {
+                                    range: AppliedInputRange {
+                                        start_byte,
+                                        end_byte,
+                                    },
+                                },
+                            },
+                        })
+                        .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                }
+                drop(wire);
+                assert!(
+                    tokio::time::timeout(std::time::Duration::from_millis(30), listener.accept())
+                        .await
+                        .is_err(),
+                    "ordinary Input must never replay"
+                );
+            });
+            let result = super::Client::new(socket).input(requested, payload).await;
+            if valid {
+                assert_eq!(
+                    result.unwrap().receipt.range,
+                    AppliedInputRange {
+                        start_byte,
+                        end_byte
+                    }
+                );
+            } else {
+                assert_eq!(
+                    result.unwrap_err().control_disposition(),
+                    Some(CommandDisposition::Unknown)
+                );
+            }
+            server.await.unwrap();
+        }
+    }
+
     #[tokio::test]
     async fn creation_request_retains_only_its_exact_failure_facts() {
         use ctxmux_protocol::{

@@ -4042,13 +4042,19 @@ mod tests {
             ));
         }
 
+        let mut start_byte = 0;
         for (expected_bytes, pending) in pending {
+            let end_byte = start_byte + u64::try_from(expected_bytes).unwrap();
             assert_eq!(
                 pending.resolve().await.expect("input reaches writer"),
                 ControlReceipt::Input {
-                    written_bytes: u32::try_from(expected_bytes).unwrap(),
+                    range: AppliedInputRange {
+                        start_byte,
+                        end_byte
+                    },
                 }
             );
+            start_byte = end_byte;
         }
         assert_eq!(*mutex_lock(&written), expected);
     }

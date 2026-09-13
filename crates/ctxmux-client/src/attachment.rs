@@ -1130,6 +1130,59 @@ mod tests {
     use tokio::{net::UnixStream, time::timeout};
     use tokio_util::codec::{Framed, LinesCodec};
 
+    #[tokio::test]
+    async fn ordinary_input_public_attachment_preserves_reverse_receipt_order() {
+        use ctxmux_protocol::AppliedInputRange;
+        let (client_stream, server_stream) = UnixStream::pair().unwrap();
+        let attachment = Attachment::from_wire_with_event_limits(
+            Framed::new(client_stream, LinesCodec::new()),
+            AttachmentEventLimits::default(),
+        );
+        let server = tokio::spawn(async move {
+            let mut wire = Framed::new(server_stream, LinesCodec::new());
+            for _ in 0..2 {
+                wire.next().await.unwrap().unwrap();
+            }
+            for (id, start_byte, end_byte) in [(2, 13, 15), (1, 10, 13)] {
+                wire.send(
+                    encode_frame(&ServerFrame::CommandResult {
+                        command_id: AttachmentCommandId::new(id).unwrap(),
+                        outcome: ControlOutcome::Accepted {
+                            receipt: ControlReceipt::Input {
+                                range: AppliedInputRange {
+                                    start_byte,
+                                    end_byte,
+                                },
+                            },
+                        },
+                    })
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+            }
+        });
+        let (first, second) = tokio::join!(
+            attachment.input(vec![1, 2, 3]),
+            attachment.input(vec![4, 5])
+        );
+        assert_eq!(
+            first.unwrap().receipt.range,
+            AppliedInputRange {
+                start_byte: 10,
+                end_byte: 13
+            }
+        );
+        assert_eq!(
+            second.unwrap().receipt.range,
+            AppliedInputRange {
+                start_byte: 13,
+                end_byte: 15
+            }
+        );
+        server.await.unwrap();
+    }
+
     #[test]
     fn public_control_errors_expose_retry_safety_disposition() {
         let short_unknown = super::super::control_request_unknown(ClientError::Closed);
@@ -1195,7 +1248,12 @@ mod tests {
             .resolve_command(
                 first,
                 ControlOutcome::Accepted {
-                    receipt: ControlReceipt::Input { written_bytes: 1 },
+                    receipt: ControlReceipt::Input {
+                        range: ctxmux_protocol::AppliedInputRange {
+                            start_byte: 0,
+                            end_byte: 1,
+                        },
+                    },
                 },
             )
             .expect("resolve first input");
@@ -1240,7 +1298,12 @@ mod tests {
             shared.resolve_command(
                 command_id,
                 ControlOutcome::Accepted {
-                    receipt: ControlReceipt::Input { written_bytes: 2 },
+                    receipt: ControlReceipt::Input {
+                        range: ctxmux_protocol::AppliedInputRange {
+                            start_byte: 0,
+                            end_byte: 2
+                        }
+                    },
                 }
             ),
             Err("attachment input receipt does not match its command")
@@ -1709,7 +1772,12 @@ mod tests {
                         command_id
                     },
                     outcome: ControlOutcome::Accepted {
-                        receipt: ControlReceipt::Input { written_bytes: 3 },
+                        receipt: ControlReceipt::Input {
+                            range: ctxmux_protocol::AppliedInputRange {
+                                start_byte: 0,
+                                end_byte: 3,
+                            },
+                        },
                     },
                 })
                 .unwrap(),
@@ -1764,7 +1832,8 @@ mod tests {
                 let accepted =
                     result.expect("view pressure must not destroy a validated sent-input ACK");
                 assert_eq!(accepted.command_id.get(), 1);
-                assert_eq!(accepted.receipt.written_bytes, 3);
+                let range = accepted.receipt.range;
+                assert_eq!(range.end_byte - range.start_byte, 3);
                 assert_eq!(
                     attachment.next_event().await.unwrap(),
                     Some(RunEvent::Tmux {

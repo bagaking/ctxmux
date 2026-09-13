@@ -563,10 +563,13 @@ test("SC-02 rejects malformed nested runtime frames", () => {
         command_id: 1,
         outcome: {
           type: "accepted",
-          receipt: { type: "input", written_bytes: 0x1_0000_0000 },
+          receipt: {
+            type: "input",
+            range: { start_byte: 0, end_byte: Number.MAX_SAFE_INTEGER + 1 },
+          },
         },
       },
-      "$frame.outcome.receipt.written_bytes",
+      "$frame.outcome.receipt.range.end_byte",
     ],
     [
       {
@@ -943,7 +946,7 @@ test("SC-02 accepts TypeScript-authored server variants and rejects mutations", 
       response: {
         type: "control_accepted",
         run: runInfo(),
-        receipt: { type: "input", written_bytes: 3 },
+        receipt: { type: "input", range: { start_byte: 0, end_byte: 3 } },
       },
     },
     {
@@ -1886,7 +1889,7 @@ test("T-013 correlates out-of-order attachment controls with typed receipts", as
       command_id: 1,
       outcome: {
         type: "accepted",
-        receipt: { type: "input", written_bytes: 2 },
+        receipt: { type: "input", range: { start_byte: 0, end_byte: 2 } },
       },
     });
     peer.send({
@@ -1918,7 +1921,7 @@ test("T-013 correlates out-of-order attachment controls with typed receipts", as
   });
   assert.deepEqual(await input, {
     commandId: 1,
-    receipt: { type: "input", written_bytes: 2 },
+    receipt: { type: "input", range: { start_byte: 0, end_byte: 2 } },
   });
   await assert.rejects(
     stop,
@@ -1997,7 +2000,7 @@ test("T-013 reserves attachment capacity for resize and stop after 32 pending in
         command_id: commandId,
         outcome: {
           type: "accepted",
-          receipt: { type: "input", written_bytes: 1 },
+          receipt: { type: "input", range: { start_byte: 0, end_byte: 1 } },
         },
       });
     }
@@ -2065,7 +2068,10 @@ test("T-013 bounds pending input bytes without consuming the rejected command ID
         command_id: commandId,
         outcome: {
           type: "accepted",
-          receipt: { type: "input", written_bytes: inputBytes },
+          receipt: {
+            type: "input",
+            range: { start_byte: 0, end_byte: inputBytes },
+          },
         },
       });
     }
@@ -2112,7 +2118,7 @@ test("T-013 treats a duplicate completed result as fatal to unresolved commands"
       command_id: 1,
       outcome: {
         type: "accepted",
-        receipt: { type: "input", written_bytes: 1 },
+        receipt: { type: "input", range: { start_byte: 0, end_byte: 1 } },
       },
     } as const;
     peer.send(accepted);
@@ -2126,7 +2132,7 @@ test("T-013 treats a duplicate completed result as fatal to unresolved commands"
   const resize = attachment.resize({ cols: 80, rows: 24 });
   assert.deepEqual(await input, {
     commandId: 1,
-    receipt: { type: "input", written_bytes: 1 },
+    receipt: { type: "input", range: { start_byte: 0, end_byte: 1 } },
   });
   await assert.rejects(
     resize,
@@ -2195,7 +2201,7 @@ test("T-013 fences detach until pending controls have unique results", async (co
       command_id: 1,
       outcome: {
         type: "accepted",
-        receipt: { type: "input", written_bytes: 1 },
+        receipt: { type: "input", range: { start_byte: 0, end_byte: 1 } },
       },
     });
     assert.deepEqual(await peer.receive(), { type: "detach" });
@@ -2230,7 +2236,7 @@ test("T-013 preserves short-control receipts, rejections, and lost-response disp
         response: {
           type: "control_accepted",
           run: runInfo(),
-          receipt: { type: "input", written_bytes: 2 },
+          receipt: { type: "input", range: { start_byte: 0, end_byte: 2 } },
         },
       });
     } else if (connection === 2) {
@@ -2252,7 +2258,7 @@ test("T-013 preserves short-control receipts, rejections, and lost-response disp
   const client = new CtxmuxClient({ socketPath: daemon.socketPath });
   assert.deepEqual(await client.input(RUN_ID, "hi"), {
     run: runInfo(),
-    receipt: { type: "input", written_bytes: 2 },
+    receipt: { type: "input", range: { start_byte: 0, end_byte: 2 } },
   });
   await assert.rejects(
     client.stop(stopOperation()),
@@ -3190,7 +3196,7 @@ test("SDK view retains more than 256 ServiceChanged, resize and empty events", a
       command_id: 1,
       outcome: {
         type: "accepted",
-        receipt: { type: "input", written_bytes: 1 },
+        receipt: { type: "input", range: { start_byte: 0, end_byte: 1 } },
       },
     });
     assert.deepEqual(await peer.receive(), { type: "detach" });
@@ -3199,7 +3205,7 @@ test("SDK view retains more than 256 ServiceChanged, resize and empty events", a
   const attachment = await new CtxmuxClient({
     socketPath: daemon.socketPath,
   }).attach(RUN_ID);
-  assert.equal((await attachment.input("A")).receipt.written_bytes, 1);
+  assert.equal((await attachment.input("A")).receipt.range.end_byte, 1);
   for (const frame of events) {
     if (frame.type !== "event") throw new Error("fixture frame must be event");
     const event = await attachment.nextEvent();
@@ -3259,7 +3265,7 @@ test("SDK view pressure preserves admitted ACKs, rejects new effects, and permit
       command_id: 1,
       outcome: {
         type: "accepted",
-        receipt: { type: "input", written_bytes: 2 },
+        receipt: { type: "input", range: { start_byte: 0, end_byte: 2 } },
       },
     });
     // Any erroneously sent new control makes this exact wire assertion fail.
@@ -3273,7 +3279,7 @@ test("SDK view pressure preserves admitted ACKs, rejects new effects, and permit
   const input = attachment.input("AB");
   const resize = attachment.resize({ cols: 90, rows: 25 });
   assert.equal((await resize).commandId, 2);
-  assert.equal((await input).receipt.written_bytes, 2);
+  assert.equal((await input).receipt.range.end_byte, 2);
   assert.deepEqual(await attachment.nextEvent(), service);
   let marker: CtxmuxAttachmentObservationUnavailableError | undefined;
   await assert.rejects(attachment.nextEvent(), (error) => {
@@ -3674,3 +3680,89 @@ async function settleWithin<T>(
 function delay(milliseconds: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, milliseconds));
 }
+
+test("ordinary Input validates its own range, including empty and late snapshots", async (context) => {
+  let requests = 0;
+  const ranges = [
+    { start_byte: 9, end_byte: 12 },
+    { start_byte: 12, end_byte: 12 },
+    { start_byte: 12, end_byte: 11 },
+    { start_byte: 12, end_byte: 14 },
+    { start_byte: 0, end_byte: Number.MAX_SAFE_INTEGER + 1 },
+    { start_byte: 12, end_byte: 15 },
+  ];
+  const daemon = await mockDaemon(context, async (socket) => {
+    const peer = new MockPeer(socket);
+    await peer.handshake();
+    await peer.receive();
+    const index = requests++;
+    peer.send({
+      type: "response",
+      response: {
+        type: "control_accepted",
+        run: {
+          ...runInfo(),
+          id: index === 5 ? OTHER_RUN_ID : RUN_ID,
+          applied_input_bytes: 100,
+        },
+        receipt: { type: "input", range: ranges[index]! },
+      },
+    });
+  });
+  const client = new CtxmuxClient({ socketPath: daemon.socketPath });
+  assert.deepEqual((await client.input(RUN_ID, "界")).receipt.range, ranges[0]);
+  assert.deepEqual((await client.input(RUN_ID, "")).receipt.range, ranges[1]);
+  for (let index = 2; index < ranges.length; index += 1) {
+    await assert.rejects(
+      client.input(RUN_ID, "界"),
+      (error: unknown) =>
+        error instanceof CtxmuxCommandError && error.disposition === "unknown",
+    );
+  }
+  assert.equal(
+    requests,
+    ranges.length,
+    "a bad receipt never retries ordinary input",
+  );
+});
+
+test("ordinary Attachment Input accepts reverse receipt arrival with original ranges", async (context) => {
+  const daemon = await mockDaemon(context, async (socket) => {
+    const peer = new MockPeer(socket);
+    await peer.handshake();
+    await peer.receive();
+    peer.send({ type: "attached", snapshot: attachedHeader() });
+    await peer.receive();
+    await peer.receive();
+    for (const [command_id, start_byte, end_byte] of [
+      [2, 13, 15],
+      [1, 10, 13],
+    ]) {
+      peer.send({
+        type: "command_result",
+        command_id: command_id!,
+        outcome: {
+          type: "accepted",
+          receipt: {
+            type: "input",
+            range: { start_byte: start_byte!, end_byte: end_byte! },
+          },
+        },
+      });
+    }
+  });
+  const attachment = await new CtxmuxClient({
+    socketPath: daemon.socketPath,
+  }).attach(RUN_ID);
+  const first = attachment.input("界");
+  const second = attachment.input("hi");
+  assert.deepEqual((await second).receipt.range, {
+    start_byte: 13,
+    end_byte: 15,
+  });
+  assert.deepEqual((await first).receipt.range, {
+    start_byte: 10,
+    end_byte: 13,
+  });
+  attachment.close();
+});

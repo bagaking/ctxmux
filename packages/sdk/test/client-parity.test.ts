@@ -117,9 +117,15 @@ test(
     assert.deepEqual(runtime.capabilities, {
       "native.execute_materialized_level_b": 1,
       "native.fork_level_a": 1,
+      "native.input_range": 1,
       "native.recoverable_input": 1,
       "native.recoverable_stop": 1,
       "native.start": 1,
+      ...(process.platform === "darwin"
+        ? { "native.foreground_observation": 1 }
+        : {}),
+      "services.creation_observation": 1,
+      "services.storage_observation": 1,
       "tmux.discover": 1,
       "tmux.import": 1,
     });
@@ -203,7 +209,7 @@ test(
       await step("first attachment input", firstAttachment.input("hello\n")),
       {
         commandId: 1,
-        receipt: { type: "input", written_bytes: 6 },
+        receipt: { type: "input", range: { start_byte: 0, end_byte: 6 } },
       },
     );
     ({ observed, lastByte } = await waitForOutput(
@@ -225,7 +231,7 @@ test(
     assert.deepEqual(applied.receipt, { start_byte: 6, end_byte: 10 });
     assert.deepEqual(await firstAttachment.input("later\n"), {
       commandId: 2,
-      receipt: { type: "input", written_bytes: 6 },
+      receipt: { type: "input", range: { start_byte: 10, end_byte: 16 } },
     });
     const retriedApplied = await new CtxmuxClient({
       socketPath,
@@ -276,7 +282,7 @@ test(
       ),
       {
         commandId: 1,
-        receipt: { type: "input", written_bytes: 5 },
+        receipt: { type: "input", range: { start_byte: 16, end_byte: 21 } },
       },
     );
     ({ observed, lastByte } = await waitForOutput(
@@ -292,7 +298,7 @@ test(
       ),
       {
         commandId: 2,
-        receipt: { type: "input", written_bytes: 5 },
+        receipt: { type: "input", range: { start_byte: 21, end_byte: 26 } },
       },
     );
     ({ observed, lastByte } = await waitForOutput(

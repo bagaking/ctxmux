@@ -3837,7 +3837,11 @@ mod tests {
         .unwrap();
         let receipt = client.input(info.id, marker.to_vec()).await.unwrap();
         assert_eq!(
-            usize::try_from(receipt.receipt.written_bytes).unwrap(),
+            usize::try_from({
+                let range = receipt.receipt.range;
+                range.end_byte - range.start_byte
+            })
+            .unwrap(),
             marker.len()
         );
         let expected = [b"READY".as_slice(), marker].concat();

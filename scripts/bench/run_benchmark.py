@@ -27,10 +27,20 @@ import uuid
 
 from metrics import ByteOracle, expected_burst, summarize
 
-PROTOCOL = 22
+PROTOCOL = 24
 FRAME_BYTES = 1024 * 1024  # Public protocol structural frame budget.
 VT_SAVE = b"\x1b[2J\x1b[24;80H\x1b7\xe4\xb8\xade\xcc\x81"
 VT_RESTORE = b"\x1b8\x1b[0mX\r\n"
+
+
+def assert_input_receipt(receipt, length):
+    applied = receipt.get("range", {})
+    start, end = applied.get("start_byte"), applied.get("end_byte")
+    if (set(receipt) != {"type", "range"} or receipt["type"] != "input"
+            or set(applied) != {"start_byte", "end_byte"}
+            or type(start) is not int or type(end) is not int
+            or not 0 <= start <= end <= (1 << 64) - 1 or end - start != length):
+        raise AssertionError("wrong PTY input range receipt")
 
 
 def save(path, value):
@@ -504,8 +514,7 @@ class Runtime:
     async def input(self, run, data):
         receipt = await self.ledger.measure("input_receipt", self.protocol.request({"type": "input", "id": run["id"],
                                                                                   "data": list(data)}), run=run["id"])
-        if receipt["receipt"] != {"type": "input", "written_bytes": len(data)}:
-            raise AssertionError("wrong PTY input receipt")
+        assert_input_receipt(receipt["receipt"], len(data))
         return receipt
 
     async def probe(self, run, view, sequence, via_attachment=False):
@@ -514,8 +523,7 @@ class Runtime:
         async def action():
             if via_attachment:
                 receipt, end = await view.command("input", expected_output=expected, data=list(command))
-                if receipt != {"type": "input", "written_bytes": len(command)}:
-                    raise AssertionError("wrong attached input receipt")
+                assert_input_receipt(receipt, len(command))
             else:
                 view.oracle.expect(expected)
                 end = len(view.oracle.expected)
