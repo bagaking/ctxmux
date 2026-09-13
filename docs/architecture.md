@@ -334,12 +334,20 @@ The key paths converge in the daemon rather than duplicating runtime logic in ea
 
 1. Persistent-mode `SIGHUP` creates an owner-only, immediately unlinked handoff
    file and resolves the current executable before changing daemon admission.
-   The original persistence owner then checks its established store identity,
-   schema, database integrity and retained application/replay history using the
-   same validators as recovery. Existing and newly connecting clients remain
-   served during this read-only preflight. A known historical fault refuses only
-   this upgrade before request draining or descriptor extraction; it does not
-   retire live Runs or latch a new runtime-wide storage failure.
+   The original persistence owner establishes one read-only SQLite snapshot;
+   the existing upgrade thread checks schema, database integrity and retained
+   application/replay history using the same validators as recovery. The sole
+   writer continues serving Append, Start, replay reads and terminal settlement,
+   while the listener continues relaying child exits and persistence progress.
+   This snapshot is a revocable dependency, not a second writer or durable cache.
+   Before a required WAL checkpoint or destructive replay-file maintenance, the
+   writer interrupts the audit and waits for its read connection to close; only
+   that upgrade is cancelled, with its original WAL budgets intact. Ordinary
+   append-only writes may continue during validation. On completion the owner
+   rechecks its namespace and external SQLite data version. A known historical
+   fault or external change refuses only this upgrade before request draining
+   or descriptor extraction; it does not retire live Runs or latch a new
+   runtime-wide storage failure. A later upgrade can validate repaired history.
 2. One reversible request gate changes `Open -> Draining`. Already-admitted
    requests retain a permit through owner completion and response write;
    commands arriving on an existing attachment receive an explicit

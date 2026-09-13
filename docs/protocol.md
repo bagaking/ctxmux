@@ -1062,9 +1062,12 @@ capability record from the new image and active persistence mode; they are not
 handoff authority or attestation.
 
 Before extraction, the daemon's upgrade request gate is reversible.
-Before that gate closes, the original persistence owner validates retained
-history while the listener and live controls continue serving. A historical
-integrity failure refuses this upgrade with the original live owners intact,
+Before that gate closes, the original persistence owner lends one read-only
+snapshot to the upgrade's history validator. The listener, live controls and
+original durable writer keep serving. Required WAL funding or destructive replay
+maintenance cancels this weak reader and waits for its connection to close;
+only that upgrade is refused, without relaxing storage bounds. A historical
+integrity failure or external store change refuses this upgrade with the original live owners intact,
 as specified by the [planned exec contract](architecture.md#planned-exec-in-place-upgrade).
 Incoming recovery still validates the complete store; this preflight does not
 promise rollback from a new failure after extraction. Requests

@@ -34,7 +34,7 @@ futures-util.workspace = true
 # represent Linux kernel tasks with SID 0, unlike rustix::process::Pid.
 nix = { version = "0.28", default-features = false, features = ["process"] }
 portable-pty.workspace = true
-rusqlite.workspace = true
+rusqlite = { workspace = true, features = ["hooks"] }
 rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -55,7 +55,6 @@ sysinfo.workspace = true
 workspace = true
 
 [dev-dependencies]
-rusqlite = { workspace = true, features = ["hooks"] }
 rustix = { workspace = true, features = ["net"] }
 ctxmux-client = { path = "../ctxmux-client" }
 ctxmux-remote = { path = "../ctxmux-remote" }

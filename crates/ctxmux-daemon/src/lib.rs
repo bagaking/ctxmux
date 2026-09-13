@@ -747,7 +747,7 @@ async fn serve_with_publication(
                 }
                 let Some(result) = drive_exec_upgrade(
                     socket_path.clone(), state_dir.to_path_buf(), Arc::clone(&publication.listener),
-                    publication.guard.identity, Arc::clone(&manager), upgrade_target.clone()
+                    publication.guard.identity, Arc::clone(&manager), upgrade_target.clone(), &mut sigchld
                 ).await? else { return Ok(()); };
                 match result {
                     Ok(()) => unreachable!("successful exec replaces the process image"),
@@ -1038,6 +1038,7 @@ async fn drive_exec_upgrade(
     listener_identity: SocketIdentity,
     manager: Arc<RunManager>,
     upgrade_target: Result<PathBuf, String>,
+    sigchld: &mut tokio::signal::unix::Signal,
 ) -> Result<Option<Result<(), UpgradeAbort>>, ServerError> {
     let upgrade_manager = Arc::clone(&manager);
     let upgrade_socket = socket_path.clone();
@@ -1055,11 +1056,15 @@ async fn drive_exec_upgrade(
             &upgrade_target,
         )
     });
+    let mut service_tick = tokio::time::interval(SOCKET_PUBLICATION_INTERVAL);
+    service_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     // Full history preflight happens before request draining. Keep the same
     // listener serving new clients; the existing request gate owns the later
     // quiescence boundary. Storage waits remain user-cancellable throughout.
     loop {
         tokio::select! {
+            _ = sigchld.recv() => manager.native_runs.owner_wake().wake(),
+            _ = service_tick.tick() => manager.advance_pending_persistence(),
             result = &mut upgrade => return result.map(Some).map_err(|error|
                 ServerError::Shutdown { failures: error.to_string() }),
             signal = tokio::signal::ctrl_c() => {
@@ -10795,7 +10800,12 @@ mod tests {
             }
         })
         .await
-        .expect("the real persistence actor enters held preflight");
+        .unwrap_or_else(|error| {
+            panic!(
+                "audit did not start: {error}; {}",
+                fs::read_to_string(&log_path).unwrap()
+            )
+        });
 
         // Both requests open a fresh public connection while the persistence
         // owner is held. An old attachment also observes each actual PTY echo.
@@ -10824,6 +10834,43 @@ mod tests {
             .expect("new client Input and old attachment output progress during preflight");
             assert!(process_exists(run.pid.unwrap()));
         }
+        // A real creation and terminal settlement must continue while the
+        // upgrade reader holds its original snapshot, including SIGCHLD relay.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            for (run, _) in &runs {
+                loop {
+                    let status = first.status(run.id).await.unwrap();
+                    if status.durable_output_bytes == Some(status.latest_output_bytes)
+                        && status.latest_output_bytes > 0
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
+            let completed = first
+                .start(RunSpec {
+                    program: "/bin/sh".to_owned(),
+                    args: vec!["-c".to_owned(), "printf audit-created".to_owned()],
+                    ..long_running_spec()
+                })
+                .await
+                .unwrap();
+            loop {
+                if first.status(completed.id).await.unwrap().state != RunState::Running {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let (attachment, saved) = second.attach(completed.id, 0).await.unwrap();
+            assert_eq!(replay_bytes(&saved.replay.chunks), b"audit-created");
+            assert_eq!(saved.run.durable_output_bytes, Some(13));
+            drop(attachment);
+        })
+        .await
+        .expect(
+            "durable append, public Start, historical replay and Finalize progress during audit",
+        );
         fs::write(temp.path().join("preflight-release"), b"release").unwrap();
         tokio::time::timeout(Duration::from_secs(5), async {
             while !fs::read_to_string(&log_path)
@@ -10853,6 +10900,61 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn upgrade_history_snapshot_is_ctrl_c_cancellable_before_extract() {
+        let temp = tempfile::tempdir().unwrap();
+        let log_path = temp.path().join("daemon.log");
+        let mut child = UpgradeTestChild(
+            Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tests::upgrade_storage_pressure_subprocess",
+                    "--nocapture",
+                ])
+                .env("CTXMUX_TEST_UPGRADE_PRESSURE_DIR", temp.path())
+                .env("CTXMUX_TEST_UPGRADE_PREFLIGHT_HOLD", "1")
+                .env(
+                    "CTXMUX_TEST_UPGRADE_TARGET",
+                    ctxmux_test_support::fixture_executable(),
+                )
+                .env(
+                    "CTXMUX_FIXTURE_HANDOFF_SCHEMA",
+                    super::handoff::HANDOFF_SCHEMA,
+                )
+                .stdout(Stdio::null())
+                .stderr(fs::File::create(&log_path).unwrap())
+                .spawn()
+                .unwrap(),
+        );
+        let client = Client::new(temp.path().join("sock"));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while client.ping().await.is_err() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let run = client.start(long_running_spec()).await.unwrap();
+        let pid = rustix::process::Pid::from_raw(i32::try_from(child.0.id()).unwrap()).unwrap();
+        rustix::process::kill_process(pid, rustix::process::Signal::HUP).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !temp.path().join("preflight-entered").exists() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        rustix::process::kill_process(pid, rustix::process::Signal::INT).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while child.0.try_wait().unwrap().is_none() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("Ctrl-C releases the read transaction without a test-barrier release");
+        assert!(!process_exists(run.pid.unwrap()));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

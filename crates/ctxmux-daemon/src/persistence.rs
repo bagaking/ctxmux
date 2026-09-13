@@ -6,7 +6,7 @@ use std::{
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc,
     },
@@ -653,6 +653,117 @@ pub(crate) struct Persistence {
     inner: Arc<PersistenceInner>,
 }
 
+/// One weak read dependency owned by an upgrade request. It never owns writes
+/// or survives that request. The writer may revoke it before reclaiming WAL or
+/// replay files; completion means the read connection has actually closed.
+#[derive(Default)]
+struct UpgradeAuditSlot(Mutex<Option<Arc<UpgradeAuditControl>>>);
+
+struct UpgradeAuditControl {
+    cancelled: AtomicBool,
+    interrupt: rusqlite::InterruptHandle,
+    finished: Mutex<bool>,
+    changed: Condvar,
+}
+
+impl UpgradeAuditControl {
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        self.interrupt.interrupt();
+    }
+
+    fn check(&self) -> Result<(), PersistenceError> {
+        if self.cancelled.load(Ordering::Acquire) {
+            Err(PersistenceError::Mutation(
+                "upgrade history audit cancelled to preserve original service; retry the upgrade"
+                    .to_owned(),
+            ))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl UpgradeAuditSlot {
+    fn cancel(&self, wait: bool) {
+        let current = mutex_lock(&self.0).clone();
+        if let Some(current) = current {
+            current.cancel();
+            if wait {
+                let mut finished = mutex_lock(&current.finished);
+                while !*finished {
+                    finished = current
+                        .changed
+                        .wait(finished)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                }
+            }
+        }
+    }
+
+    fn active(&self) -> bool {
+        mutex_lock(&self.0)
+            .as_ref()
+            .is_some_and(|audit| !*mutex_lock(&audit.finished))
+    }
+}
+
+struct UpgradeAudit {
+    connection: Option<Connection>,
+    control: Arc<UpgradeAuditControl>,
+    data_version: i64,
+    replay_dir: PathBuf,
+    replay_file: String,
+    #[cfg(test)]
+    barrier: Option<FinalizeTestBarrier>,
+}
+
+impl Drop for UpgradeAudit {
+    fn drop(&mut self) {
+        // Drop the connection before publishing completion, including unwind.
+        // An interrupt request alone does not prove that a WAL reader is gone.
+        drop(self.connection.take());
+        *mutex_lock(&self.control.finished) = true;
+        self.control.changed.notify_all();
+    }
+}
+
+impl UpgradeAudit {
+    fn validate(&self) -> Result<(), PersistenceError> {
+        #[cfg(test)]
+        if let Some(barrier) = &self.barrier {
+            let _ = barrier.reached.send(());
+            loop {
+                self.control.check()?;
+                match barrier.release.recv_timeout(Duration::from_millis(10)) {
+                    Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                }
+            }
+        }
+        self.control.check()?;
+        let connection = self
+            .connection
+            .as_ref()
+            .expect("audit owns its read connection");
+        let result = (|| {
+            validate_existing_schema(connection)?;
+            self.control.check()?;
+            validate_quick_check(connection)?;
+            self.control.check()?;
+            validate_application_state_cancellable(
+                connection,
+                &self.replay_dir,
+                &self.replay_file,
+                Some(&self.control),
+            )?;
+            Ok(())
+        })();
+        self.control.check()?;
+        result
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 #[allow(
     clippy::struct_field_names,
@@ -717,6 +828,7 @@ struct PersistenceInner {
     failure: Arc<Mutex<Option<String>>>,
     storage_failure: Arc<Mutex<Option<StorageFailure>>>,
     shutdown: Arc<AtomicBool>,
+    upgrade_audit: Arc<UpgradeAuditSlot>,
     join: Mutex<Option<thread::JoinHandle<()>>>,
     runtime_id: RuntimeId,
     epoch: String,
@@ -1277,6 +1389,7 @@ impl Drop for ActorExitGuard<'_> {
 impl Drop for PersistenceInner {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::Release);
+        self.upgrade_audit.cancel(false);
         let _ = self.sender.send(Command::Shutdown);
         if let Some(join) = mutex_lock(&self.join).take() {
             let _ = join.join();
@@ -1730,6 +1843,7 @@ impl Persistence {
 
     pub(crate) fn cancel_storage_waits(&self) {
         self.inner.shutdown.store(true, Ordering::Release);
+        self.inner.upgrade_audit.cancel(false);
         let _ = self.inner.sender.try_send(Command::LifecycleWake);
     }
 
@@ -1816,6 +1930,21 @@ impl Persistence {
             .sender
             .send(Command::PreflightUpgradeHistory { reply })
             .map_err(|_| PersistenceError::ActorStopped)?;
+        let audit = result
+            .recv()
+            .map_err(|_| PersistenceError::ActorStopped)??;
+        let version = audit.data_version;
+        let checked = audit.validate();
+        drop(audit);
+        checked?;
+        let (reply, result) = mpsc::sync_channel(0);
+        self.inner
+            .sender
+            .send(Command::FinishUpgradeHistory {
+                data_version: version,
+                reply,
+            })
+            .map_err(|_| PersistenceError::ActorStopped)?;
         result.recv().map_err(|_| PersistenceError::ActorStopped)?
     }
 
@@ -1890,6 +2019,10 @@ impl Persistence {
         )
     }
 
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one actor construction binds both queue owners, the revocable reader, and startup receipt"
+    )]
     fn open_with_admission_limits_and_hooks(
         state_dir: PathBuf,
         admission_limits: &AdmissionLimits,
@@ -1926,6 +2059,8 @@ impl Persistence {
         let actor_storage_failure = Arc::clone(&storage_failure);
         let shutdown = Arc::new(AtomicBool::new(false));
         let actor_shutdown = Arc::clone(&shutdown);
+        let upgrade_audit = Arc::new(UpgradeAuditSlot::default());
+        let actor_upgrade_audit = Arc::clone(&upgrade_audit);
         #[cfg(test)]
         let actor_test_hooks = Arc::clone(&test_hooks);
         let actor_state_dir = state_dir.clone();
@@ -1951,6 +2086,7 @@ impl Persistence {
                     &actor_failure,
                     &actor_storage_failure,
                     &actor_shutdown,
+                    &actor_upgrade_audit,
                     &actor_lifecycle_space,
                     &actor_output_wake,
                     &actor_output_wake_requested,
@@ -1988,6 +2124,7 @@ impl Persistence {
                 failure,
                 storage_failure,
                 shutdown,
+                upgrade_audit,
                 join: Mutex::new(Some(join)),
                 runtime_id,
                 epoch,
@@ -2711,6 +2848,10 @@ enum Command {
         reply: mpsc::SyncSender<Result<(), PersistenceError>>,
     },
     PreflightUpgradeHistory {
+        reply: mpsc::SyncSender<Result<UpgradeAudit, PersistenceError>>,
+    },
+    FinishUpgradeHistory {
+        data_version: i64,
         reply: mpsc::SyncSender<Result<(), PersistenceError>>,
     },
     /// Sent on the append channel purely to break the actor out of a blocking
@@ -2841,6 +2982,7 @@ fn actor_main(
     failure: &Mutex<Option<String>>,
     storage_failure: &Mutex<Option<StorageFailure>>,
     shutdown: &AtomicBool,
+    upgrade_audit: &Arc<UpgradeAuditSlot>,
     lifecycle_space: &tokio::sync::Notify,
     output_wake: &Mutex<Option<crate::native_runtime::OwnerWake>>,
     output_wake_requested: &AtomicBool,
@@ -2861,6 +3003,7 @@ fn actor_main(
             return;
         }
     };
+    store.upgrade_audit = Arc::clone(upgrade_audit);
     let init_payload = Ok((
         store.runtime_id,
         store.epoch.clone(),
@@ -2930,6 +3073,7 @@ fn actor_main(
                                     queued,
                                     Command::Barrier { .. }
                                         | Command::PreflightUpgradeHistory { .. }
+                                        | Command::FinishUpgradeHistory { .. }
                                         | Command::ReadReplay { .. }
                                         | Command::LifecycleWake
                                         | Command::Shutdown
@@ -3900,7 +4044,23 @@ fn actor_main(
                 } else {
                     // This is an observation for one reversible upgrade. Do not
                     // turn a bad historical view into failure of live controls.
-                    store.preflight_upgrade_history()
+                    store.prepare_upgrade_audit()
+                };
+                let _ = reply.send(result);
+            }
+            Command::FinishUpgradeHistory {
+                data_version,
+                reply,
+            } => {
+                let result = if let Some(message) = mutex_lock(failure).clone() {
+                    Err(PersistenceError::RetainedFailure {
+                        message,
+                        detail: mutex_lock(storage_failure).clone(),
+                    })
+                } else if capacity_blocked.load(Ordering::Acquire) {
+                    Err(PersistenceError::PendingPressure(pending_reason.clone()))
+                } else {
+                    store.finish_upgrade_audit(data_version)
                 };
                 let _ = reply.send(result);
             }
@@ -4387,6 +4547,7 @@ impl StartupBatch<'_> {
 }
 
 struct StateStore {
+    upgrade_audit: Arc<UpgradeAuditSlot>,
     state_dir: PathBuf,
     replay_dir: PathBuf,
     replay_file: String,
@@ -4481,6 +4642,12 @@ impl Drop for StateLockGuard {
 }
 
 type TerminalSettlement<'a> = (RunId, u32, &'a RunState, &'a Arc<AtomicU64>, Option<u64>);
+
+impl Drop for StateStore {
+    fn drop(&mut self) {
+        self.upgrade_audit.cancel(true);
+    }
+}
 
 impl StateStore {
     /// A write must still target the original physical namespace and active
@@ -4741,6 +4908,7 @@ impl StateStore {
                     }
                     terminal = *settled_terminal;
                 } else {
+                    self.upgrade_audit.cancel(true);
                     truncate_replay_tail(path, *before)?;
                 }
             }
@@ -4784,6 +4952,7 @@ impl StateStore {
                     // cursor would remove the very source it must finish.
                     self.replay_cleanup_needed = false;
                 } else {
+                    self.upgrade_audit.cancel(true);
                     truncate_replay_tail(path, *before)?;
                 }
             }
@@ -5156,6 +5325,7 @@ impl StateStore {
         .try_into()
         .expect("five original owned paths");
         let mut store = Self {
+            upgrade_audit: Arc::new(UpgradeAuditSlot::default()),
             recovery_identity,
             unresolved: None,
             unresolved_start: None,
@@ -5682,7 +5852,7 @@ impl StateStore {
                     "persistent database changed during startup normalization".to_owned(),
                 ));
             }
-            validate_run_records(&self.connection, &self.replay_dir)?;
+            validate_run_records(&self.connection, &self.replay_dir, None)?;
             self.validate_operational_state()
         })();
         let rollback = self.rollback_original_transaction();
@@ -6201,6 +6371,9 @@ impl StateStore {
     /// the fold does not happen this time; every path that must bound the WAL
     /// folds on its own and proves its own charge.
     fn try_fold_wal_once(&self) -> bool {
+        if self.upgrade_audit.active() {
+            return false;
+        }
         #[cfg(test)]
         self.test_hooks.idle_folds.fetch_add(1, Ordering::AcqRel);
         let checkpointed =
@@ -6215,6 +6388,7 @@ impl StateStore {
         &self,
         shutdown: Option<&AtomicBool>,
     ) -> Result<(), PersistenceError> {
+        self.upgrade_audit.cancel(true);
         retry_wal_checkpoint(
             shutdown,
             || {
@@ -7306,6 +7480,7 @@ impl StateStore {
         match committed {
             Ok(true) => {}
             Ok(false) => {
+                self.upgrade_audit.cancel(true);
                 truncate_replay_tail(&path, before)?;
                 return Ok(false);
             }
@@ -7330,6 +7505,7 @@ impl StateStore {
                 // intact. A proven pre-commit storage failure may discard its
                 // unindexed append tail before the actor retries.
                 if !error.requires_reconciliation() {
+                    self.upgrade_audit.cancel(true);
                     truncate_replay_tail(&path, before)?;
                 }
                 return Err(error);
@@ -7739,22 +7915,72 @@ impl StateStore {
         )
     }
 
-    fn preflight_upgrade_history(&self) -> Result<(), PersistenceError> {
-        #[cfg(test)]
-        if let Some(barrier) = mutex_lock(&self.test_hooks.upgrade_preflight_barrier).take() {
-            let _ = barrier.reached.send(());
-            let _ = barrier.release.recv();
-        }
+    fn prepare_upgrade_audit(&self) -> Result<UpgradeAudit, PersistenceError> {
+        self.require_committed_read()?;
         self.validate_recovery_identity()?;
-        if validate_existing_schema(&self.connection)? != self.runtime_id
-            || read_replay_file_name(&self.connection)? != self.replay_file
-        {
-            return Err(PersistenceError::Corrupt(
-                "persistent identity changed before upgrade".to_owned(),
+        if self.upgrade_audit.active() {
+            return Err(PersistenceError::Mutation(
+                "an upgrade history audit is already active".to_owned(),
             ));
         }
-        validate_quick_check(&self.connection)?;
-        validate_application_state(&self.connection, &self.replay_dir, &self.replay_file)?;
+        let data_version = read_data_version(&self.connection)?;
+        let connection = Connection::open_with_flags(
+            &self.database_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(PersistenceError::database)?;
+        connection
+            .execute_batch("PRAGMA busy_timeout=0; BEGIN")
+            .map_err(PersistenceError::database)?;
+        // This first read establishes one SQLite snapshot, before the actor
+        // admits more writes. All validators consume that same transaction.
+        let (runtime_id, replay_file): (String, String) = connection
+            .query_row(
+                "SELECT runtime_id, replay_file FROM runtime_meta WHERE singleton=1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(PersistenceError::database)?;
+        if runtime_id != self.runtime_id.to_string()
+            || replay_file != self.replay_file
+            || data_version != read_data_version(&self.connection)?
+        {
+            return Err(PersistenceError::Mutation(
+                "persistent identity changed before upgrade audit".to_owned(),
+            ));
+        }
+        let control = Arc::new(UpgradeAuditControl {
+            cancelled: AtomicBool::new(false),
+            interrupt: connection.get_interrupt_handle(),
+            finished: Mutex::new(false),
+            changed: Condvar::new(),
+        });
+        let cancel = Arc::clone(&control);
+        // One callback per 1024 SQLite VM instructions keeps cancellation
+        // independent of database size without a callback on every instruction.
+        connection
+            .progress_handler(1024, Some(move || cancel.cancelled.load(Ordering::Acquire)))
+            .map_err(PersistenceError::database)?;
+        *mutex_lock(&self.upgrade_audit.0) = Some(Arc::clone(&control));
+        Ok(UpgradeAudit {
+            connection: Some(connection),
+            control,
+            data_version,
+            replay_dir: self.replay_dir.clone(),
+            replay_file,
+            #[cfg(test)]
+            barrier: mutex_lock(&self.test_hooks.upgrade_preflight_barrier).take(),
+        })
+    }
+
+    fn finish_upgrade_audit(&self, data_version: i64) -> Result<(), PersistenceError> {
+        self.validate_recovery_identity()?;
+        if read_data_version(&self.connection)? != data_version {
+            return Err(PersistenceError::Mutation(
+                "persistent database changed externally during upgrade audit; retry after repair"
+                    .to_owned(),
+            ));
+        }
         self.validate_files()
     }
 
@@ -7808,6 +8034,7 @@ impl StateStore {
         &self,
         mut referenced: HashMap<String, u64>,
     ) -> Result<bool, PersistenceError> {
+        self.upgrade_audit.cancel(true);
         let mut retired = true;
         referenced.entry(self.replay_file.clone()).or_insert(0);
         for (name, end) in &referenced {
@@ -8252,6 +8479,7 @@ impl StateStore {
                 self.compaction_pending = false;
                 return Ok(());
             }
+            self.upgrade_audit.cancel(true);
             let new_file = format!("replay-{}.bin", Uuid::new_v4());
             let new_path = self.replay_dir.join(&new_file);
             let mut generation = ReplayGenerationGuard::new(new_path.clone());
@@ -8315,6 +8543,9 @@ impl StateStore {
         }
         if self.replay_cleanup_needed {
             self.replay_cleanup_needed = !self.normalize_replay_files()?;
+        }
+        if !self.compaction_sources_pending.is_empty() {
+            self.upgrade_audit.cancel(true);
         }
         while let Some(source) = self.compaction_sources_pending.front().cloned() {
             if !self.compact_source(&source, batches)? {
@@ -9065,15 +9296,6 @@ fn validate_quick_check(connection: &Connection) -> Result<(), PersistenceError>
     Ok(())
 }
 
-fn validate_application_state(
-    connection: &Connection,
-    replay_dir: &Path,
-    active_replay_file: &str,
-) -> Result<(), PersistenceError> {
-    validate_application_state_with_replay_files(connection, replay_dir, active_replay_file)
-        .map(|_| ())
-}
-
 struct ValidatedReplayFiles {
     data_version: i64,
     referenced: HashMap<String, u64>,
@@ -9085,15 +9307,24 @@ fn read_data_version(connection: &Connection) -> Result<i64, PersistenceError> {
         .map_err(|error| PersistenceError::database_at(connection, error))
 }
 
-#[allow(clippy::too_many_lines)]
 fn validate_application_state_with_replay_files(
     connection: &Connection,
     replay_dir: &Path,
     active_replay_file: &str,
 ) -> Result<ValidatedReplayFiles, PersistenceError> {
+    validate_application_state_cancellable(connection, replay_dir, active_replay_file, None)
+}
+
+fn validate_application_state_cancellable(
+    connection: &Connection,
+    replay_dir: &Path,
+    active_replay_file: &str,
+    cancellation: Option<&UpgradeAuditControl>,
+) -> Result<ValidatedReplayFiles, PersistenceError> {
     let data_version = read_data_version(connection)?;
-    validate_run_records(connection, replay_dir)?;
-    let referenced = validate_replay_extents(connection, replay_dir, active_replay_file)?;
+    validate_run_records(connection, replay_dir, cancellation)?;
+    let referenced =
+        validate_replay_extents(connection, replay_dir, active_replay_file, cancellation)?;
     Ok(ValidatedReplayFiles {
         data_version,
         referenced,
@@ -9104,6 +9335,7 @@ fn validate_application_state_with_replay_files(
 fn validate_run_records(
     connection: &Connection,
     replay_dir: &Path,
+    cancellation: Option<&UpgradeAuditControl>,
 ) -> Result<(), PersistenceError> {
     if validate_creation_retirement_domain(connection)? {
         let mut statement = connection
@@ -9113,6 +9345,9 @@ fn validate_run_records(
             .query_map([], |row| row.get::<_, String>(0))
             .map_err(|error| PersistenceError::database_at(connection, error))?;
         for key in keys {
+            if let Some(cancel) = cancellation {
+                cancel.check()?;
+            }
             CreateOperationKey::new(
                 key.map_err(|error| PersistenceError::database_at(connection, error))?,
             )
@@ -9144,6 +9379,9 @@ fn validate_run_records(
         .next()
         .map_err(|error| PersistenceError::database_at(connection, error))?
     {
+        if let Some(cancel) = cancellation {
+            cancel.check()?;
+        }
         let id_text: String = row
             .get(0)
             .map_err(|error| PersistenceError::database_at(connection, error))?;
@@ -9273,6 +9511,7 @@ fn validate_replay_extents(
     connection: &Connection,
     replay_dir: &Path,
     active_replay_file: &str,
+    cancellation: Option<&UpgradeAuditControl>,
 ) -> Result<HashMap<String, u64>, PersistenceError> {
     #[cfg(test)]
     REPLAY_GEOMETRY_VALIDATIONS.set(REPLAY_GEOMETRY_VALIDATIONS.get() + 1);
@@ -9295,6 +9534,9 @@ fn validate_replay_extents(
         .next()
         .map_err(|error| PersistenceError::database_at(connection, error))?
     {
+        if let Some(cancel) = cancellation {
+            cancel.check()?;
+        }
         let data_file: String = row
             .get(0)
             .map_err(|error| PersistenceError::database_at(connection, error))?;
@@ -11130,6 +11372,188 @@ mod tests {
     };
     use crate::resources::ResourceLimits;
 
+    #[test]
+    fn upgrade_audit_snapshot_keeps_durable_consumers_serving() {
+        let temp = TempDir::new().unwrap();
+        let state = temp.path().join("state");
+        let (persistence, _) = Persistence::open(&state).unwrap();
+        let identity = persistence.runtime_id();
+        let first = running_info(RunId::new());
+        let second = running_info(RunId::new());
+        let one = persistence
+            .insert_start(&test_operation_key(first.id), &first)
+            .unwrap();
+        let two = persistence
+            .insert_start(&test_operation_key(second.id), &second)
+            .unwrap();
+        expect_queued(one.append(first.id, replay(vec![chunk(0, b"seed")])));
+        expect_queued(two.append(second.id, replay(vec![chunk(0, b"other")])));
+        persistence.barrier().unwrap();
+        let (entered, release) = persistence.pause_next_upgrade_preflight();
+        let audit_owner = persistence.clone();
+        let audit = std::thread::spawn(move || audit_owner.preflight_upgrade_history());
+        entered.recv_timeout(Duration::from_secs(5)).unwrap();
+        expect_queued(one.append(first.id, replay(vec![chunk(4, b"tail")])));
+        expect_queued(two.append(second.id, replay(vec![chunk(5, b"more")])));
+        persistence.barrier().unwrap();
+        assert_eq!(one.durable_head(), 8);
+        assert_eq!(two.durable_head(), 9);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let page = runtime
+            .block_on(one.read_replay_page(first.id, 0, 8))
+            .unwrap();
+        assert_eq!(ctxmux_client::replay_bytes(&page.chunks), b"seedtail");
+        let third = running_info(RunId::new());
+        let three = persistence
+            .insert_start(&test_operation_key(third.id), &third)
+            .unwrap();
+        three.finalize(third.id, 0, replay(Vec::new()), exited_state());
+        assert!(
+            persistence.inner.upgrade_audit.active(),
+            "ordinary append/create/finalize must not revoke the audit"
+        );
+        release.send(()).unwrap();
+        audit.join().unwrap().unwrap();
+        assert!(!persistence.is_failed());
+        drop((one, two, three, persistence));
+        let (reopened, recovered) = Persistence::open(&state).unwrap();
+        assert_eq!(reopened.runtime_id(), identity);
+        let saved = recovered
+            .iter()
+            .find(|run| run.info.id == first.id)
+            .unwrap();
+        assert_eq!(
+            ctxmux_client::replay_bytes(&saved.replay.chunks),
+            b"seedtail"
+        );
+        assert_eq!(recovered.len(), 3);
+    }
+
+    #[test]
+    fn upgrade_audit_snapshot_is_revoked_before_wal_fold_and_replay_cleanup() {
+        for cleanup in [false, true] {
+            let temp = TempDir::new().unwrap();
+            let hooks = Arc::new(PersistenceTestHooks::default());
+            let (mut store, _) = StateStore::open(
+                &temp.path().join("state"),
+                &AdmissionLimits::from(ResourceLimits::DEFAULT),
+                None,
+                hooks,
+            )
+            .unwrap();
+            let audit = store.prepare_upgrade_audit().unwrap();
+            let control = Arc::clone(&audit.control);
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+            let audit_thread = std::thread::spawn(move || {
+                // The snapshot already owns an actual SQLite WAL read lock.
+                entered_tx.send(()).unwrap();
+                while !audit.control.cancelled.load(Ordering::Acquire) {
+                    std::thread::yield_now();
+                }
+                audit.validate()
+            });
+            entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            if cleanup {
+                store.force_compaction = true;
+                store.maybe_compact_replay().unwrap();
+            } else {
+                store
+                    .connection
+                    .execute(
+                        "UPDATE runtime_meta SET current_epoch=?1",
+                        [uuid::Uuid::new_v4().to_string()],
+                    )
+                    .unwrap();
+                store.admission_limits.resources.wal_checkpoint_bytes = 1;
+                assert!(file_len(&store.wal_path).unwrap() > 1);
+                assert_eq!(store.fold_wal_below_ceiling(None).unwrap(), 0);
+            }
+            assert!(
+                *mutex_lock(&control.finished),
+                "writer proceeds only after read connection closes"
+            );
+            assert!(audit_thread.join().unwrap().is_err());
+        }
+    }
+
+    #[test]
+    fn upgrade_audit_interrupts_executing_sql_and_releases_snapshot() {
+        let temp = TempDir::new().unwrap();
+        let hooks = Arc::new(PersistenceTestHooks::default());
+        let (store, _) = StateStore::open(
+            &temp.path().join("state"),
+            &AdmissionLimits::from(ResourceLimits::DEFAULT),
+            None,
+            hooks,
+        )
+        .unwrap();
+        let audit = store.prepare_upgrade_audit().unwrap();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let cancel = Arc::clone(&audit.control);
+        let entered = std::sync::atomic::AtomicBool::new(false);
+        audit
+            .connection
+            .as_ref()
+            .unwrap()
+            .progress_handler(
+                1,
+                Some(move || {
+                    if !entered.swap(true, Ordering::AcqRel) {
+                        entered_tx.send(()).unwrap();
+                    }
+                    while !cancel.cancelled.load(Ordering::Acquire) {
+                        std::thread::yield_now();
+                    }
+                    true
+                }),
+            )
+            .unwrap();
+        let worker = std::thread::spawn(move || audit.validate());
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        store.upgrade_audit.cancel(true);
+        assert!(worker.join().unwrap().is_err());
+        assert!(!store.upgrade_audit.active());
+        store.truncate_wal_to_zero().unwrap();
+        let fresh = store.prepare_upgrade_audit().unwrap();
+        fresh.validate().unwrap();
+    }
+
+    #[test]
+    fn upgrade_audit_rejects_external_writes_after_snapshot_and_can_revalidate() {
+        let temp = TempDir::new().unwrap();
+        let hooks = Arc::new(PersistenceTestHooks::default());
+        let (store, _) = StateStore::open(
+            &temp.path().join("state"),
+            &AdmissionLimits::from(ResourceLimits::DEFAULT),
+            None,
+            hooks,
+        )
+        .unwrap();
+        let audit = store.prepare_upgrade_audit().unwrap();
+        let version = audit.data_version;
+        let external = Connection::open(&store.database_path).unwrap();
+        external
+            .execute(
+                "UPDATE runtime_meta SET current_epoch=?1",
+                [uuid::Uuid::new_v4().to_string()],
+            )
+            .unwrap();
+        audit.validate().unwrap();
+        drop(audit);
+        assert!(store.finish_upgrade_audit(version).is_err());
+        external
+            .execute("UPDATE runtime_meta SET current_epoch=?1", [&store.epoch])
+            .unwrap();
+        let fresh = store.prepare_upgrade_audit().unwrap();
+        let version = fresh.data_version;
+        fresh.validate().unwrap();
+        drop(fresh);
+        store.finish_upgrade_audit(version).unwrap();
+    }
+
     /// A deliberately small explicit policy exercises canonical eviction and
     /// restartable WAL batches. This fixture is independent of the production
     /// defaults, which have no retained-record population ceiling.
@@ -11903,7 +12327,7 @@ mod tests {
             .unwrap();
         // Both logical Run windows still pass. Only the first geometry proof's
         // version fence can prevent an external writer from borrowing it.
-        super::validate_run_records(&store.connection, &store.replay_dir).unwrap();
+        super::validate_run_records(&store.connection, &store.replay_dir, None).unwrap();
         let error = store.validate_normalized_startup(version).unwrap_err();
         assert!(
             error
@@ -11989,7 +12413,7 @@ mod tests {
                     u64::try_from(count * 8).unwrap()
                 );
             }
-            super::validate_application_state(
+            super::validate_application_state_with_replay_files(
                 &store.connection,
                 &store.replay_dir,
                 &store.replay_file,
@@ -15309,8 +15733,13 @@ mod tests {
             wal <= WAL_MAX_BYTES,
             "replay compaction exceeded the WAL budget: {wal} bytes"
         );
-        super::validate_replay_extents(&store.connection, &store.replay_dir, &store.replay_file)
-            .expect("all compacted extents remain valid");
+        super::validate_replay_extents(
+            &store.connection,
+            &store.replay_dir,
+            &store.replay_file,
+            None,
+        )
+        .expect("all compacted extents remain valid");
         let recovered = load_recovered(&store.connection, &store.replay_dir).unwrap();
         assert_eq!(recovered.len(), 1);
         assert_eq!(
