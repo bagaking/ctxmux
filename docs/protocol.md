@@ -10,6 +10,11 @@ fallbacks or migrations.
   default (`$XDG_RUNTIME_DIR/ctxmux/ctxmux.sock`, else a process-temp path).
   `ctxmuxd` still requires `--socket`. The CLI starts a sibling `ctxmuxd` when
   a known command needs the daemon and nothing is listening. The SDK does not.
+  One 15-second CLI readiness window includes the initial connection and every
+  later Hello probe. Expiry closes that reader and reports readiness unconfirmed;
+  it never stops a daemon or treats an accepted but silent socket as permission
+  to launch another owner. This window does not bound an already-dispatched Run
+  operation.
 - Socket permissions are set to owner read/write only.
 - Each frame is one UTF-8 JSON value followed by a newline.
 - A frame may not exceed 1 MiB. An inbound frame over the cap fails decoding and

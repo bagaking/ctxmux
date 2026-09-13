@@ -4,10 +4,11 @@ use std::{
     io,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use ctxmux_client::{Client, ClientError};
+use tokio::time::{Instant, timeout_at};
 
 const READY_TIMEOUT: Duration = Duration::from_secs(15);
 const READY_POLL: Duration = Duration::from_millis(50);
@@ -33,27 +34,36 @@ pub(crate) fn default_socket_path_from(
 
 pub(crate) async fn ensure_listening(socket: &Path) -> Result<(), String> {
     let client = Client::new(socket);
-    match client.ping().await {
-        Ok(()) => return Ok(()),
-        Err(error) if needs_spawn(&error) => {}
-        Err(error) => return Err(error.to_string()),
-    }
-    spawn_daemon(socket)?;
     let deadline = Instant::now() + READY_TIMEOUT;
+    let mut spawned = false;
+    let unconfirmed = || {
+        format!(
+            "ctxmuxd readiness remains unconfirmed at {} after {}s; no daemon was stopped",
+            socket.display(),
+            READY_TIMEOUT.as_secs()
+        )
+    };
     loop {
-        match client.ping().await {
+        if Instant::now() >= deadline {
+            return Err(unconfirmed());
+        }
+        // A listening endpoint can withhold Hello indefinitely. Dropping this
+        // read on expiry closes only its connection, never that Runtime.
+        let observed = timeout_at(deadline, client.ping())
+            .await
+            .map_err(|_| unconfirmed())?;
+        match observed {
             Ok(()) => return Ok(()),
-            Err(error) if needs_spawn(&error) => {}
+            Err(error) if needs_spawn(&error) => {
+                if !spawned {
+                    spawn_daemon(socket)?;
+                    spawned = true;
+                    continue;
+                }
+            }
             Err(error) => return Err(error.to_string()),
         }
-        if Instant::now() >= deadline {
-            return Err(format!(
-                "ctxmuxd did not become ready at {} within {}s",
-                socket.display(),
-                READY_TIMEOUT.as_secs()
-            ));
-        }
-        tokio::time::sleep(READY_POLL).await;
+        tokio::time::sleep_until(deadline.min(Instant::now() + READY_POLL)).await;
     }
 }
 
