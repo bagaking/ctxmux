@@ -77,19 +77,18 @@ adoption are never inferred from native Level A tests.
 ## Routine comparison report
 
 Lead each benchmark progress report with the result and link the full
-comparison view by default. A short summary travels with that view. The four
-measurement columns are tmux, the last public integration, the frozen
-benchmark build, and the repair build, in that order. Identify the exact
-artifacts and the workload, fault, retention policy and environment for each
-scenario. The formal comparison view uses five measurement columns for tmux,
-the last public integration, the last stable build, the last iteration and
-the current candidate.
+comparison view by default. A short summary travels with that view. Order
+measurement columns as tmux, the last public integration, the frozen benchmark
+builds, and the current candidate. The formal comparison also identifies the
+last stable build and the last iteration. Use one column with both role labels
+when an artifact serves both roles. Identify the exact artifact and the
+workload, fault, retention policy and environment for each scenario.
 
 Give every row its metric and unit. Say whether higher or lower is better,
 the outcome must pass, the value must match an expectation, or the row is
 context only. State the denominator and conditions when the direction depends
-on matched work, equal retention or a successful outcome. Give the repair's
-verdict against the frozen build and the public integration on every row.
+on matched work, equal retention or a successful outcome. Show the candidate's
+verdict against the frozen builds and the public integration on every row.
 Label cross-batch values as references and distinguish unmeasured, unrecorded,
 inapplicable and semantically different results. Where exact equivalence is
 unavailable, show the costs and identify the capability and measurement
@@ -121,13 +120,14 @@ values and original reports. The identifier describes benchmark provenance.
 Product package versions and public protocol generations keep their own
 contracts.
 
-During the next optimization round, include both frozen builds alongside
-tmux, the last public integration and the new candidate. Judge changes
-against the same offered work, confirmed bytes and lifecycle outcomes. List
-the metrics where the frozen builds already lead and verify that they retain
-their advantage. Require paired repetitions to distinguish change from
-variation. Report regressions and inconclusive measurements before promoting
-the candidate. Keep the existing fidelity, durability and recovery gates.
+Keep each frozen build in subsequent full qualification matrices. A targeted
+pair may measure fewer builds. Show the other builds as cross-batch references
+or as unmeasured for that workload. Judge changes against the same offered
+work, confirmed bytes and lifecycle outcomes. List the metrics where the
+frozen builds already lead and verify that the candidate retains those
+advantages. Require paired repetitions to distinguish change from variation.
+Report regressions and inconclusive measurements before promoting the
+candidate. Keep the existing fidelity, durability and recovery gates.
 
 | Benchmark build | Source | Linux x86-64 daemon SHA-256 |
 | --- | --- | --- |
