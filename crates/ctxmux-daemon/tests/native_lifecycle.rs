@@ -57,14 +57,21 @@ impl TestDaemon {
     async fn start() -> Self {
         let directory = Arc::new(tempfile::tempdir().expect("create daemon temp directory"));
         let socket = directory.path().join("ctxmux.sock");
-        Self::start_memory_only_at(directory, socket).await
+        Self::start_memory_only_at(directory, socket, None).await
     }
 
-    async fn start_memory_only_at(directory: Arc<TempDir>, socket: PathBuf) -> Self {
+    async fn start_memory_only_at(
+        directory: Arc<TempDir>,
+        socket: PathBuf,
+        resources: Option<&str>,
+    ) -> Self {
         let _permit = daemon_spawn_permit().await;
-        let child = Command::new(env!("CARGO_BIN_EXE_ctxmuxd"))
-            .arg("--socket")
-            .arg(&socket)
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ctxmuxd"));
+        command.arg("--socket").arg(&socket);
+        if let Some(resources) = resources {
+            command.arg("--resource-limits").arg(resources);
+        }
+        let child = command
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::inherit())
@@ -1127,7 +1134,8 @@ fn assert_memory_only_runtime_identity(runtime: &RuntimeIdentity) {
 async fn memory_only_cold_replacement_changes_both_runtime_identities() {
     let directory = Arc::new(tempfile::tempdir().expect("create replacement temp directory"));
     let socket = directory.path().join("ctxmux.sock");
-    let first = TestDaemon::start_memory_only_at(Arc::clone(&directory), socket.clone()).await;
+    let first =
+        TestDaemon::start_memory_only_at(Arc::clone(&directory), socket.clone(), None).await;
     assert_eq!(first.client.socket_path(), socket);
     let first_runtime = first
         .client
@@ -1138,7 +1146,7 @@ async fn memory_only_cold_replacement_changes_both_runtime_identities() {
     first.stop_and_wait();
 
     let replacement =
-        TestDaemon::start_memory_only_at(Arc::clone(&directory), socket.clone()).await;
+        TestDaemon::start_memory_only_at(Arc::clone(&directory), socket.clone(), None).await;
     assert_eq!(replacement.client.socket_path(), socket);
     let replacement_runtime = replacement
         .client
@@ -3238,10 +3246,13 @@ async fn protocol_frame_ceiling_and_duplicate_names_fail_before_run_mutation() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn retained_replay_larger_than_one_frame_streams_exactly_to_the_client() {
-    // A 4 MiB raw replay still spans many 1 MiB JSON frames. The public client
-    // must receive ordered replay chunks across frames instead of losing the
-    // retained contract at attach.
-    let daemon = TestDaemon::start().await;
+    // Make the offered 5 MiB evict a prefix regardless of production defaults.
+    // The full funded suffix must cross multiple frames without losing bytes.
+    let retained_bytes = 4 * 1024 * 1024;
+    let directory = Arc::new(tempfile::tempdir().expect("create daemon temp directory"));
+    let socket = directory.path().join("ctxmux.sock");
+    let resources = serde_json::json!({ "run_output_bytes": retained_bytes }).to_string();
+    let daemon = TestDaemon::start_memory_only_at(directory, socket, Some(&resources)).await;
     let run = daemon
         .client
         .start(RunSpec {
@@ -3268,7 +3279,7 @@ async fn retained_replay_larger_than_one_frame_streams_exactly_to_the_client() {
     assert!(snapshot.replay.truncated);
     assert_eq!(
         replay.len(),
-        4 * 1024 * 1024,
+        retained_bytes,
         "the complete funded suffix must remain available"
     );
     let marker = b"FRAME-SPLIT-FINAL";
