@@ -221,7 +221,7 @@ impl TerminalModel {
             visit_terminal_replay_tail(cp, &saved.resizes, replay, |part| match part {
                 TerminalReplayPart::Bytes(bytes) => parser.process(bytes),
                 TerminalReplayPart::Resize(resize) => {
-                    parser.set_size(resize.size.rows, resize.size.cols)
+                    parser.set_size(resize.size.rows, resize.size.cols);
                 }
             })?;
         Some(Self {
