@@ -1961,9 +1961,26 @@ async fn barrier_surfaces_a_poisoned_slot_so_the_upgrade_fail_stops() {
     // The f04 guard: a barrier over a poisoned slot returns Err, which is what
     // makes `perform_exec_upgrade` fail-stop rather than exec into a replay gap.
     let barrier = persistence.barrier();
-    assert!(
-        matches!(barrier, Err(crate::PersistenceError::Mutation(_))),
-        "barrier over a poisoned slot must surface the failure, got {barrier:?}"
+    let Err(crate::PersistenceError::RetainedFailure {
+        message,
+        detail: Some(detail),
+    }) = barrier
+    else {
+        panic!("barrier must retain the original typed failure, got {barrier:?}");
+    };
+    assert_eq!(
+        message,
+        "ctxmux durable state rejected a mutation: injected failure after durable Run creation commit"
+    );
+    assert_eq!(
+        detail,
+        ctxmux_protocol::StorageFailure {
+            stage: Some(ctxmux_protocol::StorageFailureStage::Start),
+            sqlite_primary_code: None,
+            sqlite_extended_code: None,
+            system_errno: None,
+            transaction_outcome: ctxmux_protocol::StorageTransactionOutcome::Committed,
+        }
     );
 
     manager
