@@ -137,6 +137,8 @@ export interface RuntimeActivationOptions {
   readonly deadline?: number | Date;
   /** Duration convenience when no absolute deadline is available. */
   readonly timeoutMs?: number;
+  /** Cancel only this caller's observation, never the spawned daemon. */
+  readonly signal?: AbortSignal;
   /** Explicit detached child/stdout/stderr behavior. */
   readonly childDisposition?:
     RuntimeChildDisposition | RuntimeChildDispositionOptions;
@@ -159,6 +161,7 @@ export type RuntimeActivationErrorCode =
   | "readiness_invalid"
   | "readiness_closed"
   | "readiness_mismatch"
+  | "observation_cancelled"
   | "cleanup_failed"
   | "unsupported_platform";
 
@@ -368,13 +371,118 @@ export interface RuntimeActivationDisposeOptions {
 export interface RuntimeActivationWaitOptions {
   readonly deadline?: number | Date;
   readonly timeoutMs?: number;
+  readonly signal?: AbortSignal;
+}
+
+/** Independent facts about the original activation, not current Run health. */
+export interface RuntimeActivationObservation {
+  readonly childPid: number | undefined;
+  readonly childExit:
+    | Readonly<{
+        code: number | null;
+        signal: RuntimeActivationSignal | null;
+      }>
+    | undefined;
+  readonly readiness: "not_required" | "pending" | "published" | "rejected";
+  readonly readinessFailure: CtxmuxActivationError | undefined;
+  /** Latest unsuccessful selection observation; success clears it. It never gates another wait. */
+  readonly selectionFailure: CtxmuxActivationError | undefined;
+  readonly diagnostic: string | undefined;
+  readonly diagnosticFailure: Error | undefined;
+  /** A completed selection; it is not a fresh health observation. */
+  readonly selectedRuntime: RuntimeIdentity | undefined;
+  readonly shutdownRequested: boolean;
+}
+
+type ActivationListener = (observation: RuntimeActivationObservation) => void;
+
+/** One owner shared by pending and selected public handles. */
+class ActivationObservationOwner {
+  readonly socketPath: string;
+  #observation: RuntimeActivationObservation;
+  readonly #listeners = new Set<ActivationListener>();
+  #shutdownAction: (() => Promise<void>) | undefined;
+  #shutdownPromise: Promise<void> | undefined;
+
+  public constructor(socketPath: string, child?: ChildProcess) {
+    this.socketPath = socketPath;
+    this.#observation = {
+      childPid: child?.pid,
+      childExit: undefined,
+      readiness: child === undefined ? "not_required" : "pending",
+      readinessFailure: undefined,
+      selectionFailure: undefined,
+      diagnostic: undefined,
+      diagnosticFailure: undefined,
+      selectedRuntime: undefined,
+      shutdownRequested: false,
+    };
+    child?.once("exit", (code, signal) =>
+      this.update({ childExit: { code, signal } }),
+    );
+  }
+
+  public get observation(): RuntimeActivationObservation {
+    return {
+      ...this.#observation,
+      childExit:
+        this.#observation.childExit === undefined
+          ? undefined
+          : { ...this.#observation.childExit },
+      selectedRuntime:
+        this.#observation.selectedRuntime === undefined
+          ? undefined
+          : copyRuntimeIdentity(this.#observation.selectedRuntime),
+    };
+  }
+
+  public update(values: Partial<RuntimeActivationObservation>): void {
+    this.#observation = { ...this.#observation, ...values };
+    for (const listener of [...this.#listeners]) {
+      // A presentation callback has no authority over this child or other readers.
+      try {
+        listener(this.observation);
+      } catch {
+        /* Keep the original owner observable. */
+      }
+    }
+  }
+
+  public subscribe(listener: ActivationListener): () => void {
+    this.#listeners.add(listener);
+    try {
+      listener(this.observation);
+    } catch (error) {
+      this.#listeners.delete(listener);
+      throw error;
+    }
+    return () => {
+      this.#listeners.delete(listener);
+    };
+  }
+
+  public setShutdown(action: () => Promise<void>): void {
+    this.#shutdownAction = action;
+  }
+
+  public async shutdown(): Promise<void> {
+    if (this.#shutdownAction === undefined)
+      throw new CtxmuxActivationOwnershipError(this.socketPath);
+    if (this.#shutdownPromise === undefined) {
+      // Publish the fence before signaling; callbacks may synchronously start another wait.
+      this.#observation = { ...this.#observation, shutdownRequested: true };
+      this.#shutdownPromise = Promise.resolve().then(this.#shutdownAction);
+      this.update({});
+    }
+    await this.#shutdownPromise;
+  }
 }
 
 interface PendingActivationInternals {
   readonly socketPath: string;
   readonly childPid: number | undefined;
   readonly observe: (deadline: Deadline) => Promise<RuntimeActivation>;
-  readonly shutdown: () => Promise<void>;
+  readonly owner: ActivationObservationOwner;
 }
 
 let createPendingActivation: (
@@ -386,15 +494,14 @@ export class RuntimeActivationPending {
   public readonly socketPath: string;
   public readonly childPid: number | undefined;
   readonly #observe: PendingActivationInternals["observe"];
-  readonly #shutdown: PendingActivationInternals["shutdown"];
-  #shutdownPromise: Promise<void> | undefined;
+  readonly #owner: ActivationObservationOwner;
   #disposed = false;
 
   private constructor(values: PendingActivationInternals) {
     this.socketPath = values.socketPath;
     this.childPid = values.childPid;
     this.#observe = values.observe;
-    this.#shutdown = values.shutdown;
+    this.#owner = values.owner;
   }
 
   static {
@@ -406,13 +513,21 @@ export class RuntimeActivationPending {
     options: RuntimeActivationWaitOptions = {},
   ): Promise<RuntimeActivation> {
     return this.#observe(
-      normalizeDeadline(options.deadline, options.timeoutMs),
+      normalizeDeadline(options.deadline, options.timeoutMs, options.signal),
     );
   }
 
   public async shutdown(): Promise<void> {
-    this.#shutdownPromise ??= this.#shutdown();
-    await this.#shutdownPromise;
+    await this.#owner.shutdown();
+  }
+
+  public get observation(): RuntimeActivationObservation {
+    return this.#owner.observation;
+  }
+
+  /** Subscribe and immediately receive the current snapshot without a lost-update window. */
+  public onObservation(listener: ActivationListener): () => void {
+    return this.#owner.subscribe(listener);
   }
 
   public async dispose(
@@ -429,6 +544,7 @@ export class RuntimeActivationPending {
 
 interface Deadline {
   readonly expiresAt: number;
+  readonly signal?: AbortSignal | undefined;
   remaining(): number;
 }
 
@@ -529,8 +645,7 @@ type RuntimeActivationInternals = {
   readonly runtime: RuntimeIdentity;
   readonly socketPath: string;
   readonly spawned: boolean;
-  readonly child?: ChildProcess | undefined;
-  readonly socketIdentity?: SocketIdentity | undefined;
+  readonly owner: ActivationObservationOwner;
 };
 
 /**
@@ -552,9 +667,7 @@ export class RuntimeActivation {
   public readonly spawned: boolean;
   public readonly childPid: number | undefined;
 
-  readonly #child: ChildProcess | undefined;
-  readonly #socketIdentity: SocketIdentity | undefined;
-  #shutdownPromise: Promise<void> | undefined;
+  readonly #owner: ActivationObservationOwner;
   #disposed = false;
 
   private constructor(values: RuntimeActivationInternals) {
@@ -562,9 +675,8 @@ export class RuntimeActivation {
     this.runtime = copyRuntimeIdentity(values.runtime);
     this.socketPath = values.socketPath;
     this.spawned = values.spawned;
-    this.childPid = values.child?.pid;
-    this.#child = values.child;
-    this.#socketIdentity = values.socketIdentity;
+    this.#owner = values.owner;
+    this.childPid = values.owner.observation.childPid;
   }
 
   static {
@@ -581,15 +693,16 @@ export class RuntimeActivation {
 
   /** Explicitly terminate and reap only the daemon child this handle spawned. */
   public async shutdown(): Promise<void> {
-    if (!this.spawned || this.#child === undefined) {
-      throw new CtxmuxActivationOwnershipError(this.socketPath);
-    }
-    this.#shutdownPromise ??= terminateOwnedChild(
-      this.#child,
-      this.socketPath,
-      this.#socketIdentity,
-    );
-    await this.#shutdownPromise;
+    await this.#owner.shutdown();
+  }
+
+  public get observation(): RuntimeActivationObservation {
+    return this.#owner.observation;
+  }
+
+  /** Subscribe and immediately receive the current snapshot. */
+  public onObservation(listener: ActivationListener): () => void {
+    return this.#owner.subscribe(listener);
   }
 
   public get disposed(): boolean {
@@ -605,6 +718,7 @@ export async function activateRuntime(
   options: RuntimeActivationOptions,
 ): Promise<RuntimeActivation> {
   const normalized = normalizeOptions(options);
+  throwIfCancelled(normalized.deadline, normalized.socketPath);
   if (process.platform === "win32") {
     throw new CtxmuxActivationError(
       "unsupported_platform",
@@ -614,6 +728,7 @@ export async function activateRuntime(
   }
 
   const first = await inspectTarget(normalized.socketPath, normalized.deadline);
+  throwIfCancelled(normalized.deadline, normalized.socketPath);
   if (first.kind === "live") {
     verifyCompatibility(first.runtime, normalized);
     return activationFor(
@@ -643,12 +758,11 @@ export async function activateRuntime(
       { cause: error },
     );
   }
-  const diagnostics = captureDiagnostics(child, normalized.child.stderr);
+  const owner = new ActivationObservationOwner(normalized.socketPath, child);
+  const diagnostics = captureDiagnostics(child, normalized.child.stderr, owner);
   const readinessStream = child.stdio[3];
-  let readyWasPublished = false;
   let ownedSocketIdentity: SocketIdentity | undefined;
   let activation: RuntimeActivation | undefined;
-  let shutdownRequested = false;
   // One observer owns partial bytes and the terminal receipt across every wait.
   // Caller deadlines never cancel it or decide the child's lifecycle.
   const readyObservation =
@@ -662,33 +776,44 @@ export async function activateRuntime(
         )
       : readReadyRecord(child, readinessStream, normalized.socketPath).then(
           (ready) => {
-            readyWasPublished = true;
+            owner.update({ readiness: "published" });
             return ready;
           },
         );
+  void readyObservation.catch((error: unknown) => {
+    owner.update({
+      readiness: "rejected",
+      readinessFailure: activationFailure(
+        error,
+        normalized,
+        diagnostics.read(),
+      ),
+    });
+  });
   const waitForReady = retainReadyObservation(
     readyObservation,
     normalized.socketPath,
   );
   unrefChild(child, readinessStream, diagnostics);
 
+  owner.setShutdown(async () => {
+    await terminateOwnedChild(
+      child,
+      normalized.socketPath,
+      ownedSocketIdentity,
+    );
+  });
   const pending = createPendingActivation({
     socketPath: normalized.socketPath,
     childPid: child.pid,
     observe,
-    shutdown: async () => {
-      shutdownRequested = true;
-      await terminateOwnedChild(
-        child,
-        normalized.socketPath,
-        ownedSocketIdentity,
-      );
-    },
+    owner,
   });
 
   async function observe(deadline: Deadline): Promise<RuntimeActivation> {
     try {
-      if (shutdownRequested) {
+      throwIfCancelled(deadline, normalized.socketPath);
+      if (owner.observation.shutdownRequested) {
         throw new CtxmuxActivationReadinessError(
           normalized.socketPath,
           "closed",
@@ -716,7 +841,8 @@ export async function activateRuntime(
         );
       }
       verifyCompatibility(runtime, normalized);
-      if (shutdownRequested) {
+      throwIfCancelled(deadline, normalized.socketPath);
+      if (owner.observation.shutdownRequested) {
         throw new CtxmuxActivationReadinessError(
           normalized.socketPath,
           "closed",
@@ -732,15 +858,22 @@ export async function activateRuntime(
         true,
         child,
         ownedSocketIdentity,
+        owner,
       );
+      if (owner.observation.shutdownRequested)
+        throw new CtxmuxActivationReadinessError(
+          normalized.socketPath,
+          "closed",
+          "activation was explicitly shut down",
+        );
       return activation;
     } catch (error) {
       // Only an observed launcher exit/spawn failure admits concurrent-winner
       // selection. A missing readiness receipt from a live child is unknown.
       let concurrentError: unknown;
       if (
-        !shutdownRequested &&
-        !readyWasPublished &&
+        !owner.observation.shutdownRequested &&
+        owner.observation.readiness !== "published" &&
         isEarlyLauncherFailure(error) &&
         (error instanceof ChildSpawnError || childExit(child) !== undefined)
       ) {
@@ -750,7 +883,7 @@ export async function activateRuntime(
         } catch (winnerFailure) {
           concurrentError = winnerFailure;
         }
-        if (winner !== undefined && !shutdownRequested) {
+        if (winner !== undefined && !owner.observation.shutdownRequested) {
           activation ??= activationFor(
             normalized,
             winner.runtime,
@@ -762,18 +895,27 @@ export async function activateRuntime(
         }
       }
       const failure = activationFailure(
-        shutdownRequested
+        owner.observation.shutdownRequested
           ? new CtxmuxActivationReadinessError(
               normalized.socketPath,
               "closed",
               "activation was explicitly shut down",
             )
-          : (concurrentError ?? error),
+          : deadline.signal?.aborted
+            ? observationCancelled(normalized.socketPath, deadline.signal)
+            : (concurrentError ?? error),
         normalized,
         diagnostics.read(),
       );
       if (
-        !shutdownRequested &&
+        !owner.observation.shutdownRequested &&
+        owner.observation.selectedRuntime === undefined &&
+        failure.code !== "observation_cancelled"
+      ) {
+        owner.update({ selectionFailure: failure });
+      }
+      if (
+        !owner.observation.shutdownRequested &&
         child.pid !== undefined &&
         childExit(child) === undefined
       ) {
@@ -850,7 +992,11 @@ function normalizeOptions(
     stateDir: options.stateDir,
     resourceLimits: normalizeResourceLimits(options.resourceLimits),
     env: normalizeEnvironment(options.env),
-    deadline: normalizeDeadline(options.deadline, options.timeoutMs),
+    deadline: normalizeDeadline(
+      options.deadline,
+      options.timeoutMs,
+      options.signal,
+    ),
     child: normalizeChildDisposition(options.childDisposition),
     expectedRuntimeIdentity:
       options.expectedRuntimeIdentity === undefined
@@ -964,6 +1110,7 @@ function normalizeEnvironment(
 function normalizeDeadline(
   deadline: number | Date | undefined,
   timeoutMs: number | undefined,
+  signal?: AbortSignal,
 ): Deadline {
   if (deadline !== undefined && timeoutMs !== undefined) {
     throw new TypeError(
@@ -992,7 +1139,7 @@ function normalizeDeadline(
       "activation deadline must resolve to a non-negative duration",
     );
   }
-  return deadlineAfter(durationMs);
+  return { ...deadlineAfter(durationMs), signal };
 }
 
 function normalizeChildDisposition(
@@ -1038,6 +1185,7 @@ async function inspectTarget(
   socketPath: string,
   deadline: Deadline,
 ): Promise<Target> {
+  throwIfCancelled(deadline, socketPath);
   const first = await targetMetadata(socketPath);
   if (first === undefined) return { kind: "missing" };
   requireSocketTarget(socketPath, first);
@@ -1047,7 +1195,7 @@ async function inspectTarget(
   try {
     runtime = await probeRuntime(socketPath, deadline);
   } catch (error) {
-    if (error instanceof CtxmuxActivationTargetError) throw error;
+    if (error instanceof CtxmuxActivationError) throw error;
     if (!isUnavailableProbe(error)) throw probeConflict(socketPath, error);
     const second = await targetMetadata(socketPath);
     if (second === undefined) return { kind: "missing" };
@@ -1159,6 +1307,7 @@ async function probeRuntime(
   socketPath: string,
   deadline: Deadline,
 ): Promise<RuntimeIdentity> {
+  throwIfCancelled(deadline, socketPath);
   const remaining = deadline.remaining();
   if (remaining <= 0)
     throw new ProbeTimeoutError("Runtime probe deadline elapsed");
@@ -1168,8 +1317,9 @@ async function probeRuntime(
     readonly wire: JsonLinesConnection;
   };
   try {
-    connection = await connectProbe(socketPath, remaining);
+    connection = await connectProbe(socketPath, remaining, deadline.signal);
   } catch (error) {
+    throwIfCancelled(deadline, socketPath);
     if (error instanceof ProbeTimeoutError) throw error;
     if (connectionPermissionCode(nodeErrorCode(error))) {
       throw new CtxmuxActivationTargetError(
@@ -1206,6 +1356,7 @@ async function probeRuntime(
     }
     return copyRuntimeIdentity(frame.runtime);
   } catch (error) {
+    throwIfCancelled(deadline, socketPath);
     if (timedOut) throw new ProbeTimeoutError("Runtime Hello deadline elapsed");
     throw error;
   } finally {
@@ -1218,8 +1369,12 @@ async function probeRuntime(
 async function connectProbe(
   socketPath: string,
   timeoutMs: number,
+  signal?: AbortSignal,
 ): Promise<{ readonly socket: Socket; readonly wire: JsonLinesConnection }> {
-  const socket = createConnection({ path: socketPath });
+  const socket = createConnection({
+    path: socketPath,
+    ...(signal === undefined ? {} : { signal }),
+  });
   return await new Promise((resolve, reject) => {
     let settled = false;
     const timer = setTimeout(() => {
@@ -1273,6 +1428,7 @@ function spawnDaemon(options: NormalizedOptions): ChildProcess {
 function captureDiagnostics(
   child: ChildProcess,
   mode: Required<RuntimeChildDispositionOptions>["stderr"],
+  owner: ActivationObservationOwner,
 ): DiagnosticCapture {
   if (mode !== "pipe" || child.stderr === null) {
     return { read: () => undefined, unref: () => {} };
@@ -1284,13 +1440,22 @@ function captureDiagnostics(
   stream.on("data", (chunk: string) => {
     const room = MAX_DIAGNOSTIC_BYTES - Buffer.byteLength(content);
     if (room <= 0) {
-      truncated = true;
+      if (!truncated) {
+        truncated = true;
+        owner.update({ diagnostic: `${content}\n[stderr truncated]` });
+      }
       return;
     }
     const bytes = Buffer.from(chunk);
     content += bytes.subarray(0, room).toString("utf8");
     if (bytes.length > room) truncated = true;
+    owner.update({
+      diagnostic: `${content}${truncated ? "\n[stderr truncated]" : ""}`,
+    });
   });
+  stream.once("error", (diagnosticFailure: Error) =>
+    owner.update({ diagnosticFailure }),
+  );
   stream.resume();
   return {
     read: () =>
@@ -1437,6 +1602,7 @@ function retainReadyObservation(
   };
   void observation.then(settle, (error: unknown) => settle(asError(error)));
   return async (deadline) => {
+    throwIfCancelled(deadline, socketPath);
     if (deadline.remaining() <= 0)
       throw readinessTimeout(socketPath, "deadline elapsed");
     if (result instanceof Error) throw result;
@@ -1445,9 +1611,12 @@ function retainReadyObservation(
       const finish = (value: ReadyRecord | Error): void => {
         clearTimeout(timer);
         waiters.delete(finish);
+        deadline.signal?.removeEventListener("abort", onAbort);
         if (value instanceof Error) reject(value);
         else resolve(value);
       };
+      const onAbort = (): void =>
+        finish(observationCancelled(socketPath, deadline.signal));
       const timer = setTimeout(
         () =>
           finish(
@@ -1460,6 +1629,8 @@ function retainReadyObservation(
       );
       // Expired waits leave no reactions on an indefinitely pending promise.
       waiters.add(finish);
+      deadline.signal?.addEventListener("abort", onAbort, { once: true });
+      if (deadline.signal?.aborted) onAbort();
     });
   };
 }
@@ -1652,10 +1823,7 @@ async function probeConcurrentWinner(
         observedTarget ? options.deadline : absentWinnerDeadline,
       );
     } catch (error) {
-      if (
-        error instanceof CtxmuxActivationConflictError ||
-        error instanceof CtxmuxActivationTargetError
-      ) {
+      if (error instanceof CtxmuxActivationError) {
         throw error;
       }
       return undefined;
@@ -1717,7 +1885,18 @@ function activationFor(
   spawned: boolean,
   child: ChildProcess | undefined,
   identity: SocketIdentity | undefined,
+  originalOwner?: ActivationObservationOwner,
 ): RuntimeActivation {
+  const owner =
+    originalOwner ?? new ActivationObservationOwner(options.socketPath, child);
+  if (child !== undefined && originalOwner === undefined)
+    owner.setShutdown(() =>
+      terminateOwnedChild(child, options.socketPath, identity),
+    );
+  owner.update({
+    selectedRuntime: copyRuntimeIdentity(runtime),
+    selectionFailure: undefined,
+  });
   return createRuntimeActivation({
     client: new CtxmuxClient({
       socketPath: options.socketPath,
@@ -1727,8 +1906,7 @@ function activationFor(
     runtime,
     socketPath: options.socketPath,
     spawned,
-    ...(child === undefined ? {} : { child }),
-    ...(identity === undefined ? {} : { socketIdentity: identity }),
+    owner,
   });
 }
 
@@ -1970,6 +2148,23 @@ function readinessTimeout(
   return new CtxmuxActivationReadinessError(socketPath, "timeout", detail, {
     readinessInstance,
   });
+}
+
+function observationCancelled(
+  socketPath: string,
+  signal: AbortSignal | undefined,
+): CtxmuxActivationError {
+  return new CtxmuxActivationError(
+    "observation_cancelled",
+    "Runtime activation observation was cancelled",
+    socketPath,
+    signal?.reason,
+  );
+}
+
+function throwIfCancelled(deadline: Deadline, socketPath: string): void {
+  if (deadline.signal?.aborted)
+    throw observationCancelled(socketPath, deadline.signal);
 }
 
 function monotonicNow(): number {

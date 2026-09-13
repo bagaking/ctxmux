@@ -59,6 +59,7 @@ export type {
   RuntimeActivationEnvironment,
   RuntimeActivationErrorCode,
   RuntimeActivationOptions,
+  RuntimeActivationObservation,
   RuntimeActivationWaitOptions,
   RuntimeResourceLimits,
   RuntimeActivationTargetKind,

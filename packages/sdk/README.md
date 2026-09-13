@@ -215,6 +215,40 @@ socket ownership, so cleanup never unlinks an unproven socket. A launcher that
 has actually exited keeps the existing typed failure and concurrent-winner
 selection behavior. The wire protocol and CLI are unchanged.
 
+Pending and selected handles share one activation owner. Explicit shutdown
+through either handle closes later and in-flight selection; it cannot return a
+cached success after that shutdown. Both handles expose `observation` and
+`onObservation(listener)`. Subscription immediately delivers the current
+snapshot and returns an unsubscribe function. The snapshot separates the
+original child's exit, readiness publication or rejection, bounded stderr,
+diagnostic-channel failure, last unsuccessful selection observation, confirmed
+selection, and explicit shutdown intent. A missing exit is not proof of health;
+a published readiness record is not proof of matching Hello. A failed selection
+does not prevent another wait, successful selection clears `selectionFailure`,
+and an older wait cannot overwrite that success with a late failure.
+
+```ts
+const stopObserving = pending.onObservation((observation) => {
+  // Render these facts; a late "published" can wake another pending.wait().
+  // Only that completed wait grants a selected identity-fenced client.
+  renderStartup(observation);
+});
+const activation = await pending.wait({
+  timeoutMs: 5_000,
+  signal: readerAbort.signal,
+});
+stopObserving();
+```
+
+`activateRuntime` and `pending.wait` accept `signal`. Aborting ends only that
+reader with `observation_cancelled`, releases its timers and subscriptions, and
+retains a spawned child's pending handle and original readiness observation.
+Other readers and Runs continue. For separate bounded read-only discovery,
+`client.runtimeInfo(signal)` uses the same cancellable public Hello connection;
+it does not grant startup provenance or spawn a replacement. Listener exceptions
+cannot change the activation owner or another subscriber; hosts should handle
+their own presentation errors.
+
 ### Resource configuration
 
 Omit `resourceLimits` for ordinary activation. Select `stateDir` when historical

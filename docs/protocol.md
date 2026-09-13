@@ -1019,6 +1019,13 @@ only an explicit shutdown terminates that child. A pending handle grants no
 Run or Runtime capability. A terminal observer error remains an error; ordinary
 public discovery is a separate operation and cannot substitute for provenance.
 The observer and detached child do not keep the embedding process alive.
+The SDK's pending and selected handles share that original activation owner,
+including explicit shutdown and exact child-exit facts. Cancelling a caller's
+wait releases only its reader, never the child or inherited receipt observer.
+Its public observation snapshot separates receipt publication, selection,
+diagnostics and process exit; receipt events can wake a new complete selection
+but cannot replace matching Hello. A failed selection remains observable until
+that same owner is successfully selected, without becoming a permanent gate.
 
 Without `--state-dir`, Runs outlive CLI and SDK connections but not the daemon
 process, and `SIGHUP` is a logged no-op. With `--state-dir

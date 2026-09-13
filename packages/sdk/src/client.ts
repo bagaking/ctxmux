@@ -292,8 +292,8 @@ export class CtxmuxClient {
     return (await this.runtimeInfo()).daemonInstanceId;
   }
 
-  public async runtimeInfo(): Promise<RuntimeIdentity> {
-    const { wire, runtime } = await this.#connect();
+  public async runtimeInfo(signal?: AbortSignal): Promise<RuntimeIdentity> {
+    const { wire, runtime } = await this.#connect(signal);
     wire.close();
     return runtime;
   }
