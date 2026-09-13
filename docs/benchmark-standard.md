@@ -87,6 +87,40 @@ values as reference evidence. Mark measurements missing or inapplicable and
 preserve the original result when an instrumented run investigates a failure.
 Formal comparison campaigns keep their full baseline matrix and artifacts.
 
+### Public terminal probe and desktop echo
+
+In fleet tables, label the older “interaction” row **Probe task start to
+verified reply**. Record three clocks for each probe with the same monotonic
+clock.
+
+| Clock | Start | End |
+| --- | --- | --- |
+| Probe scheduling delay | Scheduled open-loop time | Probe coroutine begins (`sent` in the archive) |
+| Probe task start to verified reply | Probe coroutine begins, before submission | Control receipt and expected output bytes have both been verified |
+| Scheduled probe to verified reply | Scheduled open-loop time | The same verified completion |
+
+Compute each distribution from its own per-probe intervals. The task-start
+clock includes submission, any waits after the coroutine starts, PTY fixture
+work, and collection, decoding and byte verification on the active path.
+Pre-start scheduling delay belongs to the other two clocks. In the fleet
+soak, the script sends `P <sequence>\n` to an already attached test process and
+verifies `P <run-label> <sequence>\n` in its output stream. The ctxmux arm checks
+the applied input length on public Attach and verifies the original output
+bytes in cursor order. The tmux arm sends hexadecimal bytes through its public
+Control Mode, waits for command completion and verifies the same reply shape
+through `pipe-pane`.
+
+Report shared-collector and dedicated-probe results under separate labels.
+For a paired diagnostic, preserve the offered load, public attachment path,
+scheduled inputs, byte oracle and lossless recording in both arms. An
+AgentMux desktop keyboard-to-visible-echo measurement needs its own test.
+Time from the key event entering the focused production desktop to the first
+presented frame showing its expected echo, and identify the key input,
+forwarded PTY bytes and visible marker. Track delays before the desktop key
+event separately, such as injector scheduling or physical key actuation. Mark
+the desktop result unmeasured when the evidence covers a protocol probe, PTY
+trace or renderer replay.
+
 ## Measurement rules
 
 Record every attempted operation, its outcome and monotonic timestamps. A
