@@ -496,7 +496,7 @@ impl Grid {
 
     /// Paint actual retained rows at the final grid. Synthetic wrap helpers are
     /// erased before completion; they are never original Run output.
-    pub fn write_full_contents_formatted(&self, contents: &mut Vec<u8>) {
+    pub fn write_full_contents_formatted(&self, contents: &mut Vec<u8>, restore_wrap: bool) {
         crate::term::ClearAttrs::default().write_buf(contents);
         crate::term::ClearScreen::default().write_buf(contents);
         let bottom = self.size.rows - 1;
@@ -504,7 +504,7 @@ impl Grid {
         let mut pos = Pos::default();
         let mut rows = self.scrollback.iter().chain(&self.rows).peekable();
         let mut row_index = 0;
-        if self.normal && self.first_row_continuation {
+        if restore_wrap && self.normal && self.first_row_continuation {
             // This preceding row is an encoder control, not retained output.
             // The declared restore history count evicts it during this seed.
             contents.extend(std::iter::repeat_n(b'-', usize::from(self.size.cols) + 1));

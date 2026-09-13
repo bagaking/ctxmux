@@ -50,10 +50,21 @@ pub use params::{Params, ParamsIter};
 
 use definitions::{unpack, Action, State};
 
+/// How a byte contributes to the unfinished lexical carry after this step.
+/// A presentation consumer uses this to resume parsing without replaying
+/// completed history or controls already applied to its screen.
+pub enum CarryAction {
+    Clear,
+    Start,
+    Append,
+    Keep,
+    Unavailable,
+}
+
 const MAX_INTERMEDIATES: usize = 2;
 const MAX_OSC_PARAMS: usize = 16;
-#[cfg(any(feature = "no_std", test))]
-const MAX_OSC_RAW: usize = 1024;
+/// Size of the vendored parser's bounded OSC payload buffer.
+pub const MAX_OSC_RAW: usize = 1024;
 
 struct VtUtf8Receiver<'a, P: Perform>(&'a mut P, &'a mut State);
 
@@ -121,10 +132,32 @@ impl Parser {
     /// [`Perform`]: trait.Perform.html
     #[inline]
     pub fn advance<P: Perform>(&mut self, performer: &mut P, byte: u8) {
+        self.advance_with_carry::<P, false>(performer, byte);
+    }
+
+    #[inline]
+    pub fn advance_tracking_carry<P: Perform>(
+        &mut self,
+        performer: &mut P,
+        byte: u8,
+    ) -> CarryAction {
+        self.advance_with_carry::<P, true>(performer, byte)
+    }
+
+    #[inline]
+    fn advance_with_carry<P: Perform, const TRACK: bool>(
+        &mut self,
+        performer: &mut P,
+        byte: u8,
+    ) -> CarryAction {
         // Utf8 characters are handled out-of-band.
         if let State::Utf8 = self.state {
             self.process_utf8(performer, byte);
-            return;
+            return if TRACK && !self.is_ground() {
+                CarryAction::Append
+            } else {
+                CarryAction::Clear
+            };
         }
 
         // Handle state changes in the anywhere state before evaluating changes
@@ -137,8 +170,27 @@ impl Parser {
 
         // Unpack into a state and action
         let (state, action) = unpack(change);
-
+        let started_in_ground = TRACK && self.is_ground();
         self.perform_state_change(performer, state, action, byte);
+        if !TRACK || self.is_ground() {
+            CarryAction::Clear
+        } else if started_in_ground || matches!(state, State::Escape) {
+            // An ESC which terminates an OSC/DCS also starts a fresh escape.
+            // Resume that escape without re-emitting the completed string.
+            CarryAction::Start
+        } else if self.ignoring
+            || matches!(
+                self.state,
+                State::CsiIgnore | State::DcsIgnore | State::SosPmApcString
+            )
+            || matches!((state, action), (State::Anywhere, Action::None))
+        {
+            CarryAction::Unavailable
+        } else if matches!(action, Action::Execute | Action::Ignore) {
+            CarryAction::Keep
+        } else {
+            CarryAction::Append
+        }
     }
 
     #[inline]

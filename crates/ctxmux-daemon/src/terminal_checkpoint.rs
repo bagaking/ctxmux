@@ -2,7 +2,8 @@
 
 use ctxmux_protocol::{
     OutputReplay, RunId, TerminalCheckpointHeader, TerminalCheckpointUnavailableReason as Reason,
-    TerminalContinuation, TerminalResize, TerminalSize,
+    TerminalContinuation, TerminalReplayPart, TerminalResize, TerminalSize,
+    visit_terminal_replay_tail,
 };
 use serde::{Deserialize, Serialize};
 
@@ -12,7 +13,7 @@ pub(crate) fn derive_terminal<T>(derive: impl FnOnce() -> T) -> Option<T> {
     crate::diagnostics::catch_native_unwind(std::panic::AssertUnwindSafe(derive)).ok()
 }
 
-pub(crate) const HISTORY_ROWS: usize = 10_000;
+pub(crate) use ctxmux_protocol::NATIVE_BASIC_VT_HISTORY_ROWS as HISTORY_ROWS;
 pub(crate) const MAX_RESTORE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_RESIZE_TAIL: usize = 1024;
 
@@ -206,80 +207,31 @@ impl TerminalModel {
             .restore_scrollback_rows
             .map(usize::try_from)
             .transpose()
-            .ok()?
-            .unwrap_or(HISTORY_ROWS);
-        let mut model = Self {
-            parser: vt100::Parser::new(cp.restore_size.rows, cp.restore_size.cols, restore_history),
-            checkpoint: None,
-            resize_revision: cp.resize_revision,
+            .ok()?;
+        let split = usize::try_from(cp.resize_after_restore_bytes).ok()?;
+        let mut parser = vt100::Parser::from_basic_restore(
+            (cp.restore_size.rows, cp.restore_size.cols),
+            (cp.size.rows, cp.size.cols),
+            HISTORY_ROWS,
+            restore_history,
+            &saved.restore[..split],
+            &saved.restore[split..],
+        )?;
+        let resize_revision =
+            visit_terminal_replay_tail(cp, &saved.resizes, replay, |part| match part {
+                TerminalReplayPart::Bytes(bytes) => parser.process(bytes),
+                TerminalReplayPart::Resize(resize) => {
+                    parser.set_size(resize.size.rows, resize.size.cols)
+                }
+            })?;
+        Some(Self {
+            parser,
+            checkpoint: Some(saved),
+            resize_revision,
             geometry_valid: true,
             #[cfg(test)]
             fail_next_process: false,
-        };
-        let split = usize::try_from(cp.resize_after_restore_bytes).ok()?;
-        model.parser.process(&saved.restore[..split]);
-        if !model.parser.is_ground() {
-            return None;
-        }
-        // The encoder predecessor has already been evicted by the temporary
-        // prefix policy. Reinstate the owner's policy before actual reflow.
-        model.parser.set_scrollback_limit(HISTORY_ROWS);
-        if cp.restore_size != cp.size {
-            model.parser.set_size(cp.size.rows, cp.size.cols);
-        }
-        model.parser.process(&saved.restore[split..]);
-        if !model.parser.is_ground() {
-            return None;
-        }
-        let mut cursor = cp.through_byte;
-        let mut resizes = saved.resizes.iter().peekable();
-        for chunk in &replay.chunks {
-            if chunk.end_byte <= cursor {
-                continue;
-            }
-            if chunk.start_byte > cursor {
-                return None;
-            }
-            while cursor < chunk.end_byte {
-                while let Some(resize) = resizes.peek().filter(|r| r.through_byte == cursor) {
-                    if resize.resize_revision != model.resize_revision + 1
-                        || resize.size.rows == 0
-                        || resize.size.cols == 0
-                    {
-                        return None;
-                    }
-                    model.parser.set_size(resize.size.rows, resize.size.cols);
-                    model.resize_revision = resize.resize_revision;
-                    resizes.next();
-                }
-                if resizes.peek().is_some_and(|r| r.through_byte < cursor) {
-                    return None;
-                }
-                let end = resizes
-                    .peek()
-                    .map_or(chunk.end_byte, |r| r.through_byte.min(chunk.end_byte));
-                let a = usize::try_from(cursor - chunk.start_byte).ok()?;
-                let b = usize::try_from(end - chunk.start_byte).ok()?;
-                model.parser.process(chunk.data.get(a..b)?);
-                cursor = end;
-            }
-        }
-        if cursor != replay.latest_output_bytes {
-            return None;
-        }
-        for resize in resizes {
-            if resize.through_byte != cursor
-                || resize.resize_revision != model.resize_revision + 1
-                || resize.size.rows == 0
-                || resize.size.cols == 0
-            {
-                return None;
-            }
-            model.parser.set_size(resize.size.rows, resize.size.cols);
-            model.resize_revision = resize.resize_revision;
-        }
-        model.checkpoint = Some(saved);
-        Some(model)
+        })
     }
 }
 

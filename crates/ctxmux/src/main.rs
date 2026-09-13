@@ -16,7 +16,7 @@ use ctxmux_client::{Client, replay_bytes};
 use ctxmux_protocol::{
     CreateOperationKey, DaemonInstanceId, ForkFidelity, ForkPlan, PROTOCOL_VERSION,
     RecoverableStop, RunBackendKind, RunEvent, RunId, RunInfo, RunSpec, RunState, RunSummary,
-    StopDisposition, StopOperationKey, TerminalContinuation, TerminalSize,
+    StopDisposition, StopOperationKey, TerminalSize,
 };
 use tokio::{
     signal::unix::{SignalKind, signal},
@@ -24,6 +24,7 @@ use tokio::{
 };
 
 mod daemon;
+mod terminal_presentation;
 
 fn usage() -> &'static str {
     "ctxmux — context-aware local Run multiplexer
@@ -563,32 +564,42 @@ async fn attach(client: &Client, mut args: Vec<OsString>) -> Result<(), String> 
         take_number(&mut args, "output byte cursor")?
     };
     ensure_empty(&args)?;
-    let interactive = io::stdin().is_terminal() && io::stdout().is_terminal();
-    let (attachment, snapshot) = attach_view(client, id, after_byte, interactive).await?;
+    let physical_terminal = io::stdout().is_terminal();
+    let interactive = physical_terminal && io::stdin().is_terminal();
+    let (attachment, snapshot) = if physical_terminal {
+        client.attach_terminal(id, after_byte).await
+    } else {
+        client.attach(id, after_byte).await
+    }
+    .map_err(|error| error.to_string())?;
+    if snapshot.replay.truncated {
+        eprintln!(
+            "ctxmux: output before byte {} is no longer retained",
+            snapshot.replay.first_available_byte
+        );
+    }
+    let running = snapshot.run.state.is_running();
+    let _raw_mode = (interactive && running)
+        .then(RawModeGuard::enable)
+        .transpose()?;
     let mut stdout = io::stdout().lock();
-    let replay = replay_bytes(&snapshot.replay.chunks);
-    if !interactive || !snapshot.run.state.is_running() {
-        if interactive {
-            stdout
-                .write_all(&snapshot.terminal_restore)
-                .map_err(|error| format!("failed to write terminal state: {error}"))?;
-        }
+    if physical_terminal {
+        terminal_presentation::write_history(&snapshot, &mut stdout)
+            .map_err(|error| format!("failed to write terminal history: {error}"))?;
+    } else {
         stdout
-            .write_all(&replay)
-            .and_then(|()| stdout.flush())
+            .write_all(&replay_bytes(&snapshot.replay.chunks))
             .map_err(|error| format!("failed to write output: {error}"))?;
-        if !snapshot.run.state.is_running() {
-            return Ok(());
-        }
+    }
+    stdout
+        .flush()
+        .map_err(|error| format!("failed to flush output: {error}"))?;
+    if !running {
+        return Ok(());
+    }
+    if !interactive {
         return follow_output(&attachment, &mut stdout).await;
     }
-
-    let _raw_mode = RawModeGuard::enable()?;
-    stdout
-        .write_all(&snapshot.terminal_restore)
-        .and_then(|()| stdout.write_all(&replay))
-        .and_then(|()| stdout.flush())
-        .map_err(|error| format!("failed to write output: {error}"))?;
     match follow_terminal(&attachment, &snapshot.run, &mut stdout).await? {
         TerminalExit::Detach => attachment.detach().await.map_err(|error| error.to_string()),
         TerminalExit::Ended => Ok(()),
@@ -611,77 +622,6 @@ async fn attach(client: &Client, mut args: Vec<OsString>) -> Result<(), String> 
             Ok(())
         }
     }
-}
-
-async fn attach_view(
-    client: &Client,
-    id: RunId,
-    after_byte: u64,
-    interactive: bool,
-) -> Result<(ctxmux_client::Attachment, ctxmux_protocol::AttachedSnapshot), String> {
-    let (mut attachment, mut snapshot) = if interactive {
-        client.attach_terminal(id, after_byte).await
-    } else {
-        client.attach(id, after_byte).await
-    }
-    .map_err(|error| error.to_string())?;
-    let mut terminal_view_requested = interactive;
-    if interactive
-        && let TerminalContinuation::BasicVt {
-            checkpoint,
-            resizes,
-        } = &snapshot.terminal
-    {
-        let host_size = current_terminal_size(checkpoint.size)?;
-        if host_size != checkpoint.size
-            || checkpoint.restore_size != checkpoint.size
-            || checkpoint.restore_scrollback_rows.is_some()
-            || !resizes.is_empty()
-        {
-            eprintln!(
-                "ctxmux: this physical terminal cannot restore the declared historical geometry; opening a raw view without verified prior terminal state"
-            );
-            attachment
-                .detach()
-                .await
-                .map_err(|error| error.to_string())?;
-            (attachment, snapshot) = client
-                .attach(id, after_byte)
-                .await
-                .map_err(|error| error.to_string())?;
-            terminal_view_requested = false;
-        }
-    }
-    if snapshot.replay.truncated {
-        let _ = writeln!(
-            io::stderr().lock(),
-            "ctxmux: output before byte {} is no longer retained",
-            snapshot.replay.first_available_byte
-        );
-    }
-    if interactive {
-        match &snapshot.terminal {
-            TerminalContinuation::BasicVt {
-                checkpoint,
-                resizes,
-            } => {
-                debug_assert_eq!(checkpoint.restore_size, checkpoint.size);
-                debug_assert!(resizes.is_empty());
-            }
-            TerminalContinuation::Unknown { reason }
-            | TerminalContinuation::Unavailable { reason } => {
-                eprintln!(
-                    "ctxmux: terminal continuation is {reason:?}; displaying retained raw output without verified prior terminal state"
-                );
-            }
-            TerminalContinuation::NotRequested => {
-                if terminal_view_requested {
-                    return Err("terminal attachment returned raw-only state".to_owned());
-                }
-            }
-        }
-    }
-    Ok((attachment, snapshot))
 }
 
 enum TerminalExit {

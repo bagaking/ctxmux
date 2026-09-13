@@ -268,8 +268,20 @@ impl Screen {
     /// extension stacks and saved charset/rendition precision are not promised.
     #[must_use]
     pub fn basic_restore_formatted(&self) -> Vec<u8> {
+        self.write_basic_restore(true)
+    }
+
+    /// Paint retained state at this grid on a physical terminal. The first
+    /// retained row has no predecessor available to paint on that terminal.
+    #[must_use]
+    pub fn physical_restore_formatted(&self) -> Vec<u8> {
+        self.write_basic_restore(false)
+    }
+
+    fn write_basic_restore(&self, restore_wrap: bool) -> Vec<u8> {
         let mut contents = b"\x1bc".to_vec();
-        self.grid.write_full_contents_formatted(&mut contents);
+        self.grid
+            .write_full_contents_formatted(&mut contents, restore_wrap);
         self.grid
             .write_saved_cursor_formatted(&mut contents, self.saved_attrs);
         self.grid.write_drawing_state_formatted(&mut contents);
@@ -278,7 +290,7 @@ impl Screen {
             // normal saved cursor. A later real 1049l can restore it.
             contents.extend_from_slice(b"\x1b[?47h\x1b[?6l\x1b[r");
             self.alternate_grid
-                .write_full_contents_formatted(&mut contents);
+                .write_full_contents_formatted(&mut contents, restore_wrap);
             self.alternate_grid
                 .write_drawing_state_formatted(&mut contents);
         }

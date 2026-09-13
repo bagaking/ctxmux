@@ -11,6 +11,11 @@ use thiserror::Error;
 use ts_rs::TS;
 use uuid::Uuid;
 
+mod terminal_replay;
+pub use terminal_replay::{
+    NATIVE_BASIC_VT_HISTORY_ROWS, TerminalReplayPart, visit_terminal_replay_tail,
+};
+
 /// Current protocol generation developed in this repository.
 pub const PROTOCOL_VERSION: u16 = 25;
 

@@ -33,6 +33,36 @@ pub struct BasicRestoreGeometryCheckpoint {
 }
 
 impl Parser {
+    /// Decode the two phases of an existing Basic VT restore seed. The
+    /// temporary history policy applies only while decoding the prefix.
+    #[must_use]
+    pub fn from_basic_restore(
+        restore_size: (u16, u16),
+        source_size: (u16, u16),
+        history: usize,
+        restore_history: Option<usize>,
+        prefix: &[u8],
+        suffix: &[u8],
+    ) -> Option<Self> {
+        let mut parser = Self::new(
+            restore_size.0,
+            restore_size.1,
+            restore_history.unwrap_or(history),
+        );
+        parser.process(prefix);
+        if !parser.is_ground() {
+            return None;
+        }
+        if restore_history.is_some() {
+            parser.set_scrollback_limit(history);
+        }
+        if restore_size != source_size {
+            parser.set_size(source_size.0, source_size.1);
+        }
+        parser.process(suffix);
+        parser.is_ground().then_some(parser)
+    }
+
     /// Whether the parser has no unfinished control sequence or UTF-8 input.
     #[must_use]
     pub fn is_ground(&self) -> bool {
@@ -93,6 +123,24 @@ impl Parser {
         }
     }
 
+    /// Apply a contiguous source tail and carry only the unfinished lexical
+    /// bytes needed to continue it on a freshly painted terminal. A carry
+    /// outside the consumer's storage allowance is unknown until it ends.
+    pub fn process_tracking_carry(&mut self, bytes: &[u8], carry: &mut Option<Vec<u8>>) {
+        for byte in bytes.iter().copied() {
+            match self.parser.advance_tracking_carry(&mut self.screen, byte) {
+                vte::CarryAction::Clear => carry.get_or_insert_with(Vec::new).clear(),
+                vte::CarryAction::Start => {
+                    carry.get_or_insert_with(Vec::new).clear();
+                    push_carry(carry, byte);
+                }
+                vte::CarryAction::Append => push_carry(carry, byte),
+                vte::CarryAction::Keep => (),
+                vte::CarryAction::Unavailable => *carry = None,
+            }
+        }
+    }
+
     /// Resizes the terminal.
     pub fn set_size(&mut self, rows: u16, cols: u16) {
         self.screen.set_size(rows, cols);
@@ -132,6 +180,19 @@ impl Parser {
     #[must_use]
     pub fn screen(&self) -> &crate::screen::Screen {
         &self.screen
+    }
+}
+
+fn push_carry(carry: &mut Option<Vec<u8>>, byte: u8) {
+    if let Some(bytes) = carry {
+        // Fund one pending control prefix up to the vendored parser's OSC
+        // buffer size. A physical projection cannot recreate opaque strings
+        // just by allocating another copy of an arbitrarily long raw tail.
+        if bytes.len() >= vte::MAX_OSC_RAW || bytes.try_reserve(1).is_err() {
+            *carry = None;
+        } else {
+            bytes.push(byte);
+        }
     }
 }
 
