@@ -1461,11 +1461,23 @@ V8 heap and total process RSS are not aggregate-funded by this option. No
 Terminal request silently downgrades to Raw on refusal. The daemon's own export,
 retention and recovery policy still requires independent resource qualification.
 
-The physical CLI uses Basic VT only when it can express the declared geometry
-and policy. Otherwise it explicitly opens a public Raw view and reports that
-prior terminal state is unverified. It does not resize the user's physical
-terminal or present an unsupported reconstruction as faithful restoration.
-Full xterm extension fidelity and unfinished parser carry remain unsupported.
+When stdout is a physical terminal, the CLI paints the supplied Basic VT state.
+If an exact seed cannot be applied directly, it reconstitutes that state with
+the same seed and ordered resize/byte decoder as Native checkpoint recovery,
+then projects it at the physical grid. This preserves supported retained rows
+and screen rendition. The physical view reports geometry it cannot express,
+such as the missing predecessor of the oldest retained wrapped row. An
+unavailable or unverified prior state is shown as a text transcript.
+
+The initial raw replay does not run through the physical terminal's live
+control path. Only supported unfinished lexical carry can follow the seed
+before live output, without repeating a completed control or an already
+applied control character. Carry reuses a bounded parser buffer allowance;
+unavailable carry is reported without revoking live keyboard input. The
+CLI follows live output on the same attachment and uses the ordinary Native
+input/resize path only when stdin and stdout are both terminals. Piped output
+continues to use the byte-exact Raw view. No wire fields or terminal reply
+authority change. Full xterm extension fidelity remains outside Basic VT.
 Private owner and consumer receipts qualify particular sequences; the complete
 joined recovery/resource/AgentMux acceptance remains open.
 

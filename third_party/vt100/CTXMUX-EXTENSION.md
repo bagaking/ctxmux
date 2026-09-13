@@ -90,6 +90,13 @@ Consumers restore their original policy after the prefix, apply actual source
 geometry, then final bytes and original continuation. A physical terminal
 cannot be resized implicitly to emulate this capability.
 
+Native recovery and physical presentation share `Parser::from_basic_restore`.
+The physical painter starts with the first retained real row and does not
+invent its evicted predecessor. It can continue the parser's one unfinished
+lexical prefix before live output. The prefix uses the same byte allowance as
+the vendored OSC buffer. A missing prefix is distinct from retained screen
+state and original Raw output.
+
 Private qualification binds the v13 library to the preserved v12 public
 inputs and owning/held-out debug/release proofs. The old
 `CTXMUX-RESIZE-VERIFICATION.json` remains historical slice evidence and does
