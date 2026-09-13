@@ -182,6 +182,8 @@ struct OwnerDiagnostics {
     poll_error: Mutex<Option<Errno>>,
     #[cfg(test)]
     before_completion: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    retirement_hold: Mutex<Option<tests::RetirementHold>>,
 }
 
 #[cfg(test)]
@@ -956,6 +958,8 @@ fn owner_main(
             // and public metadata reads must not be its implicit retry lane.
             for weak in closed_runs {
                 if let Some(run) = weak.upgrade() {
+                    #[cfg(test)]
+                    tests::hold_retirement(diagnostics, run.id);
                     run.native_entry_retired();
                 }
             }
@@ -2008,6 +2012,9 @@ mod tests {
     use crate::{
         NativeWaitFailure, Run, native_control::NativeControlOwner, native_session::NativeSession,
     };
+
+    mod retirement;
+    pub(super) use retirement::{RetirementHold, hold_retirement};
 
     fn finished_owner_with_open_receiver() -> (NativeRunOwner, mpsc::Receiver<super::OwnerCommand>)
     {
