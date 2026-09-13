@@ -6430,7 +6430,7 @@ impl Run {
         let replay = {
             let output = self.lock_owner(&self.output);
             persistence.mark_source_gap(output.source_gap_after_byte);
-            output.durable_replay(0)
+            output.durable_replay(persistence.retention_protected_from())
         };
         persistence.finalize(
             self.id,
@@ -7536,13 +7536,23 @@ impl OutputLog {
         replay
     }
 
-    // Cache eviction is not durable retention. Persistence already owns every
-    // offered prefix; only the actor's disk policy may change its history floor.
-    fn durable_replay(&self, after_byte: u64) -> OutputReplay {
-        let mut replay = self.replay(after_byte);
-        replay.first_available_byte = 0;
-        replay.truncated = self.source_gap_after_byte.is_some();
-        replay
+    // Skip blocks already confirmed by storage. Keep any retained overlap
+    // in the first crossing block so the store still checks those bytes.
+    fn durable_replay(&self, committed_through: u64) -> OutputReplay {
+        let start = self
+            .chunks
+            .partition_point(|chunk| chunk.end_byte <= committed_through);
+        let floor = self.first_available_byte();
+        OutputReplay {
+            chunks: self
+                .chunks
+                .range(start..)
+                .filter_map(|chunk| retained_after(chunk, floor))
+                .collect(),
+            first_available_byte: 0,
+            latest_output_bytes: self.latest_output_bytes(),
+            truncated: self.source_gap_after_byte.is_some(),
+        }
     }
 
     // Bound one asynchronous append's copy to the same 64 KiB replay work unit.
