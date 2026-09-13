@@ -112,6 +112,33 @@ a failure. Separate the gate result from the direction of a measured change,
 and identify the priority and effect of any open qualification gap. Keep
 P2 and P3 findings visible without making them release gates by default.
 
+### Frozen benchmark builds
+
+Use a semantic prerelease identifier for each frozen benchmark build. It
+names the exact source and executables used for measurement. Append a new
+identifier when adding a frozen build and retain the existing identifiers,
+values and original reports. The identifier describes benchmark provenance.
+Product package versions and public protocol generations keep their own
+contracts.
+
+During the next optimization round, include both frozen builds alongside
+tmux, the last public integration and the new candidate. Judge changes
+against the same offered work, confirmed bytes and lifecycle outcomes. List
+the metrics where the frozen builds already lead and verify that they retain
+their advantage. Require paired repetitions to distinguish change from
+variation. Report regressions and inconclusive measurements before promoting
+the candidate. Keep the existing fidelity, durability and recovery gates.
+
+| Benchmark build | Source | Linux x86-64 daemon SHA-256 |
+| --- | --- | --- |
+| `0.1.0-bench.1` | `e14a6f3dcae2b658e8bc9450f25cf22bf15f4520` | `50a3516127b78bf1f07d295be328411ed54039b64c8600467a418aa902752fe1` |
+| `0.1.0-bench.2` | Same commit with the Native retirement isolation patch | `c076f6b01232b08a03aba245245f64cab6bd889555707c90e28a7186b3ade497` |
+
+The second build's exact retirement patch SHA-256 is
+`5472e27298c661a5a0a8081b445ef4f402d245bab98229a7b27f5de6ed77d580`.
+This binding covers the uninstrumented comparison build. Diagnostic artifacts
+keep their independently recorded source and executable identities.
+
 ### Public terminal probe and desktop echo
 
 In fleet tables, label the older “interaction” row **Probe task start to
