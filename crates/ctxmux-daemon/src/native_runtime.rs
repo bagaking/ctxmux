@@ -1908,7 +1908,7 @@ fn poll_and_read_outputs(
                 entries[index].output = None;
             }
             Ok(read) => {
-                output.pending_offer = turn.record(buffer[..read].to_vec());
+                output.pending_offer = turn.record(&buffer[..read]);
                 if let Some(terminal) = entries[index].terminal.as_mut() {
                     terminal.deadline = Instant::now() + OUTPUT_DRAIN_TIMEOUT;
                 }

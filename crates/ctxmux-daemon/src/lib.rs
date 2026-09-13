@@ -9,6 +9,7 @@
 compile_error!("the first ctxmux native transport currently requires Unix sockets");
 
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     fs,
     io::{self, Write},
@@ -5922,7 +5923,7 @@ impl Run {
         } else {
             None
         };
-        self.record_output_locked(data, &mut output, persistence.as_ref());
+        self.record_output_locked(data.into(), &mut output, persistence.as_ref());
         drop(output);
         drop(transition);
         self.retention_budget.reclaim_excess(self.id);
@@ -5932,7 +5933,7 @@ impl Run {
     /// and tests use the blocking wrapper on their independently owned lane.
     fn record_output_locked(
         &self,
-        data: Vec<u8>,
+        data: Cow<'_, [u8]>,
         output: &mut OutputLog,
         persistence: Option<&PersistentRun>,
     ) {
@@ -5944,13 +5945,22 @@ impl Run {
         } else {
             persistence.map_or(0, PersistentRun::retention_protected_from)
         };
-        let chunk = output.push_protected(data, protected);
+        let (start_byte, end_byte) = output.push_protected(&data, protected);
         output.terminal_pressure(self.id);
         // Raw and geometry publications share this admission lock. Both memory
         // and persistent Runs publish the actual chunk, independently of a
         // refused append or failed optional terminal derivation.
-        self.publish_event(RunEvent::Output {
-            chunk: chunk.clone(),
+        self.publish_event_if_attached(|| RunEvent::Output {
+            chunk: OutputChunk {
+                start_byte,
+                end_byte,
+                // Tmux can reserve for the larger escaped source before
+                // decoding. Keep the live payload allocation at its byte size.
+                data: match data {
+                    Cow::Owned(bytes) if bytes.capacity() == bytes.len() => bytes,
+                    bytes => bytes.as_ref().to_vec(),
+                },
+            },
         });
         if let Some(durable) = persistence
             && !durable.is_failed()
@@ -6158,10 +6168,14 @@ impl Run {
     }
 
     fn publish_event(&self, event: RunEvent) {
+        self.publish_event_if_attached(|| event);
+    }
+
+    fn publish_event_if_attached(&self, event: impl FnOnce() -> RunEvent) {
         if self.attachments.load(Ordering::Acquire) == 0 {
             return;
         }
-        self.events.publish(event);
+        self.events.publish(event());
     }
 
     fn native_control(&self) -> Result<&NativeControlOwner, ProtocolError> {
@@ -7391,10 +7405,15 @@ impl OutputLog {
 
     #[cfg(test)]
     fn push(&mut self, data: Vec<u8>) -> OutputChunk {
-        self.push_protected(data, u64::MAX)
+        let (start_byte, end_byte) = self.push_protected(&data, u64::MAX);
+        OutputChunk {
+            start_byte,
+            end_byte,
+            data,
+        }
     }
 
-    fn push_protected(&mut self, data: Vec<u8>, protected: u64) -> OutputChunk {
+    fn push_protected(&mut self, data: &[u8], protected: u64) -> (u64, u64) {
         assert!(
             !data.is_empty(),
             "output chunks must contain at least one byte"
@@ -7403,16 +7422,11 @@ impl OutputLog {
         let end_byte = start_byte
             .checked_add(u64::try_from(data.len()).expect("output chunk length fits u64"))
             .expect("one Run cannot allocate more than u64::MAX output bytes");
-        let chunk = OutputChunk {
-            start_byte,
-            end_byte,
-            data,
-        };
         self.latest_output_bytes = end_byte;
-        self.retained_bytes = self.retained_bytes.saturating_add(chunk.data.len());
-        self.budget.add(chunk.data.len());
-        for (index, data) in chunk.data.chunks(REPLAY_CACHE_BLOCK_BYTES).enumerate() {
-            let start_byte = chunk.start_byte + (index * REPLAY_CACHE_BLOCK_BYTES) as u64;
+        self.retained_bytes = self.retained_bytes.saturating_add(data.len());
+        self.budget.add(data.len());
+        for (index, data) in data.chunks(REPLAY_CACHE_BLOCK_BYTES).enumerate() {
+            let start_byte = start_byte + (index * REPLAY_CACHE_BLOCK_BYTES) as u64;
             let end_byte = start_byte + data.len() as u64;
             if let Some(tail) = self.chunks.back_mut().filter(|tail| {
                 tail.end_byte == start_byte
@@ -7432,7 +7446,7 @@ impl OutputLog {
         // The complete source chunk is admitted before optional derived work.
         self.derive_terminal(
             ctxmux_protocol::NativeTerminalFaultStage::Process,
-            |terminal| terminal.process(&chunk.data),
+            |terminal| terminal.process(data),
         );
         let excess = self
             .retained_bytes
@@ -7440,7 +7454,7 @@ impl OutputLog {
         let reclaimable = usize::try_from(protected.saturating_sub(self.first_available_byte()))
             .unwrap_or(usize::MAX);
         self.trim_front_bounded(excess, reclaimable);
-        chunk
+        (start_byte, end_byte)
     }
 
     /// Trim exactly the requested reclaimable prefix, even inside a block.

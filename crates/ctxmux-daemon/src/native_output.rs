@@ -203,9 +203,9 @@ impl NativeOutputTurn<'_> {
                     .as_ref()
                     .map_or(0, PersistentRun::next_replay_start)
     }
-    pub(crate) fn record(mut self, data: Vec<u8>) -> bool {
+    pub(crate) fn record(mut self, data: &[u8]) -> bool {
         let run = self.run;
-        run.record_output_locked(data, &mut self.output, self.persistence.as_ref());
+        run.record_output_locked(data.into(), &mut self.output, self.persistence.as_ref());
         let unoffered = self.has_unoffered();
         drop(self);
         // No output lock survives into cross-Run reclamation.
