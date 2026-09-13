@@ -170,6 +170,17 @@ input. Bounded native consumers cover multiple writers and attachments; receipt
 checks cover later snapshots, out-of-order replies and unknown result loss.
 This slice does not add retry or alter the recoverable Input ledger.
 
+### M1 ordered input-only channel
+
+A same-connection opening qualifies the original native Run before Input and
+keeps dispatch independent of earlier acknowledgement delivery. Public Rust and
+TypeScript consumers share original command owners and byte ranges, with
+bounded capacity observation and terminal-driven retirement. Qualification
+covers an ordinary report burst larger than the SDK window, one-slot progress,
+actual later native admission while the first ACK is held, and cold terminal
+closure without output observation. This is not a general control channel or
+permission to replay unknown Input.
+
 ### M1 operation hardening — recoverable native Input
 
 Close response-loss ambiguity for one independently valuable mutation before

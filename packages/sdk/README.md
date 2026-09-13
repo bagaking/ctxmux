@@ -592,3 +592,42 @@ exact operation receipts, and original unknown Start/Fork recovery through
 independent Node/CLI readers and a real daemon restart. It also builds a separate
 SDK mutation that drops the owner facts. Source and executable identities are
 recorded under `target/`.
+
+### Independent ordered Input
+
+`client.openInput(runId)` opens an input-only connection and returns an
+`InputChannel`. Its `snapshot` is the original same-connection RunInfo, and
+`runtime` is that connection's Hello identity. Both getters return detached
+copies. Qualify the original target before sending input; current writability
+and the applied range remain native writer facts, not snapshot predictions.
+
+```ts
+const input = await client.openInput(runId);
+const original = input.snapshot;
+const runtime = input.runtime;
+// Check the caller's original Run/cwd/runtime binding and authorization here.
+await input.waitWritable(Buffer.byteLength(text, "utf8"), abortSignal);
+// Recheck any caller-owned binding/authorization changed during the wait.
+const result = input.input(text); // enters the existing socket write owner now
+// A following admitted input need not wait for result to complete.
+console.log((await result).receipt.range);
+input.close();
+await input.closed;
+```
+
+`waitWritable` observes the existing 64-command/1 MiB raw pending-byte window;
+it neither reserves capacity nor retains input data. Callers serialize their
+own admission decisions. Unlike an output Attachment, this input-only owner has
+no 32-input reserve for resize/stop. Actual `input()` still validates local
+capacity and the exact JSON frame, and native backpressure remains an explicit
+rejection. No timer, payload queue or automatic retry is added. Aborting a
+capacity wait rejects it as `not_applied`; closing or losing an issued command
+preserves its original `unknown` outcome when no unique result was received.
+
+`closed` resolves on local close, transport loss or original Run terminal
+retirement, separately from pending command results. Output detach/view failure
+cannot close this input wire, and closing it does not stop the Run. This is a
+protocol-25 `native.input_channel: 1` capability, not a recoverable operation or
+a general Resize/Signal/Stop surface. Rust exposes the equivalent
+`Client::open_input`, immutable `snapshot()`/`runtime()` borrows,
+`wait_writable`, `input`, `close` and `closed` methods.

@@ -41,7 +41,7 @@ CLI                  TypeScript host              future editor / automation
  |                         |                                  |
  +----------- public versioned protocol / SDK ----------------+
                               |
-                    Unix domain socket (v24)
+                    Unix domain socket (v25)
                               |
                     long-lived ctxmux daemon
                     - RunManager / RunRegistry / Run identity
@@ -395,6 +395,16 @@ permission to replay an ordinary Input, Resize, Signal, or Stop operation.
 Attachment command IDs remain correlation-only. A caller can recover an exact
 retained Stop result only by retrying its complete Recoverable Stop operation
 through Decision 017.
+
+Input-only connections expose the same native command owner without an output
+subscription. Their same-wire opening RunInfo lets embedding clients qualify
+the exact Run before sending bytes; later inputs are admitted independently of
+prior result completion. They share funded command/payload admission and
+correlated receipts with Attachments, while their lifetime follows local/remote
+close and the original Run's terminal notification. Output view lifetime has no
+ownership over this connection. SDK capacity waiting carries only byte length
+and wake notifications, leaving payload and authorization with the caller; see
+the [input-only protocol](protocol.md#input-only-connections).
 
 Decision 014 defines a separate recoverable short-lived Input operation. It
 binds one caller key to the exact Run, daemon incarnation, non-empty byte

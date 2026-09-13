@@ -1,4 +1,4 @@
-# Local Protocol Generation 24
+# Local Protocol Generation 25
 
 This document describes the currently implemented local daemon boundary. It is
 pre-stable: obsolete contracts are replaced directly rather than preserved with
@@ -123,6 +123,7 @@ The initial availability record is:
 | Exact key                                  | `daemon` | `state_dir` |
 | ------------------------------------------ | -------: | ----------: |
 | `native.start`                             |        1 |           1 |
+| `native.input_channel`                     |        1 |           1 |
 | `native.input_range`                       |        1 |           1 |
 | `native.recoverable_input`                 |        1 |           1 |
 | `native.recoverable_stop`                  |        1 |           1 |
@@ -575,6 +576,49 @@ incarnation and deliberately does not recover this ledger, so an old retained
 operation fails at the instance fence. This is the narrow
 `native.recoverable_stop: 1` contract, not a generic mutation framework,
 cross-crash process adoption, or authorization mechanism.
+
+### Input-only connections
+
+Generation 25 adds `Request::OpenInput { id }` and
+`ServerFrame::InputOpened { run }` (`native.input_channel: 1`). The opening
+returns the original RunInfo on the same Hello-qualified connection before any
+Input. It is read-only: it does not start a Run, subscribe to output, replay
+bytes, restore a terminal, or increment the attachment count. tmux Runs retain
+their read-only capability and cannot open this native input surface.
+
+After opening, the connection accepts only the existing command-ID `Input`
+frames and returns their original `CommandResult` frames. IDs start at 1 and
+increase strictly per connection. No Resize, Signal, Stop or output frames are
+added to this surface. Native admission preserves FIFO and reuses the existing
+input payload, command-memory, writer and upgrade-request owners. Completion
+is independent: a later input can reach the native owner before an earlier
+result is delivered. Original writer ranges and rejected `not_applied` or
+`unknown` outcomes retain the ordinary Input contract below; the channel never
+replays an unresolved command.
+
+The SDKs share their existing command receipt owner with Attachments. An input
+channel uses the existing 64-command and 1 MiB raw pending-byte windows without
+the Attachment-only 32-input reserve for other control kinds. TypeScript
+`waitWritable(byteLength, signal?)` and Rust `wait_writable(byte_length)` observe
+capacity without accepting, copying or queuing a payload, or reserving a slot.
+Registration precedes the capacity check; actual result settlement and close
+wake waiters. Callers retain their payload, recheck their target/authorization
+when awakened, and call `input` in their own admission order. Final dispatch
+still checks capacity and the exact encoded frame; a native capacity refusal
+remains `not_applied` and does not trigger retry. Input uses JSON number arrays,
+so length-only waiting rejects lengths whose shortest representation cannot
+fit; actual byte values still undergo exact frame validation.
+
+Closing a channel leaves its Run and already admitted writes intact. Unsent
+capacity waits cancelled or closed locally are `not_applied`; sent commands
+whose unique result is lost become `unknown`. `closed` reports connection
+retirement independently of individual command results. The original Run's
+terminal publication notification closes a cold input connection after pending
+results settle, without an output reader, a later request or a polling task.
+Output view detach, failure or replacement cannot close an independent input
+wire. Public opening snapshots are copies or immutable borrows and cannot
+change the channel's original target identity. Open connections still use OS
+descriptors/tasks; this capability adds no global connection quota.
 
 ### Control correlation and owner receipts
 
