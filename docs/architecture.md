@@ -627,6 +627,10 @@ The important guarantees are behavioral, not implied by lock types.
   `RunState` is not used as permission to signal, write, or authorize a fresh
   Level B continuation. A product-level multi-writer or resize arbitration
   policy is not defined.
+- A Native Run transfers its live permit with its detached PTY descriptors.
+  The owner that closes the descriptors returns the permit after both close.
+  Removal and replacement carry that ownership outside the Registry write
+  lock. Concurrent resource reclamation sees the same transfer.
 - Start and Fork keys use fixed random-hashed async stripes. A leader resolves
   an existing match or conflict before dispatch, so duplicates occupy neither
   Tokio workers nor creation threads while the unique unbound request launches.
