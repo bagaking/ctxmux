@@ -1999,7 +1999,7 @@ fn preserve_shutdown_authority(entries: &mut Vec<NativeEntry>, queued: &mut VecD
 #[cfg(test)]
 mod tests {
     use std::{
-        io::{self, Write},
+        io::{self, Read, Write},
         os::{fd::OwnedFd, unix::net::UnixStream},
         sync::{
             Arc, Condvar, Mutex,
@@ -2259,6 +2259,111 @@ mod tests {
             || {},
         )
         .unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn one_wake_sender_cannot_delay_another_runs_control() {
+        let owner = NativeRunOwner::default();
+        let command = "stty raw -echo; printf READY; exec /bin/cat";
+        let stopping = spawn_actual_service_run(&owner, command, NativeWaitFailure::default());
+        let neighbor = spawn_actual_service_run(&owner, command, NativeWaitFailure::default());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while stopping.info().latest_output_bytes < 5 || neighbor.info().latest_output_bytes < 5
+            {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let wake = owner.owner_wake();
+        let (entered, ready) = tokio::sync::oneshot::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let _sender = crate::read_lock(&wake.writer);
+            entered.send(()).unwrap();
+            released.recv().unwrap();
+        });
+        ready.await.unwrap();
+        let mut stop = tokio::spawn({
+            let run = Arc::clone(&stopping);
+            async move { run.stop().await }
+        });
+        let mut input = tokio::spawn({
+            let run = Arc::clone(&neighbor);
+            async move { run.input(b"neighbor".to_vec()).await }
+        });
+        let completed = tokio::time::timeout(Duration::from_secs(2), async {
+            while !stop.is_finished() || !input.is_finished() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .is_ok();
+        release.send(()).unwrap();
+        holder.join().unwrap();
+        let stopped = (&mut stop).await.unwrap();
+        (&mut input).await.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while neighbor.info().latest_output_bytes < 13 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let captured = neighbor.lock_owner(&neighbor.output).replay(0);
+        assert_eq!(
+            ctxmux_client::replay_bytes(&captured.chunks),
+            b"READYneighbor"
+        );
+
+        if let Err(failure) = stopped {
+            assert_eq!(failure.disposition, CommandDisposition::NotApplied);
+            stopping.stop().await.unwrap();
+        }
+        neighbor.stop().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !matches!(stopping.info().state, RunState::Exited { .. })
+                || !matches!(neighbor.info().state, RunState::Exited { .. })
+            {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("both original real children publish their terminal state");
+        owner
+            .shutdown(Instant::now() + Duration::from_secs(2))
+            .unwrap();
+        assert!(completed, "one wake sender blocked independent control");
+    }
+
+    #[test]
+    fn full_wake_stream_keeps_the_endpoint_and_closed_peer_releases_it() {
+        let (wake, mut reader) = super::OwnerWake::pair().unwrap();
+        {
+            let owner = crate::read_lock(&wake.writer);
+            let mut writer = owner.as_ref().unwrap();
+            let buffer = [1; 4096];
+            loop {
+                match writer.write(&buffer) {
+                    Ok(count) => assert!(count > 0),
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(error) => panic!("fill private wake stream: {error}"),
+                }
+            }
+        }
+        wake.wake();
+        assert!(crate::read_lock(&wake.writer).is_some());
+        let mut byte = [0];
+        reader.read_exact(&mut byte).unwrap();
+        assert_eq!(byte, [1]);
+        drop(reader);
+
+        std::thread::scope(|scope| {
+            scope.spawn(|| wake.wake());
+            scope.spawn(|| wake.wake());
+        });
+        assert!(crate::read_lock(&wake.writer).is_none());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
