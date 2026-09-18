@@ -2043,6 +2043,7 @@ mod tests {
         NativeWaitFailure, Run, native_control::NativeControlOwner, native_session::NativeSession,
     };
 
+    mod output_deferral;
     mod retirement;
     pub(super) use retirement::{RetirementHold, hold_retirement};
 
