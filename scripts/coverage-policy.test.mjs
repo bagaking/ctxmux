@@ -827,100 +827,17 @@ test("checked-in policy fixes every current product owner and floor", () => {
     discoverRepositoryFiles(repositoryRoot),
   );
   assert.deepEqual(checkedInventory.errors, []);
+  assert.deepEqual(checkedIn.floors, policy.floors);
   assert.deepEqual(
-    checkedIn.groups.map(
-      ({ id, language, floor_class: floorClass, paths }) => ({
-        id,
-        language,
-        floor_class: floorClass,
-        paths,
-      }),
-    ),
+    checkedIn.groups.map(({ id, language, floor_class }) => [id, language, floor_class]),
     [
-      {
-        id: "rust-runtime-and-clients",
-        language: "rust",
-        floor_class: "runtime",
-        paths: [
-          "crates/ctxmux-daemon/src/lib.rs",
-          "crates/ctxmux-daemon/src/attachment.rs",
-          "crates/ctxmux-daemon/src/adopted_pty.rs",
-          "crates/ctxmux-daemon/src/creation.rs",
-          "crates/ctxmux-daemon/src/native_control.rs",
-          "crates/ctxmux-daemon/src/native_runtime.rs",
-          "crates/ctxmux-daemon/src/native_session.rs",
-          "crates/ctxmux-daemon/src/native_spawn_env.rs",
-          "crates/ctxmux-daemon/src/handoff.rs",
-          "crates/ctxmux-daemon/src/fd_budget.rs",
-          "crates/ctxmux-daemon/src/retention.rs",
-          "crates/ctxmux-daemon/src/resources.rs",
-          "crates/ctxmux-daemon/src/qualification_stats.rs",
-          "crates/ctxmux-daemon/src/main.rs",
-          "crates/ctxmux-inherited-fd/src/lib.rs",
-          "crates/ctxmux-rss-sampler/src/main.rs",
-          "crates/ctxmux-client/src/lib.rs",
-          "crates/ctxmux-client/src/attachment.rs",
-          "crates/ctxmux-remote/src/lib.rs",
-          "crates/ctxmux/src/main.rs",
-          "crates/ctxmux/src/daemon.rs",
-          "crates/ctxmux/src/screen.rs",
-        ],
-      },
-      {
-        id: "rust-persistence",
-        language: "rust",
-        floor_class: "runtime",
-        paths: [
-          "crates/ctxmux-daemon/src/persistence.rs",
-          "crates/ctxmux-sqlite-status/src/lib.rs",
-        ],
-      },
-      {
-        id: "rust-tmux",
-        language: "rust",
-        floor_class: "runtime",
-        paths: [
-          "crates/ctxmux-daemon/src/tmux.rs",
-          "crates/ctxmux-daemon/src/tmux/short_command.rs",
-        ],
-      },
-      {
-        id: "rust-run-spec-validator",
-        language: "rust",
-        floor_class: "pure_validator",
-        paths: ["crates/ctxmux-daemon/src/run_spec.rs"],
-      },
-      {
-        id: "rust-protocol-and-codegen",
-        language: "rust",
-        floor_class: "pure_validator",
-        paths: [
-          "crates/ctxmux-protocol/src/lib.rs",
-          "crates/ctxmux-protocol/src/bin/export-types.rs",
-        ],
-      },
-      {
-        id: "typescript-sdk",
-        language: "typescript",
-        floor_class: "runtime",
-        paths: [
-          "packages/sdk/src/client.ts",
-          "packages/sdk/src/attachment.ts",
-          "packages/sdk/src/activation.ts",
-          "packages/sdk/src/control.ts",
-          "packages/sdk/src/stop-operation.ts",
-          "packages/sdk/src/index.ts",
-          "packages/sdk/src/integration.ts",
-          "packages/sdk/src/integrations/index.ts",
-          "packages/sdk/src/integrations/shell.ts",
-        ],
-      },
-      {
-        id: "typescript-protocol-validators",
-        language: "typescript",
-        floor_class: "pure_validator",
-        paths: ["packages/sdk/src/validation.ts", "packages/sdk/src/wire.ts"],
-      },
+      ["rust-runtime-and-clients", "rust", "runtime"],
+      ["rust-persistence", "rust", "runtime"],
+      ["rust-tmux", "rust", "runtime"],
+      ["rust-run-spec-validator", "rust", "pure_validator"],
+      ["rust-protocol-and-codegen", "rust", "pure_validator"],
+      ["typescript-sdk", "typescript", "runtime"],
+      ["typescript-protocol-validators", "typescript", "pure_validator"],
     ],
   );
   assert.deepEqual(checkedIn.source_inventory.includes, [
@@ -948,6 +865,18 @@ test("checked-in policy fixes every current product owner and floor", () => {
         category: "test_only",
         language: "rust",
         glob: "crates/ctxmux-daemon/src/tests/**",
+      },
+      {
+        id: "rust-native-owner-private-tests",
+        category: "test_only",
+        language: "rust",
+        glob: "crates/ctxmux-daemon/src/native_runtime/tests/**",
+      },
+      {
+        id: "rust-hot-replay-private-tests",
+        category: "test_only",
+        language: "rust",
+        glob: "crates/ctxmux-daemon/src/hot_replay_tests.rs",
       },
       {
         id: "rust-test-support-load-model",

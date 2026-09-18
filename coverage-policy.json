@@ -34,6 +34,22 @@
         "evidence": ".github/ci-evidence-map.json#creation-owner-contracts"
       },
       {
+        "id": "rust-native-owner-private-tests",
+        "category": "test_only",
+        "language": "rust",
+        "glob": "crates/ctxmux-daemon/src/native_runtime/tests/**",
+        "reason": "The Native owner compiles these real PTY regression modules under cfg(test).",
+        "evidence": ".github/ci-evidence-map.json#daemon-native-runtime-owner"
+      },
+      {
+        "id": "rust-hot-replay-private-tests",
+        "category": "test_only",
+        "language": "rust",
+        "glob": "crates/ctxmux-daemon/src/hot_replay_tests.rs",
+        "reason": "The crate includes replay fixtures only under cfg(test).",
+        "evidence": ".github/ci-evidence-map.json#daemon-attachment-contracts"
+      },
+      {
         "id": "rust-test-support-load-model",
         "category": "test_only",
         "language": "rust",
@@ -75,26 +91,38 @@
       "paths": [
         "crates/ctxmux-daemon/src/lib.rs",
         "crates/ctxmux-daemon/src/attachment.rs",
+        "crates/ctxmux-daemon/src/command_connection.rs",
+        "crates/ctxmux-daemon/src/live_event_journal.rs",
         "crates/ctxmux-daemon/src/adopted_pty.rs",
         "crates/ctxmux-daemon/src/creation.rs",
+        "crates/ctxmux-daemon/src/diagnostics.rs",
+        "crates/ctxmux-daemon/src/foreground_observation.rs",
         "crates/ctxmux-daemon/src/native_control.rs",
+        "crates/ctxmux-daemon/src/input_channel.rs",
+        "crates/ctxmux-daemon/src/native_output.rs",
+        "crates/ctxmux-daemon/src/native_service.rs",
+        "crates/ctxmux-daemon/src/published_output.rs",
         "crates/ctxmux-daemon/src/native_runtime.rs",
         "crates/ctxmux-daemon/src/native_session.rs",
         "crates/ctxmux-daemon/src/native_spawn_env.rs",
         "crates/ctxmux-daemon/src/handoff.rs",
         "crates/ctxmux-daemon/src/fd_budget.rs",
         "crates/ctxmux-daemon/src/retention.rs",
+        "crates/ctxmux-daemon/src/terminal_checkpoint.rs",
         "crates/ctxmux-daemon/src/resources.rs",
         "crates/ctxmux-daemon/src/qualification_stats.rs",
         "crates/ctxmux-daemon/src/main.rs",
         "crates/ctxmux-inherited-fd/src/lib.rs",
+        "crates/ctxmux-shared-memory/src/lib.rs",
         "crates/ctxmux-rss-sampler/src/main.rs",
         "crates/ctxmux-client/src/lib.rs",
         "crates/ctxmux-client/src/attachment.rs",
+        "crates/ctxmux-client/src/input_channel.rs",
+        "crates/ctxmux-client/src/terminal_seed.rs",
         "crates/ctxmux-remote/src/lib.rs",
         "crates/ctxmux/src/main.rs",
         "crates/ctxmux/src/daemon.rs",
-        "crates/ctxmux/src/screen.rs"
+        "crates/ctxmux/src/terminal_presentation.rs"
       ]
     },
     {
@@ -127,6 +155,7 @@
       "floor_class": "pure_validator",
       "paths": [
         "crates/ctxmux-protocol/src/lib.rs",
+        "crates/ctxmux-protocol/src/terminal_replay.rs",
         "crates/ctxmux-protocol/src/bin/export-types.rs"
       ]
     },
@@ -137,8 +166,11 @@
       "paths": [
         "packages/sdk/src/client.ts",
         "packages/sdk/src/attachment.ts",
+        "packages/sdk/src/gap-observation.ts",
         "packages/sdk/src/activation.ts",
         "packages/sdk/src/control.ts",
+        "packages/sdk/src/input-channel.ts",
+        "packages/sdk/src/pending-commands.ts",
         "packages/sdk/src/stop-operation.ts",
         "packages/sdk/src/index.ts",
         "packages/sdk/src/integration.ts",
