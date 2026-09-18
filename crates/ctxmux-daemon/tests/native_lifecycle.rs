@@ -4669,6 +4669,29 @@ async fn repeated_upgrades_have_zero_settled_fd_and_thread_delta() {
         .await
         .expect("start resource-census Run");
     let child_pid = run.pid.expect("resource-census Run exposes pid");
+    let startup = b"READY\n";
+    timeout(scaled(Duration::from_secs(5)), async {
+        loop {
+            let status = daemon.client.status(run.id).await.expect("read census Run");
+            if status.durable_output_bytes == Some(startup.len() as u64) {
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("original startup bytes reach the durable head");
+    let (attachment, snapshot) = daemon
+        .client
+        .attach(run.id, 0)
+        .await
+        .expect("read original startup bytes");
+    assert_eq!(replay_bytes(&snapshot.replay.chunks), startup);
+    drop(attachment);
+    // The published-output owner can retain an empty mapping for one second
+    // after commit. Sample beyond that reuse window, as the incoming image
+    // immediately retires an already-empty mapping during adoption.
+    sleep(Duration::from_secs(2)).await;
     let baseline = stable_process_resources(daemon_pid).await;
 
     for upgrade in 1..=2 {
