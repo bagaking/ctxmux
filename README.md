@@ -116,37 +116,19 @@ receipts remain available. See the complete current
 [resource policy](docs/architecture/choices/019-resource-policy-and-honest-qualification.md)
 and the [source audit](docs/reviews/runtime-defense-and-configuration-audit.md).
 
-## Why this exists
-
-A shell, coding agent, or dev server should not die with the window that
-launched it. The durable object is the Run: process, PTY, identity, retained
-output, and lifecycle. Terminals, editors, CLIs, and automations are
-replaceable views.
-
-ctxmux is not an Agent Harness. It does not plan work, schedule agents, or
-judge results. It is also not a tmux clone: the tmux adapter observes one
-existing pane through public Control Mode and does not take ownership of it.
-
 ## Product boundary
 
-ctxmux is a complete Runtime product, not an internal service that requires an
-editor or Agent framework. Its daemon, CLI, protocol, and SDK form one
-standalone surface for arbitrary commands. Embedding products may add Provider
-catalogs, Agent sessions, permissions, semantic events, orchestration, or UI,
-but those layers remain clients of ctxmux and are never prerequisites for the
-daemon or CLI.
+Use ctxmux when a shell, server, script, or coding agent needs to survive the
+client that launched it. The daemon owns each native Run's identity, process,
+PTY, lifecycle, and retained output. After a client disconnects, another client
+can reconnect to the same Runtime, attach to the original Run by ID, and
+read from a retained byte offset. The tmux adapter observes an existing pane
+through public Control Mode. tmux keeps ownership of that pane.
 
-The ownership test is straightforward:
-
-- a fact belongs to ctxmux when it is valid for shells, servers, tests, scripts,
-  and Agents, and only the PTY, process, Backend, or daemon owner can prove it;
-- a claim belongs to the embedding product when it requires understanding a
-  Provider, Agent session, permission, message, task, workspace policy, or UI.
-
-ctxmux can prove that bytes crossed the PTY write boundary and that an owned
-process scope exited. It cannot prove that an Agent accepted a prompt, finished
-a task, or preserved a provider conversation. See the normative split in
-[Architecture](docs/architecture.md#standalone-runtime-boundary).
+An embedding product can give the same Run a terminal view or associate it
+with an Agent session. For example, ctxmux can report the bytes written to a
+PTY. The product needs evidence from the Provider to say that an Agent
+accepted a prompt. See the [runtime ownership contract](docs/architecture.md#standalone-runtime-boundary).
 
 ## Embedding
 

@@ -230,9 +230,13 @@ Runtime evidence must not be promoted into a semantic claim by naming alone.
 | one declared Run plan derived from another          | a provider conversation retained its meaning or hidden context |
 | an endpoint is reachable, replaced, or unverifiable | an unreachable remote Run has exited                           |
 
-Agent semantic events may cite ctxmux byte ranges, Run revisions, and lineage as
-evidence. Their interpretation and settlement remain owned by the client that
-understands the Agent.
+For example, AgentMux Core owns the Session and its binding to a current
+Run. The Provider supplies the native conversation. A UI region displays a
+view. Reopening the view, reconnecting to the original Run, and resuming the
+Provider conversation each require evidence from their respective owner.
+If observation fails, the client retains the original identities and the
+unknown outcome. A missing view gives it no evidence that the process exited
+or that an input should be sent again.
 
 ## Core scenarios and end-to-end paths
 

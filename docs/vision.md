@@ -56,11 +56,10 @@ foundation.
 
 ### Context fidelity is pluggable
 
-Every Run has a portable baseline. Richer capture, resume, and fork behavior is
-supplied as an explicit, fully materialized plan by a host-side Integration or
-Provider and exposed as an explicit capability. ctxmux executes and records the
-declared Run operation; it does not infer provider semantics from terminal
-output.
+A Level A fork copies the portable Run specification and declared inputs. For
+Level B, the host Integration supplies a materialized plan and its provenance.
+ctxmux executes that plan and records lineage. Missing provenance makes the
+Level B request unsupported.
 
 ### Clients are disposable
 
@@ -88,38 +87,18 @@ semantics.
 
 ### Local-first and embeddable
 
-The runtime works headlessly and does not require an editor, Electron, React,
-or a hosted control plane. A CLI and first-party clients use the same public
-surface as external clients.
-
-### Standalone is a product invariant
-
-ctxmux is a complete local Runtime product, not a helper library whose basic
-lifecycle depends on a higher-level Agent client. A clean installation must be
-able to activate its daemon, start an arbitrary command as a Run, detach and
-reattach, send input and resize, replay ordered output, wait for terminal state,
-stop the owned process scope, and inspect runtime and Run identity through
-ctxmux's own CLI or SDK.
-
-Provider-neutral launch recipes, the shell Integration, portable Level A fork,
-and execution of a caller-materialized Level B `RunSpec` remain ctxmux
-capabilities. Provider session extraction, provider-native resume, semantic
-replay interpretation, working-state and permission policy, Agent-to-Agent
-messaging, scheduling, and evaluation belong to higher clients. Missing Level B
-provenance is an explicit unsupported result; it never silently becomes Level A.
+The daemon and CLI run headlessly. An SDK, editor, or Agent product uses the
+same versioned local protocol.
 
 ## Success
 
-ctxmux succeeds first when its published daemon and CLI pass the complete
-standalone lifecycle in a clean environment with no higher-level client or
-provider CLI installed. It additionally succeeds as an embedding surface when
-a new client can install an SDK, connect to the local runtime, and manage local
-Runs without reimplementing activation, PTY transport, lifecycle, reconnect,
-output, identity, or the same-connection Runtime identity and capability
-dispatch fences.
-
-The strongest proof is behavioral: real Runs survive client exit, can be
-reattached, and preserve only the context fidelity their capabilities promise.
+A developer can start a shell from a clean installation, detach, reconnect
+from another client, send input, read the original output, and stop the same
+shell. A client author can do this through the public SDK without supervising
+the process or rebuilding replay. Stronger recovery and fork claims require
+real Runs exercising the advertised capability. The
+[standalone runtime boundary](architecture.md#standalone-runtime-boundary)
+defines the full acceptance contract.
 
 ## Non-goals
 
