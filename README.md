@@ -16,14 +16,9 @@ run_id=$(target/debug/ctxmux start -- sh)
 target/debug/ctxmux attach "$run_id"
 ```
 
-That attach is a real terminal session. Type as usual. `Ctrl-b d` detaches.
-The shell keeps running. `ctxmux attach "$run_id"` comes back to the current
-screen; it does not replay the CSI history of every redraw.
-
-The CLI uses `$XDG_RUNTIME_DIR/ctxmux/ctxmux.sock` when that directory is set,
-otherwise a process-temp path. `--socket` or `CTXMUX_SOCKET` selects a
-different daemon. Closing the CLI never stops the Run; only `stop` (or daemon
-exit, in memory-only mode) does.
+Type `Ctrl-b d` to detach and leave the shell running. Reattach with
+`target/debug/ctxmux attach "$run_id"` to see its current screen. Type `exit` in the
+shell to end it.
 
 Scripts can use `start --json` or `fork --json` to receive the Run or the original
 typed failure, including available creation and storage facts. A failed database
