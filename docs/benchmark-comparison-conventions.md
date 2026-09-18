@@ -4,9 +4,7 @@ ctxmux 自身的多维性能与证据要求由 [Run benchmark standard](benchmar
 维护；本页额外约束竞品比较。首次基线、显式配额测试和默认容量探测分别报告，
 不能仅因为 fixture 指定 4000 个 Run，就声称产品上限是 4000。
 
-> 这份规范的每一条都来自 那轮 ctxmux vs tmux 全量对比里**真实犯过的错**。
-> 不是通用最佳实践的转述 —— 每条都附着当时那个具体的错法, 因为脱离了案例, 规则
-> 读起来都像常识, 而常识恰恰是当时没挡住它们的东西。
+> 竞品对照的测量规则来自 ctxmux 与 tmux 全量对比中遇到的具体问题。
 >
 > 案例出处: `.bagakit/feature-tracker/features/f-22aczwza9/artifacts/OPINIONS_002.stop_latency_misattribution.md`
 
@@ -46,7 +44,8 @@ ctxmux 自身的多维性能与证据要求由 [Run benchmark standard](benchmar
 
 ### 1.2 "什么时候咬人"必须可反驳
 
-这一列不是补充说明, 它是**优先级那一列的依据**。写成可以被打脸的具体条件:
+这一列提供判定优先级的证据。按 [问题分级与发布门禁](benchmark-standard.md#finding-severity-and-release-gates)
+填写优先级，写明可复核的触发条件和用户影响。
 
 ```
 ✗ "规模大的时候会有影响"                  — 没有任何人能反驳这句话
@@ -145,7 +144,7 @@ leftover=$(pgrep -P "$pid" | wc -l)
 
 §4.1 和 §4.2 管的是两臂之间公平, 这条管的是**两臂脚下的地面**。
 
-**对比实例**: 两套 harness 对**同一个二进制、同一个形状** (R10-AFTER,
+两套 harness 对**同一个二进制、同一个形状** (R10-AFTER,
 chatty=2) 给出的 `remove` 差 30 倍 —— 950-1206 ms 对 21-35 ms。两边都不对。真相是
 两个上一轮泄漏的 daemon 各占着 174% / 178% 一个核, 带着它们的 PTY 舰队还在跑,
 load average 10.96。杀掉之后 load 掉到 0.19 —— **孤儿就是负载本身**。

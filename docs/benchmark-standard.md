@@ -133,17 +133,34 @@ keyboard-to-visible echo under their own measurement scopes.
 
 Show planned but unqualified cells and their blocking preconditions in the
 same view. Preserve the original result when an instrumented run investigates
-a failure. Separate the gate result from the direction of a measured change,
-and identify the priority and effect of any open qualification gap. Keep
-P2 and P3 findings visible without making them release gates by default.
+a failure. Report [severity and release gates](#finding-severity-and-release-gates)
+separately from the direction of a measured change.
 
-Treat a reproducible failure to finish required Stop or Remove for an
-admitted Run under a funded qualification workload as P0. This blocks
-adoption and freezing even if the original child has exited and other
-measurements improve. Check each requested run outcome. An expected
-rejection in a pressure or eligibility test is judged by that case's
-declared outcome. Keep first-attempt failures visible when a later retry
-completes the required lifecycle.
+### Finding severity and release gates
+
+| Level | What qualifies |
+| --- | --- |
+| P00 | Any correctness defect. Examples include lost original bytes, wrong Run identity or exit status, an incorrect input result, broken durability or recovery, or failure to complete a required lifecycle operation for an admitted Run. The same rule applies when a defect first appears at scale. |
+| P0 | Material harm to a primary user workflow where tmux serves the equivalent workload normally, or harmful behavior during normal use. Examples include visible input or reconnect stalls, sustained memory pressure that can stall the host, and uncontrolled writes that can materially harm storage during ordinary use. |
+| P2 | A limit or timing miss seen only in an extreme simulated workload that users are unlikely to encounter, or missing coverage for a critical gate. |
+| P3 | Minor usability issues and documentation defects. |
+
+Classify the observed impact. For example, a Run that closes correctly but
+misses a stretch deadline has a P2 timing finding. A Run left behind in
+violation of its lifecycle contract has a P00 defect. Record first-attempt
+failures even when a retry completes the operation. Judge an expected
+admission or pressure rejection by its declared outcome.
+
+For a P0 finding, state the user workflow, workload and measured impact. Use
+a matched tmux comparison when the claim depends on comparative behavior.
+Treat suspected day-to-day regressions as unverified until representative
+evidence is available. Report a missing test separately from any underlying
+product defect.
+
+Open P00 and P0 defects block candidate adoption and freezing. P2 and P3
+findings do not add release gates by default. An existing required gate still
+controls qualification. A miss or missing evidence leaves that candidate
+unqualified regardless of the finding's severity.
 
 ### Frozen benchmark builds
 
@@ -324,9 +341,10 @@ Farm sustained gate compares daemon block writes with three times the original
 bytes newly committed between verified endpoints. The separate dense gate
 allows the matched no-output directory cost plus 1.25 times the cold-verified
 retained bytes. Report missing measurements and unresolved budgets as
-unqualified. P0 bytes, input outcomes, original-owner service and recovery stay
-part of qualification. The real AgentMux Mac desktop has a separate check for
-disk, memory, recovery and keyboard-to-visible response during integration.
+unqualified. Original bytes, input outcomes, original-owner service and
+recovery stay part of qualification. The real AgentMux Mac desktop has a
+separate check for disk, memory, recovery and keyboard-to-visible response
+during integration.
 Keep the selected source, exact executable, matched baselines, on-host archives
 and per-row verdicts in the existing Farm report and Feature evidence.
 

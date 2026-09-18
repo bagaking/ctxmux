@@ -802,7 +802,10 @@ attestation.
 
 ## Adoption sequence
 
-### P0 — close false-confidence gaps
+This sequence describes the rollout of the evidence system. Classify findings
+and coverage gaps using the [release severity standard](benchmark-standard.md#finding-severity-and-release-gates).
+
+### Close false-confidence gaps
 
 1. Add real public `Gap` → cursor reattach recovery across retention and one
    exact-once replay/live boundary.
@@ -824,7 +827,7 @@ required `critical`/`coverage` jobs, `.github/ci-evidence-map.json`, and
 `coverage-policy.json`. Coverage does not substitute for the owner-boundary
 fixtures.
 
-### P1 — establish the reliability system
+### Establish the reliability system
 
 1. Add the small controllable process/PTY seam and a model for multi-client
    lifecycle operations.
@@ -845,7 +848,7 @@ coverage, the broader controllable PTY seam, benchmark trends, high-volume
 mutation, and Rust-authored all-variant goldens remain open rather than being
 inferred from this lane.
 
-### P2 — qualify capability-specific risk
+### Qualify capability-specific risk
 
 1. Gate persistence/recovery with kill-at-every-transition, corrupt/torn state,
    and wrong-PID adoption fixtures before claiming restart continuity.
