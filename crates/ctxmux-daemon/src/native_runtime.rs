@@ -886,14 +886,18 @@ fn owner_main(
     // free-running 20 ms tick, so an idle watched Run costs no wakeups at all,
     // which is the whole point of replacing the timed `waitid` sweep with SIGCHLD
     // readiness.
-    let mut owner_woken = true;
+    let mut readiness = PollReadiness {
+        owner_woken: true,
+        ..PollReadiness::default()
+    };
     let mut fair_start = 0_usize;
 
     // Entries and admitted cleanup jobs stay outside the unwind scope. A
     // failed derived operation must not drop a child or its PTY authority.
     let result = crate::diagnostics::catch_native_unwind(AssertUnwindSafe(|| {
         loop {
-            if owner_woken {
+            let lifecycle_due = readiness.lifecycle_due();
+            if lifecycle_due {
                 if drain_commands(commands, &mut entries, diagnostics, &mut wake_reader) {
                     detach_active_workers(&mut active);
                     drain_completions(
@@ -936,6 +940,14 @@ fn owner_main(
                 &mut next_job_id,
                 resources,
             );
+            // An already visible owner wake goes before the same poll's PTY
+            // batch. Registrations append or fence entries without shifting
+            // their indices, so the sampled readiness still applies here.
+            read_ready_outputs(&mut entries, &readiness.entries, resources, &mut fair_start);
+            if !lifecycle_due && readiness.lifecycle_due() {
+                readiness.entries.clear();
+                continue;
+            }
             queue_ready_terminals(&mut entries, &mut queued, |reader| {
                 let mut readiness = [PollFd::new(reader, PollFlags::IN)];
                 poll(&mut readiness, Some(&Timespec::default()))
@@ -975,15 +987,14 @@ fn owner_main(
                     run.native_entry_retired();
                 }
             }
-            owner_woken = match poll_and_read_outputs(
+            readiness = match poll_outputs(
                 &mut entries,
                 &mut wake_reader,
                 signal_driven,
                 diagnostics,
                 resources,
-                &mut fair_start,
             ) {
-                Ok(woken) => woken,
+                Ok(readiness) => readiness,
                 Err(reason) => return reason,
             };
         }
@@ -1753,18 +1764,33 @@ fn poll_deadline(entries: &[NativeEntry], signal_driven: &AtomicBool) -> Option<
     }
 }
 
+#[derive(Default)]
+struct PollReadiness {
+    entries: Vec<(bool, bool)>,
+    owner_woken: bool,
+    deadline: Option<Instant>,
+}
+
+impl PollReadiness {
+    fn lifecycle_due(&self) -> bool {
+        self.owner_woken
+            || self
+                .deadline
+                .is_some_and(|deadline| Instant::now() >= deadline)
+    }
+}
+
 #[allow(
     clippy::too_many_lines,
-    reason = "one poll turn keeps fd borrowing, pressure admission and read ownership ordered"
+    reason = "one poll turn keeps pressure admission and borrowed descriptors ordered"
 )]
-fn poll_and_read_outputs(
+fn poll_outputs(
     entries: &mut [NativeEntry],
     wake_reader: &mut UnixStream,
     signal_driven: &AtomicBool,
     diagnostics: &OwnerDiagnostics,
     resources: crate::ResourceLimits,
-    fair_start: &mut usize,
-) -> Result<bool, NativeServiceFailure> {
+) -> Result<PollReadiness, NativeServiceFailure> {
     let mut input_files = Vec::new();
     for (index, entry) in entries.iter_mut().enumerate() {
         entry
@@ -1887,7 +1913,20 @@ fn poll_and_read_outputs(
             }
         }
     }
-    let count = entries.len();
+    Ok(PollReadiness {
+        entries: ready,
+        owner_woken,
+        deadline,
+    })
+}
+
+fn read_ready_outputs(
+    entries: &mut [NativeEntry],
+    ready: &[(bool, bool)],
+    resources: crate::ResourceLimits,
+    fair_start: &mut usize,
+) {
+    let count = ready.len();
     let start = if count == 0 { 0 } else { *fair_start % count };
     for offset in 0..count {
         let index = (start + offset) % count;
@@ -1899,7 +1938,7 @@ fn poll_and_read_outputs(
                 .control
                 .progress_input(resources.input_turn_commands, resources.input_turn_bytes);
         }
-        if !output_ready {
+        if !output_ready || entries[index].output.is_none() {
             continue;
         }
         let Some(run) = entries[index].run.upgrade() else {
@@ -1964,8 +2003,6 @@ fn poll_and_read_outputs(
     if count > 0 {
         *fair_start = (start + 1) % count;
     }
-    // A ready PTY can win poll even when a Stop deadline is already due.
-    Ok(owner_woken || deadline.is_some_and(|deadline| Instant::now() >= deadline))
 }
 
 fn detach_active_workers(active: &mut HashMap<u64, thread::JoinHandle<()>>) {
@@ -4404,23 +4441,29 @@ mod tests {
             reply,
             deadline: Instant::now(),
         });
-        let due = super::poll_and_read_outputs(
+        let ready = super::poll_outputs(
             &mut entries,
             &mut wake_reader,
             &super::AtomicBool::new(true),
             &super::OwnerDiagnostics::default(),
             crate::ResourceLimits::DEFAULT,
-            &mut 0,
         )
         .unwrap();
+        assert!(
+            ready.lifecycle_due(),
+            "PTY readiness must expose an elapsed Stop deadline before reading"
+        );
+        assert_eq!(run.info().latest_output_bytes, 0);
+        super::read_ready_outputs(
+            &mut entries,
+            &ready.entries,
+            crate::ResourceLimits::DEFAULT,
+            &mut 0,
+        );
         assert_eq!(run.info().pid, child.child().process_id());
         assert_eq!(
             ctxmux_client::replay_bytes(&run.lock_owner(&run.output).replay(0).chunks),
             b"READY"
-        );
-        assert!(
-            due,
-            "PTY readiness must not consume an elapsed Stop deadline"
         );
     }
 
@@ -4495,15 +4538,20 @@ mod tests {
         );
         assert!(entries[0].output.is_some());
         let (_wake, mut wake_reader) = super::OwnerWake::pair().unwrap();
-        super::poll_and_read_outputs(
+        let ready = super::poll_outputs(
             &mut entries,
             &mut wake_reader,
             &super::AtomicBool::new(true),
             &super::OwnerDiagnostics::default(),
             crate::ResourceLimits::DEFAULT,
-            &mut 0,
         )
         .unwrap();
+        super::read_ready_outputs(
+            &mut entries,
+            &ready.entries,
+            crate::ResourceLimits::DEFAULT,
+            &mut 0,
+        );
         let replay = run.lock_owner(&run.output).replay(0);
         assert_eq!(ctxmux_client::replay_bytes(&replay.chunks), b"FINAL");
         assert!(!replay.truncated);
