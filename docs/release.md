@@ -111,6 +111,39 @@ The manifest qualifies only its recorded `darwin` or `linux` platform,
 architecture, Rust target, and Unix-socket transport. It is not a universal or
 cross-compiled bundle, installer, compatibility layer, or remote backend.
 
+## Cold replacement across state formats
+
+A consumer qualifies three independent boundaries before replacing a persistent
+Runtime: the client protocol, the live handoff format, and the state directory
+format. A matching client protocol only proves wire compatibility. The public
+[lifetime contract](protocol.md#lifetime-and-persistent-mode) defines what cold
+startup and planned live handoff each preserve.
+
+Use three separate qualification cases for a change from schema 6 to schema 12:
+
+1. Start and cold-reopen each version with its own state directory. Record the
+   executable hashes, persistent Runtime UUID, Run IDs, dispositions, retained
+   byte ranges and raw replay hashes. A cold restart creates a new daemon
+   instance. A formerly running record is interrupted and has no live PID.
+2. Convert a sealed, fully stopped schema-6 copy into a separate, previously
+   absent destination. Verify the source seal, preserve Runtime and Run IDs,
+   creation and retirement facts, retained ranges and original bytes, and sync
+   the new state before publishing it. Keep the original intact. Before the
+   destination serves unrelated work, verify these facts through the selected
+   daemon and public CLI, and show that a fresh Run still works. Verify refusal
+   for pre-existing destinations, invalid inputs and cross-format hot handoff.
+3. Qualify the real consumer against the converted copy independently on each
+   target platform. Preserve the client's Session identity and Provider resume
+   reference in its own store, and verify normal recovery from that store. An
+   offline conversion witness qualifies only its recorded inputs and platform.
+
+Retain the outgoing artifacts with the original state as the recovery pair.
+Before cutover, a failed verification leaves the original pair eligible to
+restart. After the new state accepts work, recovering the old pair also requires
+accounting for the new work and any uncertain inputs. The current artifact
+command ships the daemon, CLI and SDK. A separately released, qualified converter
+and a consumer cutover plan are required for any supported state migration.
+
 ## Required hosted CI evidence
 
 The latest published required run available during the audit is
