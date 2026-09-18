@@ -236,17 +236,18 @@ Closing a client socket only removes that attachment. It does not stop the Run.
   exceeded the cap. A caller that needs a Run's spec, lineage, or capabilities
   reads its full `RunInfo` with `status`.
 - `status`: return current metadata for one Run.
-- `remove`: reclaim one already-terminal, unpinned Run so its retained record
-  metadata and physical resource ownership is released, replying `removed { id }`. This never
-  forces teardown: a running Run is refused `invalid_run_state`; an attached,
+- `remove`: withdraw one already-terminal, unpinned Run, replying
+  `removed { id }`. A running Run is refused `invalid_run_state`. An attached,
   pinned, still-collecting, or not-yet-quiescent Run is refused
-  `backend_unavailable`; and an unknown or already-removed id returns
-  `run_not_found`, so a retry is idempotent. Removal goes through the same exact
-  candidate detach, closed-descriptor quiescence, and — in persistent mode — the
-  same bounded spill-disabled durable delete that admission-triggered exact
-  replacement uses, then omits the Run from `list` and returns `run_not_found`
-  from later `status`, `attach`, control, and fresh `fork`; the freed slot admits
-  a brand-new Run and the removed operation key is unbound for ordinary election.
+  `backend_unavailable`. An unknown or already-removed id returns
+  `run_not_found`. Removal checks the exact candidate and descriptor
+  quiescence. In persistent mode the same bounded, spill-disabled SQLite commit
+  used by admission-triggered exact replacement withdraws the Run and unbinds
+  its replay owner. The Run leaves `list`, later requests for that id return
+  `run_not_found`, its slot becomes available, and its creation key can elect a
+  new Run. Detached replay coordinates are reclaimed in bounded background
+  commits that resume after restart. Physical replay files are reclaimed by
+  generation compaction under the existing storage limits.
 - `input`: write raw bytes to a live Run's PTY.
 - `recoverable_input`: write one non-empty caller-keyed native Input at an
   expected applied-input cursor, or recover its retained exact applied range
@@ -487,7 +488,7 @@ explicit retirement, atomically committing application_id `0x43585231` (ASCII
 CXR1), the exact `creation_retirements` table/BINARY unique index and first fence.
 Zero marker with no domain objects is unconfigured. An enabled marker with
 missing, changed or invalid domain objects is corruption; it is never rebuilt.
-Core schema-6 rows and their read paths are unchanged. This is native creation
+Core Run and replay rows and their read paths are unchanged. This is native creation
 of a new domain, not migration, dual storage, downgrade compatibility or repair
 of an old store. Images that do not understand the configured domain are not
 qualified replacement targets. The existing upgrade preflight remains intact.
@@ -1142,7 +1143,7 @@ write, while later attachment commands receive an explicit retryable
 setup failure, or all-owner preflight failure restores normal admission. After
 extraction, ownership has been relinquished to the pending exec and a handoff
 or ownership error is fail-stop; recoverable publication conditions are described
-below. The schema-v10 handoff manifest carries the complete established
+below. The schema-v18 handoff manifest carries the complete established
 resource policy, live owners and retained terminal Input receipts. It and every
 carried descriptor are validated, and serialized manifest/control funding is
 preflighted before extraction. Input payload and complete diagnostics use the
@@ -1164,12 +1165,10 @@ handoff/descriptor ownership, which remains fail-stop. Attachments reconnect
 across exec; ordinary listener republish does not break their accepted streams.
 
 The handoff schema declares manifest shape, independently of the public protocol
-generation. A matching `ctxmux.daemon-handoff.v10` in the selected target's
-`--version` is necessary for preflight; it does not qualify a cross-generation
-upgrade. Generation-21 clients must reconnect using generation-22 clients after
-an upgrade to this image. The complete selected-source live upgrade qualification
-must precede applying that transition to a user Runtime; memory-only `SIGHUP`
-still performs no upgrade.
+generation. Preflight requires the selected target's `--version` to declare
+`ctxmux.daemon-handoff.v18`. Applying an upgrade to a user Runtime requires
+live qualification for both exact images. Memory-only `SIGHUP` performs no
+upgrade.
 
 A valid store at its configured main-database page ceiling follows the
 [persistence owner contract](architecture.md#persistent-state-and-database-capacity)
@@ -1290,7 +1289,7 @@ The effective per-Run and shared raw budgets, database/WAL policy and VT limits
 come from the current owner's policy, including handoff-preserved values.
 Database policy is the serving connection's effective SQLite page ceiling, not
 sampled occupancy. Default disk quotas are omitted or `null`; explicit positive
-quotas remain supported by daemon/SDK activation and private schema-v10 handoff.
+quotas remain supported by daemon/SDK activation and private schema-v18 handoff.
 Default replay numbers are the most recently sampled filesystem-funded allowance,
 not reserved bytes or a configured permanent ceiling. Unfunded or unknown
 filesystem observation can yield zero new-write allowance without asserting zero
@@ -1314,8 +1313,8 @@ same-owner `0600` database/WAL/SHM/lock/replay files, and a process-lifetime
 exclusive state lock. Exact schema version, SQLite integrity, typed JSON, a
 required native `RunSpec` satisfying the live-start semantic rules, lifecycle,
 lineage, cursor, contiguous chunk and byte-accounting invariants are
-validated against the schema-6 format envelope before the socket is published.
-Schema 6 stores the Runtime UUID and active replay generation in `runtime_meta`;
+validated against the schema-7 format envelope before the socket is published.
+Schema 7 stores the Runtime UUID and active replay generation in `runtime_meta`;
 bounded, restartable startup transactions reconcile prior running rows, preserve
 valid retained history under the configured policy, remove
 orphan replay generations, truncate uncommitted tails, and finish
@@ -1510,16 +1509,14 @@ unrelated panic-hook behavior remains unchanged.
 
 ## Pre-stable format fence
 
-This candidate uses SQLite schema 6 and handoff schema 10. Valid schema-5 stores
-are explicitly unsupported, not corrupt. There is no implicit migration or
-fallback. A protocol-18 daemon and protocol-20 client cannot be mixed merely
-because their Run identifiers or executable names match. A deployment needs
+This candidate uses SQLite schema 7 and handoff schema 18. A deployment needs
 one exact source/binary/SDK contract and its declared recovery evidence.
 
 An existing store's format is validated before querying current-format columns
-or opening a current replay generation. An older store without `replay_file`
-therefore reports `UnsupportedSchema`, preserves its database bytes, and does
-not publish a socket. This refusal does not migrate state or restore service.
+or opening a current replay generation. An earlier schema reports
+`UnsupportedSchema`. The daemon preserves the original database and WAL bytes
+and refuses to publish the socket. Moving an existing store to this format
+requires an explicit decision and a separately proven migration.
 
 ## Read-only foreground observation
 

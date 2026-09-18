@@ -369,7 +369,7 @@ output owner.
    relinquished.
 4. Extraction is the point of no return. The old native owner stops its reader,
    relinquishes exactly one child/control owner per Run, flushes the durable
-   output barrier, writes the schema-v10 manifest, clears close-on-exec only on
+   output barrier, writes the schema-v18 manifest, clears close-on-exec only on
    the manifest, listener, state lock, and PTY masters, then calls `execve`.
 5. The incoming image reuses the Runtime ID, daemon instance, listener and state
    lock, reconciles only non-handed-off running rows, re-adopts the live masters
@@ -868,7 +868,7 @@ the audit reader registers. The serving loop waits for the worker's actual
 before/after-extraction result before the original publication owner may repair
 the endpoint. It never replaces an already prepared listener or uses runtime
 shutdown to cancel an optional upgrade; accepted streams and durable service
-remain owned by the original Runtime. The required schema-v10
+remain owned by the original Runtime. The required schema-v18
 manifest carries both the descriptor and original pathname device/inode. An
 incoming image cannot adopt guard authority from a foreign pathname, even if
 that listener belongs to the same PID. A missing name is republished while the
@@ -913,7 +913,7 @@ history Gap nor invalidates an intact live terminal model that has consumed
 every ordered PTY byte. Actual
 source discontinuity still discards that model; a missing model is not rebuilt
 from a later screen or guessed state. Startup performs journal
-recovery and exact schema/application validation against the schema-6 format
+recovery and exact schema/application validation against the schema-7 format
 envelope, then uses bounded, restartable page-admitted transactions to
 reconcile old running rows, preserve valid retained history under the configured policy, and finally
 finish serving-epoch publication. Only after operational revalidation can the daemon
@@ -936,8 +936,9 @@ binding and separate Native output owner, including its retry state.
 Cold recovery checks every Run and the complete physical replay geometry once.
 After normalization it rechecks all Run semantics, logical replay windows,
 file bounds and operational invariants. Normalization changes lifecycle fields
-and the epoch; a page-pressure retry can remove complete confirmed prefix
-extents, but cannot move or extend surviving coordinates. That preserves the
+and the epoch. A page-pressure retry reclaims detached replay first and can
+remove complete confirmed prefix extents under the existing retention policy.
+It cannot move or extend surviving coordinates. That preserves the
 first non-overlap proof without a second global extent sort. The final check
 holds a SQLite writer exclusion and rejects an intervening external commit
 using the original connection's data version. This proof is local to startup,
@@ -950,6 +951,17 @@ Each turn resamples funding, retires only a funded prefix when necessary, and
 copies at most the existing maintenance work unit. Valid mixed generations
 remain readable before compaction finishes; readiness does not depend on that
 optional work.
+
+Persistent Remove and admission-triggered exact replacement withdraw the Run,
+its creation key, and its retained replay binding in a single page-admitted
+SQLite commit. The published binding changes atomically. An unclassified
+commit retains the exact mutation fence until the original connection proves
+the outcome. The detached replay owner remains recorded until bounded
+background transactions reclaim its coordinates. That durable record makes
+reclamation restartable. Detached extents remain part of physical storage
+accounting until reclaimed. Generation compaction drops their coordinates
+without copying their payload and continues to protect retained Run bytes.
+The same WAL and filesystem admission rules fund each reclamation turn.
 
 Producer chunk and transaction boundaries are not durable index boundaries.
 Within the existing 64 KiB packing target, a committed extent can extend only
@@ -1167,7 +1179,7 @@ Only an explicit retirement initializes this domain. The original actor's
 page-admitted transaction commits its application_id activation marker, exact
 table/index and first key together. Startup accepts precisely the unconfigured
 (zero marker and absent domain objects) or validated configured state. Enabled
-but missing data is never treated as unconfigured. No existing schema-6 row is
+but missing data is never treated as unconfigured. No existing core Run or replay row is
 rewritten, converted, read through an alternative path or discarded; there is
 no downgrade promise. The public protocol owns exact requests, results and
 marker value. Existing healthy-exec preflight is unchanged and must recognize
