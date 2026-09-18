@@ -1065,6 +1065,10 @@ impl NativeControlOwner {
                 debug_assert_eq!(offset, 0, "cursor checks precede every physical attempt");
                 let command = state.input_queue.pop_front().unwrap();
                 release_input_capacity(&mut state, data.len());
+                if state.input_queue.is_empty() {
+                    state.input_scheduled = false;
+                    state.input_blocked = false;
+                }
                 if let InputReply::Recoverable { key, .. } = &command.reply {
                     remove_input_operation(&mut state, key);
                 }
