@@ -4337,6 +4337,7 @@ mod tests {
     fn capture_actual_registration(
         owner: &NativeRunOwner,
         commands: &mpsc::SyncSender<super::OwnerCommand>,
+        script: &str,
     ) -> (Arc<Run>, super::NativeRunRegistration) {
         // Capture an actual spawn registration at the producer's accepted-send
         // boundary, while its real owner thread and channel remain alive.
@@ -4349,11 +4350,7 @@ mod tests {
             };
             *commands = capture;
         }
-        let late = spawn_actual_service_run(
-            owner,
-            "stty raw -echo; printf READY; exec /bin/cat",
-            NativeWaitFailure::default(),
-        );
+        let late = spawn_actual_service_run(owner, script, NativeWaitFailure::default());
         let super::OwnerCommand::Register(registration) = registrations.recv().unwrap() else {
             panic!("real registration")
         };
@@ -4374,7 +4371,11 @@ mod tests {
     fn ready_pty_keeps_an_elapsed_stop_deadline_due() {
         let owner = NativeRunOwner::default();
         let commands = borrow_owner_commands(&owner);
-        let (run, mut registration) = capture_actual_registration(&owner, &commands);
+        let (run, mut registration) = capture_actual_registration(
+            &owner,
+            &commands,
+            "stty raw -echo; printf READY; exec /bin/cat",
+        );
         drop(commands);
         // Keep the actual child in a reaping guard while this test owns its PTY.
         let child = registration
@@ -4423,6 +4424,91 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn interrupted_terminal_probe_keeps_final_bytes_and_neighbor() {
+        let owner = NativeRunOwner::default();
+        let neighbor = spawn_actual_service_run(
+            &owner,
+            "stty raw -echo; printf READY; IFS= read -r line; printf '%s' \"$line\"",
+            NativeWaitFailure::default(),
+        );
+        let neighbor_pid = neighbor.info().pid;
+        let commands = borrow_owner_commands(&owner);
+        let (run, mut registration) = capture_actual_registration(
+            &owner,
+            &commands,
+            "stty raw -echo; printf FINAL; exec /bin/cat",
+        );
+        // Drive the cutoff directly while the original child owns the PTY.
+        // Some platforms wait for unread terminal bytes during child exit.
+        let child = registration
+            .child
+            .replace(crate::PendingChild::new(Box::new(WatchingChild)))
+            .unwrap();
+        assert_eq!(child.child().process_id(), run.info().pid);
+        let mut entries = [registration.into_entry()];
+        let mut cleanup_reader = entries[0]
+            .output
+            .as_ref()
+            .unwrap()
+            .reader
+            .try_clone()
+            .unwrap();
+        let mut readiness = [super::PollFd::new(&cleanup_reader, super::PollFlags::IN)];
+        let timeout = super::Timespec::try_from(Duration::from_secs(2)).unwrap();
+        assert_eq!(super::poll(&mut readiness, Some(&timeout)).unwrap(), 1);
+        assert!(readiness[0].revents().contains(super::PollFlags::IN));
+        entries[0].lifecycle = super::Lifecycle::Done;
+        entries[0].terminal = Some(super::PendingTerminal {
+            state: crate::exit_state(&portable_pty::ExitStatus::with_exit_code(0)),
+            deadline: Instant::now(),
+        });
+        let mut queued = super::VecDeque::new();
+        super::queue_ready_terminals(&mut entries, &mut queued, |_| Err(super::Errno::INTR));
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while neighbor.info().latest_output_bytes < 5 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            neighbor.input(b"neighbor\n".to_vec()).await.unwrap();
+            while neighbor.info().state.is_running() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("healthy neighbor answers through the original owner");
+        assert_eq!(neighbor.info().pid, neighbor_pid);
+        let neighbor_replay = neighbor.lock_owner(&neighbor.output).replay(0);
+        assert_eq!(
+            ctxmux_client::replay_bytes(&neighbor_replay.chunks),
+            b"READYneighbor"
+        );
+
+        if entries[0].output.is_none() {
+            // Drain only to release the actual child on a failing assertion.
+            use std::io::Read as _;
+            let _ = cleanup_reader.read(&mut [0_u8; 5]);
+        }
+        assert!(
+            queued.is_empty(),
+            "an interrupted probe cannot finalize the Run"
+        );
+        assert!(entries[0].output.is_some());
+        let (_wake, mut wake_reader) = super::OwnerWake::pair().unwrap();
+        super::poll_and_read_outputs(
+            &mut entries,
+            &mut wake_reader,
+            &super::AtomicBool::new(true),
+            &super::OwnerDiagnostics::default(),
+            crate::ResourceLimits::DEFAULT,
+            &mut 0,
+        )
+        .unwrap();
+        let replay = run.lock_owner(&run.output).replay(0);
+        assert_eq!(ctxmux_client::replay_bytes(&replay.chunks), b"FINAL");
+        assert!(!replay.truncated);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn accepted_late_registration_is_fenced_before_producer_release() {
         use ctxmux_protocol::{NativeOwnerStatus, NativeServiceFailure};
         let owner = NativeRunOwner::default();
@@ -4432,7 +4518,11 @@ mod tests {
             NativeWaitFailure::default(),
         );
         let commands = borrow_owner_commands(&owner);
-        let (late, registration) = capture_actual_registration(&owner, &commands);
+        let (late, registration) = capture_actual_registration(
+            &owner,
+            &commands,
+            "stty raw -echo; printf READY; exec /bin/cat",
+        );
         commands.send(super::OwnerCommand::UnwindForTest).unwrap();
         owner.owner_wake().wake();
         tokio::time::timeout(Duration::from_secs(2), async {
