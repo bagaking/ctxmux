@@ -6,7 +6,7 @@ tmux multiplexes terminals. ctxmux multiplexes **Runs**—local processes that
 keep running after you close the client.
 
 You can use it by itself. The daemon and CLI are enough. No Node, no SDK, and
-no editor. Unix only. `ctxmux` starts `ctxmuxd` when nothing is listening.
+no editor. Pre-alpha, Unix only. `ctxmux` starts `ctxmuxd` when nothing is listening.
 
 ## Standalone quick start
 
@@ -24,6 +24,8 @@ Scripts can use `start --json` or `fork --json` to receive the Run or the origin
 typed failure, including available creation and storage facts. A failed database
 transaction can follow a physical launch; follow the
 [creation receipt contract](docs/protocol.md#retry-safe-run-creation) before retrying.
+To permanently fence an uncertain creation key, use the separate
+[creation retirement procedure](docs/protocol.md#exact-persistent-creation-retirement).
 
 Other commands:
 
@@ -60,15 +62,14 @@ Run is reported as interrupted. In persistent mode, an intentional `SIGHUP`
 instead performs an exec-in-place upgrade: the daemon PID, listener, child PID,
 PTY control, ordered output cursor, and recoverable-Input retry truth continue
 in the incoming image. Existing attachment connections close and reconnect
-from their last observed output cursor.
+from their last observed output cursor. For an older state-directory format,
+check the [format fence](docs/protocol.md#pre-stable-format-fence). Qualify
+offline conversion on a copy before changing a deployment.
 
 ## Configuration: choose persistence, then use the defaults
 
-**Ordinary use requires no resource tuning.** The CLI chooses its socket and
-activates a memory-only daemon. Choose `--state-dir` when you need historical
-Run identity and committed output after a cold restart; choose `--socket` only
-when selecting a different Runtime. Persistence does not preserve live process
-control across a crash or host reboot.
+The CLI activates a memory-only daemon by default. Ordinary use requires no
+resource tuning.
 
 | Choice                 | Default                                                              | When to change it                                                                                                                                             |
 | ---------------------- | -------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -139,7 +140,9 @@ const run = await client.start(defineRun("sh"), createOperationKey());
 const attachment = await client.attach(run.id);
 ```
 
-See [`packages/sdk/README.md`](packages/sdk/README.md).
+After an output gap, reattach from the last observed byte cursor to recover
+the retained range. A discontinuity in non-output events ends that
+attachment. See the [SDK guide](packages/sdk/README.md).
 
 ### Fence dispatch to one Runtime
 
@@ -189,32 +192,9 @@ when the daemon runs with `--state-dir`. Details live in
 
 ## Docs
 
-- [Vision](docs/vision.md)
-- [Architecture](docs/architecture.md)
-- [Local protocol](docs/protocol.md)
-- [Roadmap](docs/roadmap.md)
+- [Product vision](docs/vision.md) explains which work belongs in ctxmux.
+- [Architecture](docs/architecture.md) defines owners and recovery guarantees.
+- [Local protocol](docs/protocol.md) specifies client operations and wire behavior.
+- [Roadmap](docs/roadmap.md) lists milestones and their acceptance criteria.
+- [Benchmark standard](docs/benchmark-standard.md#public-terminal-probe-and-desktop-echo) distinguishes shared capture, independent probes, and desktop echo.
 - [Contributing](CONTRIBUTING.md)
-
-## Status
-
-Pre-alpha. The daemon owns a real native PTY Run. The CLI and SDK are both
-clients of that Run. Interactive attach reconstructs the current screen;
-the versioned protocol carries raw PTY bytes as strict padded base64 on
-the JSON wire and exposes decoded `Uint8Array` chunks to SDK callers. A
-raw-output `Gap` can be recovered by reattaching from the caller's last observed byte cursor; a
-non-output observation discontinuity ends that attachment because byte replay
-cannot restore the missing semantics. Persistent mode recovers committed
-history after cold restart, retains accepted write debt under storage pressure
-while preserving reads and healthy controls, and preserves live PTY control across a planned
-exec-in-place `SIGHUP` upgrade. Crash-time adoption and host-reboot process
-continuity remain unsupported.
-
-To permanently retire an uncertain creation key in its original persistent
-Runtime, use `ctxmux --socket <path> creation-retire <key>`. A retained result
-returns the original Run without stopping it; a retired result seals the key
-against future Start/Fork. After a lost response, use the separate read-only
-`creation-retirement <key>` command. Neither command activates a daemon. The
-optional SDK methods are `retireCreation(key)` and
-`observeCreationRetirement(key)`; memory-only endpoints report unsupported.
-See [the exact retirement contract](docs/protocol.md#exact-persistent-creation-retirement)
-for uncertainty, permanent storage cost and format activation.
