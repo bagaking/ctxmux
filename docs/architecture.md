@@ -330,6 +330,11 @@ The key paths converge in the daemon rather than duplicating runtime logic in ea
 5. Clean detach returns `Detached`; abrupt socket closure drops the attachment guard. Both leave the Run in `RunManager`.
 6. A later attachment resumes from its last observed byte cursor or detects that retained output was evicted.
 
+The Run owns the live event cursor. Its journal funds, retires and appends
+within one publication. The cursor is stamped from the retirement outcome
+before the new event becomes visible to readers. Raw replay stays with the
+output owner.
+
 ### Planned exec-in-place upgrade
 
 1. Persistent-mode `SIGHUP` creates an owner-only, immediately unlinked handoff
