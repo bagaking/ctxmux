@@ -165,6 +165,119 @@ fn unknown_output_cold_reader() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn public_unknown_remove_resolves_the_original_binding() {
+    use ctxmux_protocol::{StorageFailureStage, StorageTransactionOutcome};
+
+    for committed in [false, true] {
+        let state = tempfile::tempdir().unwrap();
+        let (persistence, recovered) = Persistence::open(state.path().join("state")).unwrap();
+        let server = InProcessServer::start(Arc::new(RunManager::persistent(
+            persistence.clone(),
+            recovered,
+        )));
+        let key = CreateOperationKey::new("remove-settlement").unwrap();
+        let request = echo_spec("A");
+        let first = server
+            .client
+            .start_with_operation_key(request.clone(), key.clone())
+            .await
+            .unwrap();
+        let second = server.client.start(echo_spec("B")).await.unwrap();
+        wait_durable(&server.client, first.id, 8).await;
+        wait_durable(&server.client, second.id, 8).await;
+        server.client.stop_once(first.id).await.unwrap();
+        wait_for_exit(&server.client, first.id).await;
+        assert!(!process_exists(first.pid.unwrap()));
+
+        persistence.hold_maintenance_commit_probe_for_test(committed);
+        let ClientError::Protocol {
+            code: ErrorCode::Persistence,
+            storage_failure: Some(failure),
+            ..
+        } = server.client.remove(first.id).await.unwrap_err()
+        else {
+            panic!("the original Remove must expose its unresolved transaction");
+        };
+        assert_eq!(failure.stage, Some(StorageFailureStage::Maintenance));
+        assert_eq!(
+            failure.transaction_outcome,
+            StorageTransactionOutcome::Unknown
+        );
+        assert!(matches!(
+            server.client.observe_creation(key.clone()).await,
+            Err(ClientError::Protocol {
+                code: ErrorCode::BackendUnavailable,
+                ..
+            })
+        ));
+        let range = server
+            .client
+            .input(second.id, b"h".to_vec())
+            .await
+            .unwrap()
+            .receipt
+            .range;
+        assert_eq!(range.end_byte - range.start_byte, 1);
+        expect_original_raw(&server.client, &second, b"B:READY\nB:h\n").await;
+        persistence.release_maintenance_commit_probe_for_test();
+        wait_durable(&server.client, second.id, 12).await;
+        let (_, observation) = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match server.client.observe_creation(key.clone()).await {
+                    Err(ClientError::Protocol {
+                        code: ErrorCode::BackendUnavailable,
+                        ..
+                    }) => {}
+                    result => break result.unwrap(),
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the original transaction witness must release the removal fence");
+        if committed {
+            assert!(matches!(
+                observation,
+                ctxmux_protocol::CreationObservation::NotRetained { .. }
+            ));
+            assert!(matches!(
+                server.client.status(first.id).await,
+                Err(ClientError::Protocol {
+                    code: ErrorCode::RunNotFound,
+                    ..
+                })
+            ));
+        } else {
+            let ctxmux_protocol::CreationObservation::Retained { run, .. } = observation else {
+                panic!("an old outcome restores the original key");
+            };
+            assert_eq!(run.id, first.id);
+            assert_eq!(run.pid, first.pid);
+            expect_original_raw(&server.client, &first, b"A:READY\n").await;
+        }
+        let elected = server
+            .client
+            .start_with_operation_key(request, key)
+            .await
+            .unwrap();
+        assert_eq!(elected.id != first.id, committed);
+        for run in [&elected, &second] {
+            if server
+                .client
+                .status(run.id)
+                .await
+                .unwrap()
+                .state
+                .is_running()
+            {
+                server.client.stop_once(run.id).await.unwrap();
+            }
+        }
+        server.abort_and_wait().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn public_unknown_finalize_preserves_physical_stop_and_healthy_control() {
     for committed in [false, true] {
         let state = tempfile::tempdir().unwrap();
@@ -304,6 +417,75 @@ fn live_namespace_contender() {
         ),
         "another daemon must not acquire a live Runtime whose writer has stopped"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn actor_loss_after_remove_commit_keeps_the_exact_fence_until_cold_recovery() {
+    use crate::persistence::ActorLossPoint;
+    use ctxmux_protocol::{StorageFailureStage, StorageTransactionOutcome};
+
+    let state = tempfile::tempdir().unwrap();
+    let path = state.path().join("state");
+    let (persistence, recovered) = Persistence::open(&path).unwrap();
+    let server = InProcessServer::start(Arc::new(RunManager::persistent(
+        persistence.clone(),
+        recovered,
+    )));
+    let runtime = persistence.runtime_id();
+    let key = CreateOperationKey::new("remove-lost-reply").unwrap();
+    let first = server
+        .client
+        .start_with_operation_key(echo_spec("A"), key.clone())
+        .await
+        .unwrap();
+    let second = server.client.start(echo_spec("B")).await.unwrap();
+    wait_durable(&server.client, first.id, 8).await;
+    wait_durable(&server.client, second.id, 8).await;
+    server.client.stop_once(first.id).await.unwrap();
+    wait_for_exit(&server.client, first.id).await;
+
+    persistence.lose_actor_at_for_test(ActorLossPoint::AfterRemoveCommit);
+    let ClientError::Protocol {
+        code: ErrorCode::Persistence,
+        storage_failure: Some(failure),
+        ..
+    } = server.client.remove(first.id).await.unwrap_err()
+    else {
+        panic!("lost reply after admitted Remove must expose Unknown");
+    };
+    assert_eq!(failure.stage, Some(StorageFailureStage::Maintenance));
+    assert_eq!(
+        failure.transaction_outcome,
+        StorageTransactionOutcome::Unknown
+    );
+    assert!(matches!(
+        server.client.observe_creation(key).await,
+        Err(ClientError::Protocol {
+            code: ErrorCode::BackendUnavailable,
+            ..
+        })
+    ));
+    let range = server
+        .client
+        .input(second.id, b"h".to_vec())
+        .await
+        .unwrap()
+        .receipt
+        .range;
+    assert_eq!(range.end_byte - range.start_byte, 1);
+    expect_original_raw(&server.client, &second, b"B:READY\nB:h\n").await;
+    server.client.stop_once(second.id).await.unwrap();
+    assert!(!process_exists(second.pid.unwrap()));
+    server.abort_and_wait().await;
+    drop(persistence);
+
+    let (owner, recovered) = Persistence::open(path).unwrap();
+    assert_eq!(owner.runtime_id(), runtime);
+    assert_eq!(recovered.len(), 1);
+    assert_eq!(recovered[0].info.id, second.id);
+    // The neighbor's accepted output survives actor loss in the same-boot
+    // publication journal, including bytes beyond the old SQLite prefix.
+    assert_eq!(replay_bytes(&recovered[0].replay.chunks), b"B:READY\nB:h\n");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

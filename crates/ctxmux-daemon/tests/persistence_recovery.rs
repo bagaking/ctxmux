@@ -659,6 +659,80 @@ async fn retained_history_does_not_block_public_start_finalize_or_restart() {
     assert_eq!(replay_bytes(&saved.replay.chunks), b"readycontinued");
 }
 
+#[tokio::test]
+async fn persistent_remove_withdraws_key_and_preserves_original_neighbor() {
+    let temp = TempDir::new().unwrap();
+    let state_dir = temp.path().join("state");
+    let socket = temp.path().join("ctxmux.sock");
+    let mut daemon = Daemon::start(socket.clone(), &state_dir).await;
+    let client = daemon.client();
+    let key = CreateOperationKey::new("removed-original").unwrap();
+    let spec = shell_spec("printf retired");
+    let retired = client
+        .start_with_operation_key(spec.clone(), key.clone())
+        .await
+        .unwrap();
+    let retired_terminal = wait_terminal(&client, retired.id).await;
+    assert_eq!(retired_terminal.durable_output_bytes, Some(7));
+
+    let neighbor = client
+        .start(shell_spec(
+            "stty -echo; printf ready; read line; printf '%s' \"$line\"",
+        ))
+        .await
+        .unwrap();
+    let end = Instant::now() + scaled(Duration::from_secs(5));
+    loop {
+        if client
+            .status(neighbor.id)
+            .await
+            .unwrap()
+            .latest_output_bytes
+            == 5
+        {
+            break;
+        }
+        assert!(Instant::now() < end, "original neighbor reached READY");
+        sleep(Duration::from_millis(5)).await;
+    }
+
+    client.remove(retired.id).await.unwrap();
+    assert!(matches!(
+        client.status(retired.id).await,
+        Err(ClientError::Protocol {
+            code: ErrorCode::RunNotFound,
+            ..
+        })
+    ));
+    assert_eq!(client.status(neighbor.id).await.unwrap().pid, neighbor.pid);
+    let continued = client
+        .input(neighbor.id, b"continued\n".to_vec())
+        .await
+        .unwrap();
+    assert_eq!(
+        continued.receipt.range.end_byte - continued.receipt.range.start_byte,
+        10
+    );
+    wait_terminal(&client, neighbor.id).await;
+
+    let replacement = client.start_with_operation_key(spec, key).await.unwrap();
+    assert_ne!(replacement.id, retired.id);
+    wait_terminal(&client, replacement.id).await;
+    daemon.kill_and_wait();
+    let recovered = Daemon::start(socket, &state_dir).await;
+    let observer = recovered.client();
+    assert!(matches!(
+        observer.status(retired.id).await,
+        Err(ClientError::Protocol {
+            code: ErrorCode::RunNotFound,
+            ..
+        })
+    ));
+    let (_view, saved) = observer.attach(neighbor.id, 0).await.unwrap();
+    assert_eq!(replay_bytes(&saved.replay.chunks), b"readycontinued");
+    assert!(observer.status(replacement.id).await.is_ok());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[allow(
     clippy::too_many_lines,
@@ -1493,9 +1567,17 @@ async fn prior_schema_without_replay_column_is_rejected_without_mutating_data() 
     std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
     let database = state_dir.join("state.sqlite3");
     let connection = rusqlite::Connection::open(&database).unwrap();
+    std::fs::set_permissions(&database, std::fs::Permissions::from_mode(0o600)).unwrap();
+    connection
+        .set_db_config(
+            rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+            true,
+        )
+        .unwrap();
     connection
         .execute_batch(
-            "PRAGMA user_version=4;
+            "PRAGMA journal_mode=WAL;
+         PRAGMA user_version=4;
          CREATE TABLE runtime_meta (
              singleton INTEGER PRIMARY KEY,
              schema_version INTEGER NOT NULL,
@@ -1509,8 +1591,9 @@ async fn prior_schema_without_replay_column_is_rejected_without_mutating_data() 
         )
         .unwrap();
     drop(connection);
-    std::fs::set_permissions(&database, std::fs::Permissions::from_mode(0o600)).unwrap();
     let original = std::fs::read(&database).unwrap();
+    let wal = state_dir.join("state.sqlite3-wal");
+    let original_wal = std::fs::read(&wal).unwrap();
     let socket = temp.path().join("ctxmux.sock");
     let output = Command::new(env!("CARGO_BIN_EXE_ctxmuxd"))
         .arg("--socket")
@@ -1522,7 +1605,7 @@ async fn prior_schema_without_replay_column_is_rejected_without_mutating_data() 
     assert!(!output.status.success());
     let error = String::from_utf8(output.stderr).unwrap();
     assert!(
-        error.contains("unsupported ctxmux state schema 4; expected 6"),
+        error.contains("unsupported ctxmux state schema 4; expected 7"),
         "{error}"
     );
     assert!(!error.contains("no such column"), "{error}");
@@ -1535,7 +1618,11 @@ async fn prior_schema_without_replay_column_is_rejected_without_mutating_data() 
         original,
         "refusal must preserve the exact database, including opaque retained bytes"
     );
-    assert!(!state_dir.join("state.sqlite3-wal").exists());
+    assert_eq!(
+        std::fs::read(wal).unwrap(),
+        original_wal,
+        "refusal must preserve the WAL that identifies the saved schema and contains its committed data"
+    );
     assert!(
         std::fs::read_dir(state_dir.join("replay"))
             .unwrap()

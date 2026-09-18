@@ -5237,7 +5237,8 @@ async fn socket_publication_exec_uses_current_listener_and_restores_missing_pare
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "source-bound gate supplies the actually rebuilt original v9 Native binary"]
-async fn socket_publication_v9_refuses_v10_before_extract_with_two_live_runs() {
+async fn socket_publication_original_v9_refuses_selected_format_before_extract_with_two_live_runs()
+{
     let _permit = daemon_spawn_permit().await;
     let baseline =
         std::env::var_os("CTXMUX_PUBLICATION_V9_NATIVE").expect("gate supplies original v9 Native");
@@ -5284,11 +5285,11 @@ async fn socket_publication_v9_refuses_v10_before_extract_with_two_live_runs() {
         .wait_stderr_line(
             "exec target rejected before any live Run was risked",
             5,
-            "real original v9 must refuse actual v10 before extraction",
+            "real original v9 must refuse actual candidate before extraction",
         )
         .await;
     assert!(refusal.contains("writes ctxmux.daemon-handoff.v9"));
-    assert!(refusal.contains("accepts handoff schema ctxmux.daemon-handoff.v10"));
+    assert!(refusal.contains("accepts handoff schema ctxmux.daemon-handoff.v18"));
     assert_eq!(daemon.child.id(), original_pid);
     assert!(daemon.child.try_wait().unwrap().is_none());
     assert_eq!(
