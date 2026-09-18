@@ -11,14 +11,19 @@ no editor. Pre-alpha, Unix only. `ctxmux` starts `ctxmuxd` when nothing is liste
 ## Standalone quick start
 
 ```bash
-cargo build --workspace
+cargo build --locked -p ctxmux -p ctxmux-daemon
 run_id=$(target/debug/ctxmux start -- sh)
 target/debug/ctxmux attach "$run_id"
 ```
 
 Type `Ctrl-b d` to detach and leave the shell running. Reattach with
 `target/debug/ctxmux attach "$run_id"` to see its current screen. Type `exit` in the
-shell to end it.
+shell to end it. Run `target/debug/ctxmux --help` to see the commands.
+
+For byte-exact output, pipe or redirect `attach`. After a gap the CLI reports
+the resume cursor for the Raw bytes it wrote. Reattach to the same socket to
+read the retained suffix. A terminal view instead opens a fresh presentation.
+See the [CLI attach contract](docs/architecture/choices/008-crossterm-interactive-cli.md).
 
 Scripts can use `start --json` or `fork --json` to receive the Run or the original
 typed failure, including available creation and storage facts. A failed database
@@ -49,12 +54,19 @@ target/debug/ctxmux stop \
 Both recovery flags are required together. A successful invocation prints
 `stop=graceful` or `stop=forced` from the daemon-owned complete-session receipt.
 
-To keep historical Run metadata across daemon restart, start the daemon
-yourself with `--state-dir`:
+To keep committed Run history across a daemon restart, start a persistent
+Runtime in one terminal.
 
 ```bash
 target/debug/ctxmuxd --socket target/ctxmux.sock --state-dir target/ctxmux-state
+```
+
+Once the socket exists, select it from a second terminal in the same checkout.
+The Runtime reports `state_dir` in `runtimeIdPersistence`.
+
+```bash
 export CTXMUX_SOCKET=target/ctxmux.sock
+target/debug/ctxmux runtime
 ```
 
 A cold restart or crash does not adopt live PTY control; a previously running
@@ -130,7 +142,9 @@ accepted a prompt. See the [runtime ownership contract](docs/architecture.md#sta
 
 The TypeScript SDK talks to the same daemon over the same protocol as the CLI.
 Use it when a host process should drive Runs; use the CLI when you want to
-operate them yourself.
+operate them yourself. This example uses the explicit socket from the
+persistent Runtime above. To start the daemon from TypeScript, see
+[SDK activation](packages/sdk/README.md#activate-a-local-runtime).
 
 ```ts
 import { CtxmuxClient, createOperationKey, defineRun } from "@ctxmux/sdk";
@@ -140,9 +154,8 @@ const run = await client.start(defineRun("sh"), createOperationKey());
 const attachment = await client.attach(run.id);
 ```
 
-After an output gap, reattach from the last observed byte cursor to recover
-the retained range. A discontinuity in non-output events ends that
-attachment. See the [SDK guide](packages/sdk/README.md).
+After an output gap, an SDK client can reattach from the last observed byte
+cursor to read the retained suffix. See the [SDK guide](packages/sdk/README.md).
 
 ### Fence dispatch to one Runtime
 

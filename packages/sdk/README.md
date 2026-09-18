@@ -5,6 +5,10 @@ on Electron, React, an editor, or the Rust implementation.
 
 ## Connect and start a Run
 
+Use the socket of a running `ctxmuxd`. If you do not already have a Runtime,
+start one with [SDK activation](#activate-a-local-runtime) or the
+[standalone daemon instructions](../../README.md#standalone-quick-start).
+
 ```ts
 import {
   CtxmuxClient,
@@ -27,7 +31,7 @@ const operationKey = createOperationKey(); // retain until disposition is known
 const run = await client.start(
   defineRun("/bin/sh", {
     cwd: process.cwd(),
-    size: { cols: 120, rows: 40 },
+    initialSize: { cols: 120, rows: 40 },
   }),
   operationKey,
 );
@@ -556,10 +560,10 @@ first fences new commands, waits for every pending
 result, sends `Detach`, and resolves only after the daemon acknowledgement.
 
 `attach(id, afterByte)` resumes ordered output after the last observed cumulative byte cursor.
-Inspect `attachment.snapshot.replay.truncated` before assuming the retained
-4 MiB replay contains the complete history. Generation 14 represents cursors as
-JavaScript numbers, so the SDK rejects values above `Number.MAX_SAFE_INTEGER`
-instead of allowing replay positions to round silently.
+Inspect `attachment.snapshot.replay.truncated` and `first_available_byte` to
+know which bytes remain. [The replay contract](../../docs/protocol.md#output-and-reconnect)
+defines the retention window and safe-integer cursor range. The SDK rejects
+values above `Number.MAX_SAFE_INTEGER` before a cursor can round silently.
 
 The daemon sends a metadata-only `attached` header followed by bounded ordered
 replay events. `attach()` reassembles those frames before it resolves, so the

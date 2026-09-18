@@ -9,7 +9,7 @@ The CLI is both a real client and the simplest proof of tmux-like attach and det
 
 ## Decision
 
-When stdin and stdout are terminals, `ctxmux attach` requests the public
+When stdout is a terminal, `ctxmux attach` requests the public
 daemon-owned terminal checkpoint and its ordered original byte/resize tail.
 The CLI restores that seed only when the physical terminal can represent the
 declared source and restore geometry. Otherwise it opens a raw view with an
@@ -19,8 +19,9 @@ and selects between input, resize, and live Run events. `Ctrl-b d` detaches.
 Other `Ctrl-b` combinations are forwarded byte-for-byte. Live output after the
 initial paint remains raw passthrough.
 
-When either stream is not a terminal, or the Run has already exited, attach
-writes retained raw bytes and never reconstructs a screen.
+Attach writes original bytes when stdout is piped or redirected. With a
+terminal on stdout it presents retained terminal state, even for an exited
+Run. Raw input mode requires terminal stdin, terminal stdout, and a live Run.
 
 ## Quality attributes and invariants
 
@@ -50,9 +51,11 @@ restoration cases. The background stdin thread cannot be cancelled cleanly and
 may remain blocked until process exit. Output backpressure blocks the
 interactive loop while stdout is written.
 
-On `Gap`, the CLI tells the user the daemon's latest output byte but does not
-track and print the last successfully displayed byte cursor needed for a
-precise reattach command.
+On `Gap`, the CLI reports the daemon's output head and the cause. With Raw
+stdout it also reports the cursor immediately after the bytes it has flushed,
+and shows how to request the retained suffix from the same Runtime. The
+cursor is an output boundary, not a durability claim for the destination.
+With terminal stdout the recovery action is to open a fresh view.
 On `ObservationDiscontinuity`, it exits nonzero with a distinct diagnostic:
 byte replay cannot reconstruct the missing non-output semantics. The raw-mode
 guard still owns ordinary terminal restoration on that error path.
@@ -103,7 +106,6 @@ patch scope live in `third_party/vt100/CTXMUX-PROVENANCE.json`.
 - Which signals must be handled explicitly to restore terminal state?
 - Should stdin be integrated through async file descriptors on supported Unix systems?
 - What read-only and multi-attacher terminal-ownership modes are required?
-- How does the CLI persist its last observed byte cursor for gap recovery?
 
 ## Repository evidence
 
