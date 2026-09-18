@@ -60,6 +60,13 @@ trap cleanup EXIT
 [[ -x "$ctxmux_cli_bin" ]] || fail "missing executable $ctxmux_cli_bin"
 [[ -x "$ctxmux_daemon_bin" ]] || fail "missing executable $ctxmux_daemon_bin"
 
+ctxmux_cli_help_endpoint="$ctxmux_cli_tmp/help-endpoint"
+touch "$ctxmux_cli_help_endpoint"
+ctxmux_cli_help=$("$ctxmux_cli_bin" --socket "$ctxmux_cli_help_endpoint/ctxmux.sock" --help)
+expect_contains "$ctxmux_cli_help" "Ctrl-b d to detach"
+ctxmux_cli_start_help=$("$ctxmux_cli_bin" --socket "$ctxmux_cli_help_endpoint/ctxmux.sock" start --help)
+expect_contains "$ctxmux_cli_start_help" "<program> [args...]"
+
 "$ctxmux_daemon_bin" --socket "$ctxmux_cli_socket" >"$ctxmux_cli_daemon_log" 2>&1 &
 ctxmux_cli_daemon_pid=$!
 
@@ -220,6 +227,12 @@ expect_contains "$("$ctxmux_daemon_bin" --version)" "protocol $ctxmux_cli_expect
 
 ctxmux_cli_default_list=$(env -u CTXMUX_SOCKET XDG_RUNTIME_DIR="$ctxmux_cli_tmp" "$ctxmux_cli_bin" list)
 expect_contains "$ctxmux_cli_default_list" "$ctxmux_cli_run"
+ctxmux_cli_help_argument=$(
+  "$ctxmux_cli_bin" --socket "$ctxmux_cli_socket" start -- /bin/sh -c 'printf "%s" "$1"' fixture --help
+)
+ctxmux_cli_help_output=$("$ctxmux_cli_bin" --socket "$ctxmux_cli_socket" attach "$ctxmux_cli_help_argument")
+[[ "$ctxmux_cli_help_output" == --help ]] || fail "child did not receive its literal --help"
+
 expect_failure "unknown command" "$ctxmux_cli_bin" --socket "$ctxmux_cli_socket" unknown
 expect_failure "invalid columns" "$ctxmux_cli_bin" --socket "$ctxmux_cli_socket" start --cols invalid -- /bin/sh
 expect_failure "missing program" "$ctxmux_cli_bin" --socket "$ctxmux_cli_socket" start --
