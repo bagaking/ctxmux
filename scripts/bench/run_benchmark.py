@@ -770,8 +770,9 @@ async def fleet(runtime, population, soak=0):
                 await asyncio.sleep(0)
         results = await asyncio.gather(*(runtime.ledger.measure("payload_verified_" + shape, view.wait_bytes(),
                                         run=view.run["id"]) for view in phase_views), return_exceptions=True)
+        verified_at = time.monotonic()
         errors += [{"phase": shape, "error": repr(x)} for x in results if isinstance(x, BaseException)]
-        elapsed = time.monotonic() - phase_start
+        elapsed = verified_at - phase_start
         facts = [v.facts() for v in phase_views]
         verified_payload = sum(max(0, view.oracle.cursor - view.payload_start) for view in phase_views)
         phases.append({"shape": shape, "seconds": elapsed, "participating_runs": len(facts),
@@ -779,7 +780,7 @@ async def fleet(runtime, population, soak=0):
                        "verified_bytes_including_replay": sum(v["verified_bytes"] for v in facts),
                        "verified_new_payload_bytes": verified_payload,
                        "verified_payload_bytes_per_second": verified_payload / elapsed,
-                       "release_to_verified_seconds": time.monotonic() - released,
+                       "release_to_verified_seconds": verified_at - released,
                        "views": facts, "resource": process_sample(runtime.process.pid)})
         for view in phase_views:
             await view.close()
