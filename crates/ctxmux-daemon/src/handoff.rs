@@ -47,8 +47,9 @@ use crate::{ResourceLimits, creation::HandoffStopOperation, native_control::Hand
 /// v3→v4 changed only byte budgets and moved no field at all, spending a fatal
 /// bump on an upgrade that would have been safe. `the_schema_string_is_pinned_to_the_manifest_shape`
 /// is the lock: it moves with the shape, so it fails on the first kind of change
-/// and stays quiet through the second.
-pub const HANDOFF_SCHEMA: &str = "ctxmux.daemon-handoff.v10";
+/// and stays quiet through the second. Durable format changes also require a
+/// distinct token so the outgoing image fences them before ownership extraction.
+pub const HANDOFF_SCHEMA: &str = "ctxmux.daemon-handoff.v18";
 
 /// How this binary declares its handoff schema in `--version` output.
 ///
@@ -667,7 +668,8 @@ mod tests {
         reason = "one exact schema-shape oracle lists every field; splitting the list obscures drift review"
     )]
     fn the_schema_string_is_pinned_to_the_manifest_shape() {
-        // The lock that makes HANDOFF_SCHEMA mean "structure", not "version".
+        assert_eq!(HANDOFF_SCHEMA, "ctxmux.daemon-handoff.v18");
+        // The manifest shape is pinned independently of the durable owner format.
         //
         // This fixture is every field name the manifest serializes. Adding,
         // removing, renaming, or retyping one moves the shape, so the manifest

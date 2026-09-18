@@ -25,7 +25,7 @@ use ctxmux_protocol::{
     RunBackend, RunCapabilities, RunId, RunInfo, RunLineage, RunSpec, RunState, RuntimeId,
     StorageFailure, StorageFailureStage, StorageTransactionOutcome,
 };
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, config::DbConfig, params};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -35,7 +35,13 @@ use crate::{
     terminal_checkpoint::{MAX_RESTORE_BYTES, StoredCheckpoint},
 };
 
-const SCHEMA_VERSION: i64 = 6;
+mod reclaim;
+
+const SCHEMA_VERSION: i64 = 7;
+const DELETE_EXACT_TERMINAL_RUN: &str =
+    "DELETE FROM runs WHERE id=?1 AND creation_key=?2 COLLATE BINARY
+     AND metadata_bytes=?3 AND state_kind!='running'
+     AND EXISTS(SELECT 1 FROM replay_owners WHERE id=?1 AND retained_run_id=?1)";
 const DATABASE_FILE: &str = "state.sqlite3";
 const LOCK_FILE: &str = "state.lock";
 const REPLAY_DIR: &str = "replay";
@@ -928,6 +934,7 @@ pub(crate) enum ActorLossPoint {
     BeforeStartCommit,
     AfterStartCommit,
     BeforeAppend,
+    AfterRemoveCommit,
 }
 
 #[cfg(test)]
@@ -1006,7 +1013,7 @@ impl PersistentCandidate {
 /// An unclassified transaction retains its exact witness and the caller's
 /// existing Registry guard until the original actor proves Old or New.
 pub(crate) enum RemovalDisposition {
-    /// The exact row and its cascading replay were deleted and committed.
+    /// The Run and key were unpublished in the same commit that detached replay.
     Removed,
     /// No durable mutation occurred; the exact candidate remains present.
     NotRemoved(PersistenceError),
@@ -1045,9 +1052,14 @@ impl MaintenanceWitness {
                 ]));
             }
             Self::Run(id) => (
-                "SELECT creation_key, state_kind, state_json, pid, durable_first_available_byte,
-                 durable_output_bytes, replay_bytes, replay_truncated, metadata_bytes,
-                 updated_at_ms, terminal_at_ms FROM runs WHERE id = ?1",
+                "SELECT run.creation_key, run.state_kind, run.state_json, run.pid,
+                 run.durable_first_available_byte, run.durable_output_bytes, run.replay_bytes,
+                 run.replay_truncated, run.metadata_bytes, run.updated_at_ms, run.terminal_at_ms,
+                 owner.id, owner.retained_run_id
+                 FROM (SELECT ?1 AS id) AS selected
+                 LEFT JOIN runs AS run ON run.id = selected.id
+                 LEFT JOIN replay_owners AS owner ON owner.id = selected.id
+                 WHERE run.id IS NOT NULL OR owner.id IS NOT NULL",
                 Value::Text(id.to_string()),
             ),
             Self::ReplayChunk(ordinal) => (
@@ -1132,7 +1144,7 @@ enum MaintenanceSettlement {
     ReplayMove {
         path: PathBuf,
         identity: (u64, u64),
-        before: u64,
+        copied_tail_start: Option<u64>,
         through: i64,
     },
 }
@@ -2360,7 +2372,7 @@ impl Persistence {
         }
     }
 
-    /// Delete one exact terminal Run row and its cascading replay in a single
+    /// Unpublish one exact terminal Run and detach replay in a single
     /// bounded transaction, reusing the same spill-disabled page-charge
     /// admission the exact-replacement path proves. The actor is the sole store
     /// owner, so this shares the FIFO ordering of every other durable mutation.
@@ -2376,9 +2388,19 @@ impl Persistence {
         }) {
             return RemovalDisposition::NotRemoved(PersistenceError::ActorStopped);
         }
-        reply_rx.recv().unwrap_or(RemovalDisposition::NotRemoved(
-            PersistenceError::ActorStopped,
-        ))
+        reply_rx.recv().unwrap_or_else(|_| {
+            // A lost reply after admission does not establish whether COMMIT ran.
+            let (_, completion) = mpsc::sync_channel(1);
+            RemovalDisposition::Unknown {
+                error: PersistenceError::Operation {
+                    context: "durable removal reply was lost",
+                    stage: StorageFailureStage::Maintenance,
+                    outcome: StorageTransactionOutcome::Unknown,
+                    error: Box::new(PersistenceError::ActorStopped),
+                },
+                completion,
+            }
+        })
     }
 
     #[cfg(test)]
@@ -3118,7 +3140,56 @@ fn actor_main(
     let mut recovery_backoff = STORAGE_RETRY_INTERVAL;
     let mut external_capacity = false;
     let mut filesystem_debt = false;
+    let mut reclaim_backoff = STORAGE_RETRY_INTERVAL;
     loop {
+        let reclaim_allowed = store.detached_replay_due.is_some()
+            && !shutdown.load(Ordering::Acquire)
+            && !store.upgrade_audit.active()
+            && !store.reconciliation_pending()
+            && mutex_lock(failure).is_none();
+        let mut reclaimed = false;
+        if reclaim_allowed
+            && store
+                .detached_replay_due
+                .is_some_and(|due| Instant::now() >= due)
+        {
+            // Detached rows can supply the original debt's missing pages.
+            // Bound the maintenance to one funded commit per actor turn.
+            let result = store.reclaim_detached_replay().map_err(|error| {
+                store.write_capacity_error(error.at(
+                    StorageFailureStage::Maintenance,
+                    StorageTransactionOutcome::NotCommitted,
+                ))
+            });
+            match result {
+                Ok(true) => {
+                    reclaim_backoff = STORAGE_RETRY_INTERVAL;
+                    reclaimed = true;
+                    if capacity_blocked.load(Ordering::Acquire) {
+                        pending.push_front(Command::LifecycleWake);
+                    }
+                }
+                Ok(false) => {
+                    reclaim_backoff = (reclaim_backoff * 2).min(Duration::from_secs(1));
+                }
+                Err(error)
+                    if !store.reconciliation_pending()
+                        && (error.is_capacity_debt() || error.is_transient_storage()) =>
+                {
+                    let _ = crate::diagnostics::record(format_args!(
+                        "detached replay reclamation deferred: {error}"
+                    ));
+                    reclaim_backoff = (reclaim_backoff * 2).min(Duration::from_secs(1));
+                }
+                Err(error) => {
+                    remember_failure(failure, storage_failure, &error);
+                    capacity_blocked.store(true, Ordering::Release);
+                }
+            }
+            if store.detached_replay_due.is_some() {
+                store.detached_replay_due = Some(Instant::now() + reclaim_backoff);
+            }
+        }
         if store.reconciliation_pending() && recovery_retry.is_none() {
             recovery_retry = Some(Instant::now() + recovery_backoff);
             capacity_blocked.store(true, Ordering::Release);
@@ -3179,6 +3250,10 @@ fn actor_main(
                             Ok(command) => command,
                             Err(mpsc::TryRecvError::Disconnected) => return,
                             Err(mpsc::TryRecvError::Empty) => {
+                                if reclaimed {
+                                    store.detached_replay_due = Some(Instant::now());
+                                    continue;
+                                }
                                 // Nothing is queued, so nothing is waiting on this thread.
                                 // Fold the WAL now, while the cost is nobody's latency, so
                                 // a later lifecycle verb inherits a small baseline rather
@@ -3292,6 +3367,12 @@ fn actor_main(
                                 {
                                     wake.wake();
                                 }
+                                let reclaim_due =
+                                    store.detached_replay_deadline(now).filter(|_| {
+                                        !shutdown.load(Ordering::Acquire)
+                                            && !store.reconciliation_pending()
+                                            && mutex_lock(failure).is_none()
+                                    });
                                 let storage_check = (capacity_blocked.load(Ordering::Acquire)
                                     && (recovery_retry.is_some()
                                         || (external_capacity
@@ -3302,11 +3383,12 @@ fn actor_main(
                                                     },
                                                 )))))
                                 .then(|| recovery_retry.unwrap_or(now + STORAGE_RETRY_INTERVAL));
-                                let deadline =
-                                    idle_retirement.into_iter().chain(storage_check).min();
+                                let deadline = idle_retirement
+                                    .into_iter()
+                                    .chain(storage_check)
+                                    .chain(reclaim_due)
+                                    .min();
                                 let next = if let Some(deadline) = deadline {
-                                    // Only existing recovery work or one empty
-                                    // shared mapping can set a parked deadline.
                                     match receiver.recv_timeout(
                                         deadline.saturating_duration_since(Instant::now()),
                                     ) {
@@ -3654,6 +3736,8 @@ fn actor_main(
                     }
                 };
                 if matches!(&disposition, RemovalDisposition::Removed) {
+                    #[cfg(test)]
+                    test_hooks.lose_actor_if_armed(ActorLossPoint::AfterRemoveCommit);
                     capacity_blocked.store(false, Ordering::Release);
                     capacity_progress = true;
                     let _ = fs::remove_file(terminal_checkpoint_path(state_dir, candidate.id));
@@ -4672,6 +4756,8 @@ struct StateStore {
     effective_storage: Arc<Mutex<EffectiveStoragePolicy>>,
     force_compaction: bool,
     compaction_pending: bool,
+    /// Scheduling hint reconstructed from the durable detached bindings.
+    detached_replay_due: Option<Instant>,
     compaction_sources_pending: VecDeque<String>,
     compaction_cursor: i64,
     replay_cleanup_needed: bool,
@@ -5053,7 +5139,7 @@ impl StateStore {
             MaintenanceSettlement::ReplayMove {
                 path,
                 identity,
-                before,
+                copied_tail_start,
                 through,
             } => {
                 require_path_identity(path, *identity)?;
@@ -5063,9 +5149,9 @@ impl StateStore {
                     // Retiring unreferenced files before that turn consumes its
                     // cursor would remove the very source it must finish.
                     self.replay_cleanup_needed = false;
-                } else {
+                } else if let Some(start) = copied_tail_start {
                     self.upgrade_audit.cancel(true);
-                    truncate_replay_tail(path, *before)?;
+                    truncate_replay_tail(path, *start)?;
                 }
             }
         }
@@ -5362,10 +5448,16 @@ impl StateStore {
             .execute_batch("PRAGMA foreign_keys=ON; PRAGMA busy_timeout=0;")
             .map_err(PersistenceError::database)?;
         let (runtime_id, replay_file) = if database_existed {
-            // Fence the format before querying columns owned by that format.
-            // A valid older store is unsupported, not a missing-column failure.
+            // Refusing a format must not checkpoint its existing WAL on close.
+            connection
+                .set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+                .map_err(PersistenceError::database)?;
             let runtime_id = validate_existing_schema(&connection)?;
-            (runtime_id, read_replay_file_name(&connection)?)
+            let replay_file = read_replay_file_name(&connection)?;
+            connection
+                .set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)
+                .map_err(PersistenceError::database)?;
+            (runtime_id, replay_file)
         } else {
             let replay_file = format!("replay-{}.bin", Uuid::new_v4());
             (
@@ -5424,6 +5516,7 @@ impl StateStore {
                 |row| row.get(0),
             )
             .map_err(PersistenceError::database)?;
+        let detached_replay_due = reclaim::has_detached_owners(&connection)?.then(Instant::now);
         let recovery_identity = [
             state_dir,
             &database_path,
@@ -5464,6 +5557,7 @@ impl StateStore {
             effective_storage: Arc::new(Mutex::new(EffectiveStoragePolicy::default())),
             force_compaction: false,
             compaction_pending,
+            detached_replay_due,
             compaction_sources_pending: VecDeque::new(),
             compaction_cursor: i64::MIN,
             replay_cleanup_needed: false,
@@ -6555,17 +6649,30 @@ impl StateStore {
     /// the fold does not happen this time; every path that must bound the WAL
     /// folds on its own and proves its own charge.
     fn try_fold_wal_once(&self) -> bool {
+        self.checkpoint_wal_once().unwrap_or(false)
+    }
+
+    fn checkpoint_wal_once(&self) -> Result<bool, PersistenceError> {
         if self.upgrade_audit.active() {
-            return false;
+            return Ok(false);
         }
         #[cfg(test)]
         self.test_hooks.idle_folds.fetch_add(1, Ordering::AcqRel);
-        let checkpointed =
-            self.connection
-                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
-                    row.get::<_, i64>(0)
-                });
-        matches!(checkpointed, Ok(busy) if busy == 0)
+        match self
+            .connection
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                row.get::<_, i64>(0)
+            }) {
+            Ok(busy) => Ok(busy == 0),
+            Err(error) => {
+                let error = PersistenceError::database_at(&self.connection, error);
+                if error.is_database_busy() {
+                    Ok(false)
+                } else {
+                    Err(error)
+                }
+            }
+        }
     }
 
     fn truncate_wal_to_zero_with_shutdown(
@@ -6616,11 +6723,11 @@ impl StateStore {
         if shutdown.is_some_and(|flag| flag.load(Ordering::Acquire)) {
             return Err(PersistenceError::ActorStopped);
         }
+        self.detached_replay_due.get_or_insert_with(Instant::now);
         match self.commit_maintenance_batch_with_admission(MaintenanceWitness::Run(candidate.id), true, |connection| {
             let deleted = connection
                 .execute(
-                    "DELETE FROM runs WHERE id = ?1 AND creation_key = ?2 COLLATE BINARY
-                 AND metadata_bytes = ?3 AND state_kind != 'running'",
+                    DELETE_EXACT_TERMINAL_RUN,
                     params![
                         candidate.id.to_string(),
                         candidate.operation_key.as_str(),
@@ -6653,7 +6760,13 @@ impl StateStore {
                         id: candidate.id,
                         reply,
                     };
-                    Ok(RemovalDisposition::Unknown { error, completion })
+                    Ok(RemovalDisposition::Unknown {
+                        error: error.at(
+                            StorageFailureStage::Maintenance,
+                            StorageTransactionOutcome::Unknown,
+                        ),
+                        completion,
+                    })
                 } else {
                     Ok(RemovalDisposition::NotRemoved(error))
                 }
@@ -6808,8 +6921,7 @@ impl StateStore {
             let deleted = self
                 .connection
                 .execute(
-                    "DELETE FROM runs WHERE id = ?1 AND creation_key = ?2 COLLATE BINARY
-                     AND metadata_bytes = ?3 AND state_kind != 'running'",
+                    DELETE_EXACT_TERMINAL_RUN,
                     params![
                         candidate.id.to_string(),
                         candidate.operation_key.as_str(),
@@ -6834,6 +6946,7 @@ impl StateStore {
             }
         }
         let now = now_millis();
+        let id = prepared.id.to_string();
         self.connection
             .execute(
                 "INSERT INTO runs (
@@ -6842,7 +6955,7 @@ impl StateStore {
                     metadata_bytes, created_at_ms, updated_at_ms, terminal_at_ms
                  ) VALUES (?1, ?2, ?3, ?4, 'running', ?5, ?6, NULL, 0, 0, 0, 0, ?7, ?8, ?8, NULL)",
                 params![
-                    prepared.id.to_string(),
+                    &id,
                     prepared.operation_key.as_str(),
                     &prepared.spec_json,
                     &prepared.lineage_json,
@@ -6852,6 +6965,7 @@ impl StateStore {
                     now,
                 ],
             )
+            .and_then(|_| self.connection.execute(reclaim::INSERT_RETAINED_REPLAY_OWNER, [&id]))
             .map_err(|error| {
                 let error = PersistenceError::database_at(&self.connection, error);
                 let capacity = error.is_disk_full();
@@ -6931,7 +7045,7 @@ impl StateStore {
     }
 
     fn commit_staged_start(
-        &self,
+        &mut self,
         prepared: &PreparedPersistentStart,
         candidates: &[PersistentCandidate],
         receipt: &StartReceipt,
@@ -6946,6 +7060,9 @@ impl StateStore {
         }
         #[cfg(test)]
         self.crash_start_commit_if_armed(StartCommitCrashPhase::Before);
+        if !candidates.is_empty() {
+            self.detached_replay_due.get_or_insert_with(Instant::now);
+        }
         #[cfg(test)]
         let commit_result = match mutex_lock(&self.test_hooks.fail_next_start_commit_as).take() {
             Some(durable_unit) => self.inject_start_commit_error(prepared, durable_unit),
@@ -7161,7 +7278,11 @@ impl StateStore {
                 )
                 .optional()
                 .map_err(|error| PersistenceError::database_at(&self.connection, error))?;
+            let binding = reclaim::owner_binding(&self.connection, candidate.id)?;
             if let Some((key, metadata, state_kind, state_json)) = stored {
+                if binding != reclaim::ReplayBinding::Retained(candidate.id.to_string()) {
+                    return Ok(CommitProbe::Hybrid);
+                }
                 let state: RunState = match serde_json::from_str(&state_json) {
                     Ok(state) => state,
                     Err(_) => return Ok(CommitProbe::Hybrid),
@@ -7174,6 +7295,8 @@ impl StateStore {
                     return Ok(CommitProbe::Hybrid);
                 }
                 old_present += 1;
+            } else if binding != reclaim::ReplayBinding::Detached {
+                return Ok(CommitProbe::Hybrid);
             }
         }
         let new: Option<StoredPreparedRow> = self
@@ -7207,7 +7330,11 @@ impl StateStore {
                 && row.pid.is_none()
                 && u64::try_from(row.metadata_bytes).ok() == Some(prepared.metadata_bytes)
         });
-        if new.is_some() && !new_exact {
+        let binding = reclaim::owner_binding(&self.connection, prepared.id)?;
+        if (new.is_some()
+            && (!new_exact || binding != reclaim::ReplayBinding::Retained(prepared.id.to_string())))
+            || (new.is_none() && binding != reclaim::ReplayBinding::Missing)
+        {
             return Ok(CommitProbe::Hybrid);
         }
         match (old_present, candidates.len(), new_exact) {
@@ -7883,6 +8010,7 @@ impl StateStore {
                      WHERE run_id = ?1 ORDER BY start_byte LIMIT ?2"
                 } else {
                     "SELECT ordinal, run_id, data_bytes FROM replay_chunks
+                     WHERE EXISTS(SELECT 1 FROM runs WHERE runs.id=replay_chunks.run_id)
                      ORDER BY ordinal LIMIT ?1"
                 };
                 let mut statement = self
@@ -8034,6 +8162,16 @@ impl StateStore {
             // capacity classifier instead of inventing exhausted SQLite pages.
             return Ok(false);
         }
+        if self.detached_replay_due.is_some() {
+            if self.reclaim_detached_replay()? {
+                return Ok(true);
+            }
+            if self.detached_replay_due.is_some() {
+                return Err(PersistenceError::PendingPressure(
+                    "detached replay reclamation is waiting for WAL funding".to_owned(),
+                ));
+            }
+        }
         let mut rows =
             usize::try_from(self.admission_limits.resources.wal_checkpoint_bytes / WAL_FRAME_BYTES)
                 .expect("validated WAL funding fits usize")
@@ -8044,6 +8182,7 @@ impl StateStore {
                     .connection
                     .prepare(
                         "SELECT ordinal, run_id, data_bytes FROM replay_chunks
+                     WHERE EXISTS(SELECT 1 FROM runs WHERE runs.id=replay_chunks.run_id)
                      ORDER BY ordinal LIMIT ?1",
                     )
                     .map_err(|error| PersistenceError::database_at(&self.connection, error))?;
@@ -8313,6 +8452,16 @@ impl StateStore {
         apply: impl FnOnce(&Connection) -> Result<bool, PersistenceError>,
     ) -> Result<bool, PersistenceError> {
         let baseline = self.fold_wal_below_ceiling(None)?;
+        self.commit_maintenance_batch_at_baseline(baseline, witness, check_files, apply)
+    }
+
+    fn commit_maintenance_batch_at_baseline(
+        &mut self,
+        baseline: u64,
+        witness: MaintenanceWitness,
+        check_files: bool,
+        apply: impl FnOnce(&Connection) -> Result<bool, PersistenceError>,
+    ) -> Result<bool, PersistenceError> {
         self.connection
             .release_memory()
             .map_err(|error| PersistenceError::database_at(&self.connection, error))?;
@@ -8675,7 +8824,9 @@ impl StateStore {
             let indexed: i64 = self
                 .connection
                 .query_row(
-                    "SELECT coalesce(sum(data_bytes), 0) FROM replay_chunks WHERE data_file = ?1",
+                    "SELECT coalesce(sum(chunk.data_bytes), 0) FROM replay_chunks AS chunk
+                     JOIN replay_owners AS owner ON owner.id=chunk.run_id
+                     WHERE chunk.data_file=?1 AND owner.retained_run_id IS NOT NULL",
                     [&self.replay_file],
                     |row| row.get(0),
                 )
@@ -8800,10 +8951,25 @@ impl StateStore {
     ) -> Result<bool, PersistenceError> {
         let source_path = self.replay_dir.join(source);
         let target_path = self.replay_dir.join(&self.replay_file);
-        let mut input = std::io::BufReader::new(
-            File::open(&source_path)
-                .map_err(|source| PersistenceError::io(&source_path, source))?,
-        );
+        let mut input = match File::open(&source_path) {
+            Ok(file) => std::io::BufReader::new(file),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let referenced: bool = self
+                    .connection
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM replay_chunks WHERE data_file=?1)",
+                        [source],
+                        |row| row.get(0),
+                    )
+                    .map_err(|error| PersistenceError::database_at(&self.connection, error))?;
+                if referenced {
+                    return Err(PersistenceError::io(&source_path, error));
+                }
+                // Normalization already retired this queued generation.
+                return Ok(true);
+            }
+            Err(error) => return Err(PersistenceError::io(&source_path, error)),
+        };
         let mut output = std::io::BufWriter::new(
             OpenOptions::new()
                 .append(true)
@@ -8824,8 +8990,10 @@ impl StateStore {
             let rows = self
                 .connection
                 .prepare(
-                    "SELECT ordinal, data_offset, data_bytes FROM replay_chunks
-                 WHERE ordinal > ?1 AND data_file = ?2 ORDER BY ordinal LIMIT ?3",
+                    "SELECT chunk.ordinal, chunk.data_offset, chunk.data_bytes,
+                        owner.id IS NOT NULL, owner.retained_run_id IS NULL
+                 FROM replay_chunks AS chunk LEFT JOIN replay_owners AS owner ON owner.id=chunk.run_id
+                 WHERE chunk.ordinal > ?1 AND chunk.data_file = ?2 ORDER BY chunk.ordinal LIMIT ?3",
                 )
                 .map_err(|error| PersistenceError::database_at(&self.connection, error))?
                 .query_map(
@@ -8839,6 +9007,8 @@ impl StateStore {
                             row.get::<_, i64>(0)?,
                             row.get::<_, i64>(1)?,
                             row.get::<_, i64>(2)?,
+                            row.get::<_, bool>(3)?,
+                            row.get::<_, bool>(4)?,
                         ))
                     },
                 )
@@ -8851,7 +9021,16 @@ impl StateStore {
             let start = file_len(&target_path)?;
             let mut offset = start;
             let mut moves = Vec::new();
-            for (ordinal, old_offset, bytes) in rows {
+            for (ordinal, old_offset, bytes, bound, detached) in rows {
+                if !bound {
+                    return Err(PersistenceError::Corrupt(
+                        "compaction extent has no physical owner".to_owned(),
+                    ));
+                }
+                if detached {
+                    moves.push((ordinal, None));
+                    continue;
+                }
                 let old_offset = nonnegative_u64(old_offset, "compaction source offset")?;
                 let bytes = nonnegative_u64(bytes, "compaction length")?;
                 if !moves.is_empty()
@@ -8881,21 +9060,24 @@ impl StateStore {
                 })?;
                 moves.push((
                     ordinal,
-                    i64::try_from(offset).map_err(|_| {
+                    Some(i64::try_from(offset).map_err(|_| {
                         PersistenceError::Mutation("compaction offset overflow".to_owned())
-                    })?,
+                    })?),
                 ));
                 offset = offset.checked_add(bytes).ok_or_else(|| {
                     PersistenceError::Mutation("compaction extent overflow".to_owned())
                 })?;
             }
-            output
-                .flush()
-                .map_err(|source| PersistenceError::io(&target_path, source))?;
-            output
-                .get_ref()
-                .sync_data()
-                .map_err(|source| PersistenceError::io(&target_path, source))?;
+            let copied_tail_start = (offset > start).then_some(start);
+            if copied_tail_start.is_some() {
+                output
+                    .flush()
+                    .map_err(|error| PersistenceError::io(&target_path, error))?;
+                output
+                    .get_ref()
+                    .sync_data()
+                    .map_err(|error| PersistenceError::io(&target_path, error))?;
+            }
             let target_name = self.replay_file.clone();
             #[cfg(test)]
             let test_hooks = Arc::clone(&self.test_hooks);
@@ -8903,9 +9085,17 @@ impl StateStore {
                 let mut update = connection.prepare_cached(
                     "UPDATE replay_chunks SET data_file = ?2, data_offset = ?3 WHERE ordinal = ?1 AND data_file = ?4")
                     .map_err(|error| PersistenceError::database_at(connection, error))?;
+                let mut delete = connection.prepare_cached(
+                    "DELETE FROM replay_chunks WHERE ordinal=?1 AND data_file=?2
+                     AND EXISTS(SELECT 1 FROM replay_owners
+                                WHERE id=replay_chunks.run_id AND retained_run_id IS NULL)")
+                    .map_err(|error| PersistenceError::database_at(connection, error))?;
                 for (ordinal, offset) in &moves {
-                    let changed = update.execute(params![ordinal, &target_name, offset, source])
-                        .map_err(|error| PersistenceError::database_at(connection, error))?;
+                    let changed = if let Some(offset) = offset {
+                        update.execute(params![ordinal, &target_name, offset, source])
+                    } else {
+                        delete.execute(params![ordinal, source])
+                    }.map_err(|error| PersistenceError::database_at(connection, error))?;
                     if changed != 1 {
                         return Err(PersistenceError::Mutation("compaction coordinate owner changed".to_owned()));
                     }
@@ -8933,14 +9123,16 @@ impl StateStore {
                         unresolved.settlement = MaintenanceSettlement::ReplayMove {
                             path: target_path.clone(),
                             identity: self.recovery_identity[3],
-                            before: start,
+                            copied_tail_start,
                             through: moves.last().expect("nonempty coordinate batch").0,
                         };
                     }
                     // Only a proved rollback or pre-commit refusal permits
                     // dropping this copied, unindexed tail. Unknown/New keeps
                     // every possibly referenced byte for exact recovery.
-                    if !error.requires_reconciliation() {
+                    if !error.requires_reconciliation()
+                        && let Some(start) = copied_tail_start
+                    {
                         output
                             .get_ref()
                             .set_len(start)
@@ -8950,10 +9142,12 @@ impl StateStore {
                 }
             };
             if !committed {
-                output
-                    .get_ref()
-                    .set_len(start)
-                    .map_err(|source| PersistenceError::io(&target_path, source))?;
+                if let Some(start) = copied_tail_start {
+                    output
+                        .get_ref()
+                        .set_len(start)
+                        .map_err(|error| PersistenceError::io(&target_path, error))?;
+                }
                 if row_limit == 1 {
                     return Err(PersistenceError::ResourcePressure(
                         "one compaction extent cannot fit wal_checkpoint_bytes; increase the policy".to_owned(),
@@ -9266,9 +9460,15 @@ fn create_schema(
                 terminal_at_ms INTEGER
              );
              CREATE UNIQUE INDEX runs_creation_key ON runs(creation_key);
+             CREATE TABLE replay_owners (
+                id TEXT PRIMARY KEY NOT NULL,
+                retained_run_id TEXT REFERENCES runs(id) ON DELETE SET NULL,
+                CHECK (retained_run_id IS NULL OR retained_run_id = id)
+             ) WITHOUT ROWID;
+             CREATE INDEX replay_owners_retained ON replay_owners(retained_run_id, id);
              CREATE TABLE replay_chunks (
                 ordinal INTEGER PRIMARY KEY AUTOINCREMENT,
-                run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+                run_id TEXT NOT NULL REFERENCES replay_owners(id) ON DELETE RESTRICT,
                 start_byte INTEGER NOT NULL CHECK (start_byte >= 0),
                 end_byte INTEGER NOT NULL CHECK (end_byte > start_byte),
                 data_file TEXT NOT NULL,
@@ -9335,6 +9535,8 @@ fn validate_existing_schema(connection: &Connection) -> Result<RuntimeId, Persis
         .map_err(|error| PersistenceError::database_at(connection, error))?;
     let mut expected = BTreeSet::from([
         ("index".to_owned(), "runs_creation_key".to_owned()),
+        ("index".to_owned(), "replay_owners_retained".to_owned()),
+        ("table".to_owned(), "replay_owners".to_owned()),
         ("table".to_owned(), "replay_chunks".to_owned()),
         ("table".to_owned(), "runs".to_owned()),
         ("table".to_owned(), "runtime_meta".to_owned()),
@@ -9394,6 +9596,8 @@ fn validate_existing_schema(connection: &Connection) -> Result<RuntimeId, Persis
             "data_bytes",
         ],
     )?;
+    validate_table_columns(connection, "replay_owners", &["id", "retained_run_id"])?;
+    reclaim::validate_owner_schema(connection)?;
     validate_creation_key_index(connection)?;
     validate_database_format_pragmas(connection)?;
     Ok(runtime_id)
@@ -9534,6 +9738,8 @@ fn validate_application_state_cancellable(
     cancellation: Option<&UpgradeAuditControl>,
 ) -> Result<ValidatedReplayFiles, PersistenceError> {
     let data_version = read_data_version(connection)?;
+    reclaim::validate_owner_bindings(connection)?;
+    reclaim::validate_extent_owners(connection)?;
     validate_run_records(connection, replay_dir, cancellation)?;
     let referenced =
         validate_replay_extents(connection, replay_dir, active_replay_file, cancellation)?;
@@ -11030,6 +11236,7 @@ fn prune_run_replay_to(
 const GLOBAL_REPLAY_CANDIDATE_SQL: &str = "SELECT chunk.ordinal, chunk.run_id, chunk.start_byte, chunk.data_bytes
                  FROM replay_chunks AS chunk
                  WHERE chunk.ordinal > ?1
+                   AND EXISTS(SELECT 1 FROM runs WHERE id = chunk.run_id)
                    AND EXISTS(SELECT 1 FROM replay_chunks AS retained
                         WHERE retained.run_id = chunk.run_id AND retained.start_byte > chunk.start_byte)
                  ORDER BY chunk.ordinal LIMIT 1";
@@ -12170,6 +12377,26 @@ mod tests {
                 expected_raw,
                 "{phase}-COMMIT raw SQLite recovery chose the wrong durable unit"
             );
+            {
+                use super::reclaim::{ReplayBinding, owner_binding};
+                let raw = Connection::open(state_dir.join(DATABASE_FILE)).unwrap();
+                assert_eq!(
+                    owner_binding(&raw, old_id).unwrap(),
+                    if expected_new {
+                        ReplayBinding::Detached
+                    } else {
+                        ReplayBinding::Retained(old_id.to_string())
+                    },
+                );
+                assert_eq!(
+                    owner_binding(&raw, new_id).unwrap(),
+                    if expected_new {
+                        ReplayBinding::Retained(new_id.to_string())
+                    } else {
+                        ReplayBinding::Missing
+                    },
+                );
+            }
             let (persistence, recovered) =
                 Persistence::open_with_test_limits(state_dir, 1, METADATA_BYTES)
                     .expect("SQLite recovery resolves the crashed exact replacement");
@@ -12193,6 +12420,10 @@ mod tests {
                 );
             } else {
                 assert_eq!(recovered[0].info.state, exited_state());
+                assert_eq!(
+                    recovered[0].replay,
+                    replay(vec![chunk(0, b"old-run-bytes")])
+                );
             }
             persistence.assert_exclusive_owner();
         }
@@ -12417,6 +12648,215 @@ mod tests {
     }
 
     #[test]
+    fn idle_reclaim_deadline_survives_an_audit_finishing_after_the_turn_started() {
+        let temp = TempDir::new().unwrap();
+        let mut store = startup_replay_summary_fixture(&temp.path().join("state"), 1);
+        let audit = store
+            .prepare_upgrade_audit(Arc::new(AtomicBool::new(false)))
+            .unwrap();
+        assert!(store.upgrade_audit.active());
+        let now = Instant::now();
+        store.detached_replay_due = Some(now);
+        assert_eq!(
+            store.detached_replay_deadline(now),
+            Some(now + super::STORAGE_RETRY_INTERVAL),
+        );
+        drop(audit);
+        assert_eq!(store.detached_replay_deadline(now), Some(now));
+    }
+
+    #[test]
+    fn cold_open_refuses_an_invalid_detached_owner_even_without_extents() {
+        let temp = TempDir::new().unwrap();
+        let dir = temp.path().join("state");
+        let store = startup_replay_summary_fixture(&dir, 1);
+        store
+            .connection
+            .execute(
+                "INSERT INTO replay_owners(id, retained_run_id) VALUES ('invalid', NULL)",
+                [],
+            )
+            .unwrap();
+        drop(store);
+        let result = StateStore::open(
+            &dir,
+            &AdmissionLimits::from(ResourceLimits::DEFAULT),
+            None,
+            Arc::new(PersistenceTestHooks::default()),
+        );
+        assert!(matches!(result, Err(PersistenceError::Corrupt(message))
+            if message.contains("not a canonical Run ID")));
+    }
+
+    #[test]
+    fn detached_replay_reclaims_after_cold_reopen_at_the_original_wal_budget() {
+        let temp = TempDir::new().unwrap();
+        let dir = temp.path().join("state");
+        let extents = 4096_i64;
+        let mut store = startup_replay_summary_fixture(&dir, extents);
+        let resources = ResourceLimits {
+            wal_checkpoint_bytes: 128 * 1024,
+            ..ResourceLimits::DEFAULT
+        };
+        let limits = AdmissionLimits::from(resources);
+        store.admission_limits = limits;
+        store.truncate_wal_to_zero().unwrap();
+        let (raw_id, metadata, first): (String, i64, i64) = store
+            .connection
+            .query_row(
+                "SELECT runs.id,runs.metadata_bytes,min(chunk.ordinal)
+             FROM runs JOIN replay_chunks AS chunk ON chunk.run_id=runs.id
+             WHERE chunk.data_file=?1 GROUP BY runs.id",
+                [&store.replay_file],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        let id = raw_id.parse().unwrap();
+        // The legacy write shape attempts to delete all extents at once.
+        // Its original page proof must roll the transaction back.
+        assert!(
+            !store
+                .commit_maintenance_batch(MaintenanceWitness::ReplayChunk(first), |connection| {
+                    connection
+                        .execute("DELETE FROM replay_chunks WHERE run_id=?1", [&raw_id])
+                        .map_err(PersistenceError::database)?;
+                    Ok(())
+                })
+                .unwrap()
+        );
+        let count = |connection: &Connection| -> i64 {
+            connection
+                .query_row(
+                    "SELECT count(*) FROM replay_chunks WHERE run_id=?1",
+                    [&raw_id],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        assert_eq!(count(&store.connection), extents);
+        let candidate = PersistentCandidate {
+            id,
+            operation_key: test_operation_key(id),
+            metadata_bytes: u64::try_from(metadata).unwrap(),
+        };
+        assert!(matches!(
+            store.remove_terminal_once(&candidate, None).unwrap(),
+            super::RemovalDisposition::Removed
+        ));
+        assert_eq!(
+            super::reclaim::owner_binding(&store.connection, id).unwrap(),
+            super::reclaim::ReplayBinding::Detached
+        );
+        assert_eq!(count(&store.connection), extents);
+        assert!(super::load_replay_page(&store.connection, &store.replay_dir, id, 0, 4).is_err());
+        let reader = Connection::open(&store.database_path).unwrap();
+        reader.execute_batch("BEGIN").unwrap();
+        assert_eq!(
+            reader
+                .query_row("SELECT count(*) FROM runs", [], |row| row.get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        // This private fixture supplies enough committed WAL frames to exercise a
+        // held-reader checkpoint. No recovery action may erase either owner.
+        for _ in 0..=resources.wal_checkpoint_bytes / super::WAL_FRAME_BYTES {
+            store
+                .connection
+                .execute("UPDATE runs SET updated_at_ms=updated_at_ms+1", [])
+                .unwrap();
+        }
+        let busy = store.reclaim_detached_replay().unwrap_err();
+        assert!(matches!(
+            busy,
+            PersistenceError::WalCheckpointBusy { attempts: 1, .. }
+        ));
+        assert!(busy.requires_owner_recheck());
+        assert_eq!(count(&store.connection), extents);
+        drop(reader);
+        drop(store);
+
+        let (mut store, recovered) = StateStore::open(
+            &dir,
+            &limits,
+            None,
+            Arc::new(PersistenceTestHooks::default()),
+        )
+        .unwrap();
+        assert_eq!(recovered.len(), 1);
+        assert_ne!(recovered[0].info.id, id);
+        assert!(store.detached_replay_due.is_some());
+        assert_eq!(count(&store.connection), extents);
+        let mut turns = 0;
+        while store.reclaim_detached_replay().unwrap() {
+            turns += 1;
+            assert!(turns <= extents);
+            assert!(file_len(&store.wal_path).unwrap() <= resources.wal_bytes());
+        }
+        assert!(turns > 1);
+        assert_eq!(count(&store.connection), 0);
+        assert_eq!(
+            super::reclaim::owner_binding(&store.connection, id).unwrap(),
+            super::reclaim::ReplayBinding::Missing
+        );
+        assert!(store.detached_replay_due.is_none());
+        let remaining = load_recovered(&store.connection, &store.replay_dir).unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].info.id, recovered[0].info.id);
+        assert_eq!(remaining[0].replay, recovered[0].replay);
+    }
+
+    #[test]
+    fn compaction_drops_detached_extents_without_copying_them() {
+        let temp = TempDir::new().unwrap();
+        let mut store = startup_replay_summary_fixture(&temp.path().join("state"), 1024);
+        let (id, metadata): (String, i64) = store
+            .connection
+            .query_row(
+                "SELECT runs.id,runs.metadata_bytes
+             FROM runs JOIN replay_chunks AS chunk ON chunk.run_id=runs.id
+             WHERE chunk.data_file=?1 LIMIT 1",
+                [&store.replay_file],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        let id: RunId = id.parse().unwrap();
+        let candidate = PersistentCandidate {
+            id,
+            operation_key: test_operation_key(id),
+            metadata_bytes: u64::try_from(metadata).unwrap(),
+        };
+        assert!(matches!(
+            store.remove_terminal_once(&candidate, None).unwrap(),
+            super::RemovalDisposition::Removed
+        ));
+        let neighbor = load_recovered(&store.connection, &store.replay_dir)
+            .unwrap()
+            .pop()
+            .unwrap();
+        let before = replay_coordinates(&store);
+        assert!(before.iter().any(|(_, owner, ..)| *owner == id.to_string()));
+        store.force_compaction = true;
+        store.compact_replay_step().unwrap();
+        while store.compaction_pending {
+            store.compact_replay_step().unwrap();
+        }
+        assert_eq!(fs::read_dir(&store.replay_dir).unwrap().count(), 1);
+        assert_eq!(
+            file_len(&store.replay_dir.join(&store.replay_file)).unwrap(),
+            4096
+        );
+        let saved = load_recovered(&store.connection, &store.replay_dir).unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].info.id, neighbor.info.id);
+        assert_eq!(saved[0].replay, neighbor.replay);
+        assert!(store.reclaim_detached_replay().unwrap());
+        assert_eq!(
+            super::reclaim::owner_binding(&store.connection, id).unwrap(),
+            super::reclaim::ReplayBinding::Missing
+        );
+    }
+
+    #[test]
     fn startup_serves_mixed_generations_before_optional_compaction() {
         let temp = TempDir::new().unwrap();
         let state_dir = temp.path().join("state");
@@ -12476,6 +12916,20 @@ mod tests {
         let state_dir = temp.path().join("state");
         let seeded = startup_replay_summary_fixture(&state_dir, 1024);
         seeded.connection.execute("DELETE FROM runs WHERE id IN (SELECT run_id FROM replay_chunks WHERE data_file != ?1)", [&seeded.replay_file]).unwrap();
+        seeded
+            .connection
+            .execute(
+                "DELETE FROM replay_chunks WHERE data_file != ?1",
+                [&seeded.replay_file],
+            )
+            .unwrap();
+        seeded
+            .connection
+            .execute(
+                "DELETE FROM replay_owners WHERE retained_run_id IS NULL",
+                [],
+            )
+            .unwrap();
         let before = replay_coordinates(&seeded);
         drop(seeded);
         let (mut store, recovered) = StateStore::open(
@@ -12545,6 +12999,20 @@ mod tests {
         let state_dir = temp.path().join("state");
         let seeded = startup_replay_summary_fixture(&state_dir, 1024);
         seeded.connection.execute("DELETE FROM runs WHERE id IN (SELECT run_id FROM replay_chunks WHERE data_file != ?1)", [&seeded.replay_file]).unwrap();
+        seeded
+            .connection
+            .execute(
+                "DELETE FROM replay_chunks WHERE data_file != ?1",
+                [&seeded.replay_file],
+            )
+            .unwrap();
+        seeded
+            .connection
+            .execute(
+                "DELETE FROM replay_owners WHERE retained_run_id IS NULL",
+                [],
+            )
+            .unwrap();
         seeded
             .connection
             .execute("UPDATE replay_chunks SET data_offset=start_byte", [])
@@ -15596,14 +16064,13 @@ mod tests {
         persistence: &Persistence,
         info: &RunInfo,
         candidates: Vec<PersistentCandidate>,
+        decision: mpsc::Receiver<super::StageDecision>,
     ) -> mpsc::Receiver<Result<(), super::StageFailure>> {
         let prepared = persistence
             .prepare_start(&test_operation_key(info.id), info)
             .unwrap();
         let (ready, received) = mpsc::sync_channel(1);
-        let (decision, decided) = mpsc::sync_channel(1);
         let (completion, _completed) = mpsc::sync_channel(1);
-        decision.send(super::StageDecision::Commit).unwrap();
         assert!(
             persistence
                 .inner
@@ -15613,7 +16080,7 @@ mod tests {
                     candidates,
                     receipt: StartReceipt::pending(),
                     ready,
-                    decision: decided,
+                    decision,
                     completion,
                 })))
         );
@@ -15750,6 +16217,7 @@ mod tests {
             finalized.push(received);
         }
         let replacement = running_info(RunId::new());
+        let (replacement_decision, decided) = mpsc::sync_channel(1);
         let dependent = enqueue_staged_fixture(
             &persistence,
             &replacement,
@@ -15758,9 +16226,14 @@ mod tests {
                 test_operation_key(ids[0]),
                 terminal_metadata[0],
             )],
+            decided,
         );
         let independent = running_info(RunId::new());
-        let ready = enqueue_staged_fixture(&persistence, &independent, Vec::new());
+        let (independent_decision, decided) = mpsc::sync_channel(1);
+        independent_decision
+            .send(super::StageDecision::Commit)
+            .unwrap();
+        let ready = enqueue_staged_fixture(&persistence, &independent, Vec::new(), decided);
         let (second_page, second_release) = pause_maintenance_turn(&persistence);
         first_release.send(()).unwrap();
         second_page.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -15819,20 +16292,47 @@ mod tests {
                 .expect("original Finalize completes on the same actor")
                 .unwrap();
         }
-        let rejection = match dependent.recv_timeout(Duration::from_secs(5)).unwrap() {
-            Ok(()) => panic!(
-                "whole retained candidate must not fit the fixed 1 MiB atomic replacement window"
-            ),
-            Err(failure) => failure,
-        };
-        assert!(rejection.capacity && !rejection.fatal);
-        assert!(
-            rejection
-                .error
-                .to_string()
-                .contains("exact replacement exceeds"),
-            "original terminal snapshot is checked only after Finalize, then its real dirty-page charge is honestly rejected"
-        );
+        dependent
+            .recv_timeout(Duration::from_secs(5))
+            .expect("exact replacement is ready after the original Finalize")
+            .unwrap_or_else(|failure| {
+                panic!(
+                    "logical replacement fits the original 1 MiB atomic window: {}",
+                    failure.error
+                )
+            });
+        {
+            // The reader observes the previous committed terminal snapshot while
+            // the original actor holds the replacement until its decision.
+            let database = Connection::open_with_flags(
+                state_dir.join(DATABASE_FILE),
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .unwrap();
+            let old = load_recovered(&database, &state_dir.join(REPLAY_DIR)).unwrap();
+            let original_a = old.iter().find(|run| run.info.id == ids[0]).unwrap();
+            assert_eq!(original_a.info.state, exited_state());
+            assert_eq!(
+                original_a.replay.first_available_byte,
+                payload.len() as u64 + 1
+            );
+            let mut expected = vec![b'x'; usize::try_from(extents).unwrap() - payload.len() - 1];
+            expected.extend_from_slice(&payload);
+            expected.push(b'z');
+            assert_eq!(
+                original_a
+                    .replay
+                    .chunks
+                    .iter()
+                    .flat_map(|chunk| chunk.data.iter().copied())
+                    .collect::<Vec<_>>(),
+                expected,
+                "original terminal bytes include the accepted FIFO suffix before replacement"
+            );
+        }
+        replacement_decision
+            .send(super::StageDecision::Commit)
+            .unwrap();
         barrier
             .recv_timeout(Duration::from_secs(5))
             .unwrap()
@@ -15851,27 +16351,8 @@ mod tests {
         let (_, recovered) =
             Persistence::open_with_admission_limits(state_dir, &limits, None).unwrap();
         assert!(recovered.iter().any(|run| run.info.id == independent.id));
-        assert!(!recovered.iter().any(|run| run.info.id == replacement.id));
-        assert!(recovered.iter().any(|run| run.info.id == ids[0]));
-        let original_a = recovered.iter().find(|run| run.info.id == ids[0]).unwrap();
-        assert_eq!(original_a.info.state, exited_state());
-        assert_eq!(
-            original_a.replay.first_available_byte,
-            payload.len() as u64 + 1
-        );
-        let mut expected_a = vec![b'x'; usize::try_from(extents).unwrap() - payload.len() - 1];
-        expected_a.extend_from_slice(&payload);
-        expected_a.push(b'z');
-        assert_eq!(
-            original_a
-                .replay
-                .chunks
-                .iter()
-                .flat_map(|chunk| chunk.data.iter().copied())
-                .collect::<Vec<_>>(),
-            expected_a,
-            "rejected replacement preserves exact original terminal bytes including the newer FIFO suffix"
-        );
+        assert!(recovered.iter().any(|run| run.info.id == replacement.id));
+        assert!(!recovered.iter().any(|run| run.info.id == ids[0]));
         let original_b = recovered.iter().find(|run| run.info.id == ids[1]).unwrap();
         assert_eq!(original_b.info.state, exited_state());
         assert_eq!(original_b.replay.first_available_byte, payload.len() as u64);
@@ -19149,7 +19630,12 @@ mod tests {
         let durable = persistence
             .insert_start(&key, &running_info(id))
             .expect("insert terminal candidate");
-        durable.finalize(id, 42, replay(Vec::new()), exited_state());
+        durable.finalize(
+            id,
+            42,
+            replay(vec![chunk(0, b"old-run-bytes")]),
+            exited_state(),
+        );
         drop(durable);
         persistence.assert_exclusive_owner();
         drop(persistence);
@@ -19396,6 +19882,12 @@ mod tests {
                 ],
             )
             .expect("insert test Run row");
+        transaction
+            .execute(
+                super::reclaim::INSERT_RETAINED_REPLAY_OWNER,
+                [id.to_string()],
+            )
+            .expect("bind test replay to its Run");
         i64::try_from(actual_metadata).expect("test metadata fits SQLite")
     }
 
