@@ -486,7 +486,7 @@ mod tests {
     }
 
     #[test]
-    fn policy_optional_quotas_round_trip_through_private_v9_manifest() {
+    fn policy_optional_quotas_round_trip_through_versioned_manifest() {
         for quotas in [
             (None, None, None),
             (Some(128 * 1024), Some(8192), Some(4096)),
@@ -501,7 +501,7 @@ mod tests {
                 parsed.resources, manifest.resources,
                 "original configured quotas must survive planned exec unchanged"
             );
-            assert_eq!(parsed.schema, "ctxmux.daemon-handoff.v9");
+            assert_eq!(parsed.schema, HANDOFF_SCHEMA);
         }
     }
 
@@ -586,7 +586,7 @@ mod tests {
         );
 
         let parsed = read_fixture(&manifest).expect("read handed-off Stop ledger");
-        assert_eq!(parsed.schema, "ctxmux.daemon-handoff.v9");
+        assert_eq!(parsed.schema, HANDOFF_SCHEMA);
         assert_eq!(parsed.stop_operations, [operation]);
     }
 
