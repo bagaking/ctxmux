@@ -143,6 +143,7 @@ dependencies = [
  "ctxmux-protocol",
  "ctxmux-pty-signal",
  "ctxmux-remote",
+ "ctxmux-shared-memory",
  "ctxmux-sqlite-status",
  "ctxmux-test-support",
  "futures-util",
@@ -213,6 +214,13 @@ dependencies = [
  "serde",
  "serde_json",
  "sysinfo",
+]
+
+[[package]]
+name = "ctxmux-shared-memory"
+version = "0.1.0"
+dependencies = [
+ "libc",
 ]
 
 [[package]]

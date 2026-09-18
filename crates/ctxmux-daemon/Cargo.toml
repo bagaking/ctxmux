@@ -28,6 +28,7 @@ anyhow.workspace = true
 base64.workspace = true
 ctxmux-protocol = { path = "../ctxmux-protocol" }
 ctxmux-inherited-fd = { path = "../ctxmux-inherited-fd" }
+ctxmux-shared-memory = { path = "../ctxmux-shared-memory" }
 ctxmux-sqlite-status = { path = "../ctxmux-sqlite-status" }
 futures-util.workspace = true
 # Reuse portable-pty's existing nix version for getsid: its raw ID can

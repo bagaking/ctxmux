@@ -1,0 +1,15 @@
+[package]
+name = "ctxmux-shared-memory"
+description = "Process-independent volatile mappings for the local ctxmux persistence owner"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+libc.workspace = true
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"

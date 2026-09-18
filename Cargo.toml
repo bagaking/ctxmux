@@ -8,6 +8,7 @@ members = [
   "crates/ctxmux-pty-signal",
   "crates/ctxmux-process-stats",
   "crates/ctxmux-rss-sampler",
+  "crates/ctxmux-shared-memory",
   "crates/ctxmux-protocol",
   "crates/ctxmux-remote",
   "crates/ctxmux-sqlite-status",

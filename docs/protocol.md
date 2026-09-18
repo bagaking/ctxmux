@@ -816,10 +816,13 @@ multiple in-flight commands must demultiplex the single inbound stream by
 
 `RunInfo.durable_output_bytes` is `null` in memory-only mode. In persistent mode it
 is the highest contiguous output byte committed by the store actor and may
-lag the live `latest_output_bytes`. After restart, recovered `latest_output_bytes`, replay cursors,
-chunks, and truncation describe exactly that committed retained window. A late
-attachment receives either one `exited` event or one `interrupted` event after
-replay reassembly.
+lag the live `latest_output_bytes`. A same-host daemon restart in the same OS
+boot recovers the retained disk window and the ordered Native output published
+before disk commit. Reopened attachments can read that suffix while disk
+persistence is unavailable. The durable cursor continues to describe the
+last confirmed disk commit. Across a host reboot or power loss, the committed
+disk window defines recovery. A late attachment receives either one `exited`
+event or one `interrupted` event after replay reassembly.
 
 A latched persistence failure leaves `durable_output_bytes` at its committed
 head and marks the affected replay history as truncated. `TerminalContinuation`
@@ -1089,7 +1092,9 @@ Without `--state-dir`, Runs outlive CLI and SDK connections but not the daemon
 process, and `SIGHUP` is a logged no-op. With `--state-dir
 <dedicated-directory>`, one owner-only SQLite store recovers historical Run
 identity, exact `RunSpec`, lineage, terminal state, and the committed bounded
-replay window across cold daemon restart. On intentional `SIGHUP`, the daemon
+replay window across cold daemon restart. A daemon restart on the same OS boot
+also restores Native output published past that window. On intentional
+`SIGHUP`, the daemon
 instead performs an exec-in-place upgrade: its PID, state lock, live child and
 PTY masters, Runtime ID, daemon instance, input cursors and
 settled ledgers survive; the current listener is inherited, and publication

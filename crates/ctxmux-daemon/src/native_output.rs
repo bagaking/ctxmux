@@ -3,7 +3,7 @@
 //! Every output/transition/binding unlock wakes a reactor that actually deferred
 //! on that Run. A turn acquires raw admission before reading a PTY: a busy client
 //! view cannot make this actor read bytes and then wait with an unowned tail.
-use crate::{OutputLog, PersistenceMode, PersistentRun, Run};
+use crate::{OutputLog, PersistenceMode, PersistentRun, Run, published_output::PublishedOutput};
 use std::sync::{Mutex, MutexGuard, TryLockError, atomic::Ordering};
 
 /// Raw observations change only at real admission/retention, independently of
@@ -133,8 +133,26 @@ impl Run {
         } else {
             None
         };
+        let journal = if let Some(owner) = self.published_output.get() {
+            let durable = persistence.as_ref()?;
+            let guard = if let Some(guard) = self.try_owner(owner) {
+                guard
+            } else {
+                durable.request_output_wake();
+                self.try_owner(owner)?
+            };
+            Some(guard)
+        } else if self.persistence_mode == PersistenceMode::PersistentCapable {
+            // An unpublished start has no exact durable Run identity. The
+            // original native activation wakes this reader once it owns one.
+            return None;
+        } else {
+            None
+        };
         Some(NativeOutputTurn {
             run: self,
+            journal,
+            journal_unavailable: false,
             output,
             _transition: transition,
             persistence,
@@ -144,6 +162,8 @@ impl Run {
 
 pub(crate) struct NativeOutputTurn<'a> {
     run: &'a Run,
+    journal: Option<RunOwnerGuard<'a, PublishedOutput>>,
+    journal_unavailable: bool,
     output: RunOwnerGuard<'a, OutputLog>,
     _transition: Option<RunOwnerGuard<'a, ()>>,
     persistence: Option<PersistentRun>,
@@ -185,7 +205,8 @@ impl NativeOutputTurn<'_> {
             usize::try_from(protected.saturating_sub(self.output.first_available_byte()))
                 .unwrap_or(usize::MAX)
                 .min(self.output.retained_bytes());
-        self.run
+        let capacity = self
+            .run
             .retention_budget
             .available_for_read(
                 self.run.id,
@@ -193,7 +214,36 @@ impl NativeOutputTurn<'_> {
                     .min(self.run.retention_budget.per_run_limit()),
                 reclaimable,
             )
-            .min(per_run_available)
+            .min(per_run_available);
+        if capacity == 0 {
+            return 0;
+        }
+        let Some(journal) = self.journal.as_mut() else {
+            return capacity;
+        };
+        match journal.reserve(self.run.id, self.output.latest_output_bytes()) {
+            Ok(available) => {
+                if available == 0
+                    && let Some(durable) = &self.persistence
+                {
+                    durable.request_output_wake();
+                }
+                capacity.min(available)
+            }
+            Err(error) => {
+                self.journal_unavailable = true;
+                if journal.funding_error_changed(&error) {
+                    let _ = crate::diagnostics::record(format_args!(
+                        "ctxmuxd cannot fund same-boot output for {}: {error}",
+                        self.run.id
+                    ));
+                }
+                0
+            }
+        }
+    }
+    pub(crate) fn journal_unavailable(&self) -> bool {
+        self.journal_unavailable
     }
     pub(crate) fn has_unoffered(&self) -> bool {
         self.run.persistence_mode == PersistenceMode::PersistentCapable
@@ -205,6 +255,20 @@ impl NativeOutputTurn<'_> {
     }
     pub(crate) fn record(mut self, data: &[u8]) -> bool {
         let run = self.run;
+        if let Some(journal) = self.journal.as_mut() {
+            journal.publish(
+                run.id,
+                self.persistence
+                    .as_ref()
+                    .expect("published output has a durable Run")
+                    .output_epoch(),
+                self.output.latest_output_bytes(),
+                data,
+            );
+        }
+        // An actor settlement can now reuse unrelated slots. This Run's new
+        // span cannot be settled before the original OutputLog offers it.
+        self.journal.take();
         run.record_output_locked(data.into(), &mut self.output, self.persistence.as_ref());
         let unoffered = self.has_unoffered();
         drop(self);
@@ -214,5 +278,13 @@ impl NativeOutputTurn<'_> {
     }
     pub(crate) fn mark_source_gap(&mut self) -> u64 {
         self.output.mark_source_gap()
+    }
+}
+
+impl Drop for NativeOutputTurn<'_> {
+    fn drop(&mut self) {
+        if let Some(journal) = &mut self.journal {
+            journal.retire_unpublished();
+        }
     }
 }

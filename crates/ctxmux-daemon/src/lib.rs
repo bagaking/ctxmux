@@ -45,6 +45,7 @@ mod native_service;
 mod native_session;
 mod native_spawn_env;
 mod persistence;
+mod published_output;
 mod qualification_stats;
 pub mod resources;
 mod retention;
@@ -2414,14 +2415,7 @@ impl RunManager {
             .into_iter()
             .map(|recovered| {
                 let operation_key = recovered.operation_key.clone();
-                let metadata_bytes = recovered.metadata_bytes;
-                let durable = persistence.recovered_run(
-                    recovered
-                        .info
-                        .durable_output_bytes
-                        .unwrap_or(recovered.info.latest_output_bytes),
-                    metadata_bytes,
-                );
+                let durable = persistence.recovered_run_with_output(&recovered);
                 let metadata_owner = durable.metadata_bytes_owner();
                 (
                     operation_key,
@@ -2529,14 +2523,7 @@ impl RunManager {
         let mut runs = Vec::with_capacity(recovered.len());
         for recovered in recovered {
             let operation_key = recovered.operation_key.clone();
-            let metadata_bytes = recovered.metadata_bytes;
-            let durable = persistence.recovered_run(
-                recovered
-                    .info
-                    .durable_output_bytes
-                    .unwrap_or(recovered.info.latest_output_bytes),
-                metadata_bytes,
-            );
+            let durable = persistence.recovered_run_with_output(&recovered);
             let metadata_owner = durable.metadata_bytes_owner();
             let run = if let Some((master_fd, child_pid, input_state)) =
                 adopt.remove(&recovered.info.id)
@@ -4036,6 +4023,7 @@ struct Run {
     /// Shares the actor's actual COMMIT cursor after its one durable binding.
     /// Observation must not wait for a persistence publication transition.
     durable_output_head: OnceLock<Arc<AtomicU64>>,
+    published_output: OnceLock<Arc<Mutex<published_output::PublishedOutput>>>,
     durable_offered_head: OnceLock<Arc<AtomicU64>>,
     durable_capacity_blocked: OnceLock<Arc<AtomicBool>>,
     published_output_pressure: AtomicBool,
@@ -4756,6 +4744,7 @@ impl Run {
             persistence_unlocked: Notify::new(),
             persistence_transition: Mutex::new(()),
             durable_output_head: std::sync::OnceLock::new(),
+            published_output: OnceLock::new(),
             durable_offered_head: std::sync::OnceLock::new(),
             durable_capacity_blocked: std::sync::OnceLock::new(),
             published_output_pressure: AtomicBool::new(false),
@@ -5084,6 +5073,7 @@ impl Run {
             persistence_unlocked: Notify::new(),
             persistence_transition: Mutex::new(()),
             durable_output_head: std::sync::OnceLock::new(),
+            published_output: OnceLock::new(),
             durable_offered_head: std::sync::OnceLock::new(),
             durable_capacity_blocked: std::sync::OnceLock::new(),
             published_output_pressure: AtomicBool::new(false),
@@ -5185,6 +5175,7 @@ impl Run {
             persistence_unlocked: Notify::new(),
             persistence_transition: Mutex::new(()),
             durable_output_head: std::sync::OnceLock::new(),
+            published_output: OnceLock::new(),
             durable_offered_head: std::sync::OnceLock::new(),
             durable_capacity_blocked: std::sync::OnceLock::new(),
             published_output_pressure: AtomicBool::new(false),
@@ -5369,6 +5360,7 @@ impl Run {
             persistence_unlocked: Notify::new(),
             persistence_transition: Mutex::new(()),
             durable_output_head: std::sync::OnceLock::new(),
+            published_output: OnceLock::new(),
             durable_offered_head: std::sync::OnceLock::new(),
             durable_capacity_blocked: std::sync::OnceLock::new(),
             published_output_pressure: AtomicBool::new(false),
@@ -5504,6 +5496,7 @@ impl Run {
             persistence_unlocked: Notify::new(),
             persistence_transition: Mutex::new(()),
             durable_output_head: std::sync::OnceLock::new(),
+            published_output: OnceLock::new(),
             durable_offered_head: std::sync::OnceLock::new(),
             durable_capacity_blocked: std::sync::OnceLock::new(),
             published_output_pressure: AtomicBool::new(false),
@@ -6288,6 +6281,14 @@ impl Run {
         if mutex_lock(&self.state).is_running() || self.attachments.load(Ordering::Acquire) != 0 {
             return None;
         }
+        // A crash-recovered terminal Run can still own publicly visible
+        // replay above the committed cursor. Its original storage debt remains
+        // funded until completion, so automatic collection cannot consume it.
+        if let Some(head) = self.durable_output_head.get()
+            && head.load(Ordering::Acquire) < self.output.snapshot().latest_output_bytes
+        {
+            return None;
+        }
         let ordinal = *self.terminal_ordinal.get()?;
         let backend_is_quiescent = match &self.incarnation_control {
             Some(RunControl::Native(control)) => control.closed_quiescence_result().is_ok(),
@@ -6352,6 +6353,8 @@ impl Run {
     }
 
     fn bind_durable_output_head(&self, persistence: &PersistentRun) {
+        self.published_output
+            .get_or_init(|| persistence.published_output());
         self.durable_capacity_blocked
             .get_or_init(|| persistence.capacity_blocked_flag());
         self.durable_offered_head
@@ -6400,6 +6403,9 @@ impl Run {
             // watermark stays at 0, so the next push re-sends from there rather
             // than a delta that would strand these bytes.
             let _accepted = persistence.append(self.id, replay);
+        }
+        if let Some(native) = &self.native_runs {
+            native.owner_wake().wake();
         }
     }
 
@@ -9379,6 +9385,7 @@ mod tests {
             persistence_unlocked: Notify::new(),
             persistence_transition: Mutex::new(()),
             durable_output_head: std::sync::OnceLock::new(),
+            published_output: std::sync::OnceLock::new(),
             durable_offered_head: std::sync::OnceLock::new(),
             durable_capacity_blocked: std::sync::OnceLock::new(),
             published_output_pressure: AtomicBool::new(false),
@@ -13548,6 +13555,7 @@ mod tests {
             persistence_unlocked: Notify::new(),
             persistence_transition: Mutex::new(()),
             durable_output_head: std::sync::OnceLock::new(),
+            published_output: std::sync::OnceLock::new(),
             durable_offered_head: std::sync::OnceLock::new(),
             durable_capacity_blocked: std::sync::OnceLock::new(),
             published_output_pressure: AtomicBool::new(false),

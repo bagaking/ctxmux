@@ -596,6 +596,13 @@ The important guarantees are behavioral, not implied by lock types.
   nothing and leaves the previously confirmed size in place.
 - In persistent mode `durable_output_bytes` advances only after the store actor
   commits a contiguous replay batch. Live `latest_output_bytes` may be ahead.
+  A persistent Native PTY takes bounded shared-memory credit before its read
+  and seals the bytes before exposing them through either attachment view.
+  On same-boot daemon replacement, the state-directory lock and original
+  Runtime and Run identities authorize recovering the contiguous suffix into
+  the existing replay path. The actor settles that suffix through the same
+  disk batches and releases shared credit only after confirmed settlement.
+  Shared pages vanish on host reboot.
   The actor collects Appends for at most 10 ms from the first collected Append,
   or until the existing 1 MiB payload ceiling. Subsequent arrivals do not reset
   that deadline. Collection happens before opening a store transaction and can

@@ -623,6 +623,11 @@ fn removable_errno(errno: i32) -> bool {
     )
 }
 
+struct RecoveredOutputHead {
+    committed: Arc<AtomicU64>,
+    offered: u64,
+}
+
 pub(crate) struct RecoveredRun {
     pub(crate) operation_key: CreateOperationKey,
     pub(crate) info: RunInfo,
@@ -782,6 +787,8 @@ pub(crate) struct EffectiveStoragePolicy {
 
 struct PersistenceInner {
     resources: ResourceLimits,
+    published_output: Arc<Mutex<crate::published_output::PublishedOutput>>,
+    recovered_output_heads: Mutex<HashMap<RunId, RecoveredOutputHead>>,
     effective_storage: Arc<Mutex<EffectiveStoragePolicy>>,
     lifecycle_space: Arc<tokio::sync::Notify>,
     output_wake: Arc<Mutex<Option<crate::native_runtime::OwnerWake>>>,
@@ -1113,7 +1120,7 @@ enum MaintenanceSettlement {
         path: PathBuf,
         identity: (u64, u64),
         before: u64,
-        heads: Vec<(Arc<AtomicU64>, u64)>,
+        heads: Vec<(RunId, Arc<AtomicU64>, u64)>,
         metadata: Option<(Arc<AtomicU64>, u64)>,
         terminal: Option<RunId>,
     },
@@ -1511,6 +1518,14 @@ impl PersistentRun {
     #[cfg(test)]
     pub(crate) fn durable_head(&self) -> u64 {
         self.durable_head.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn published_output(&self) -> Arc<Mutex<crate::published_output::PublishedOutput>> {
+        Arc::clone(&self.persistence.inner.published_output)
+    }
+
+    pub(crate) fn output_epoch(&self) -> &str {
+        &self.persistence.inner.epoch
     }
 
     pub(crate) fn durable_head_owner(&self) -> Arc<AtomicU64> {
@@ -2108,7 +2123,15 @@ impl Persistence {
                 );
             })
             .map_err(|error| PersistenceError::ActorStart(error.to_string()))?;
-        let (runtime_id, epoch, state_lock, recovered, effective_storage) = match init_rx.recv() {
+        let (
+            runtime_id,
+            epoch,
+            state_lock,
+            recovered,
+            effective_storage,
+            published_output,
+            recovered_output_heads,
+        ) = match init_rx.recv() {
             Ok(Ok(initialized)) => initialized,
             Ok(Err(error)) => {
                 let _ = join.join();
@@ -2121,6 +2144,8 @@ impl Persistence {
         };
         let persistence = Self {
             inner: Arc::new(PersistenceInner {
+                published_output,
+                recovered_output_heads: Mutex::new(recovered_output_heads),
                 effective_storage,
                 resources: admission_limits.resources,
                 lifecycle_space,
@@ -2640,6 +2665,21 @@ impl Persistence {
         )
     }
 
+    pub(crate) fn recovered_run_with_output(&self, recovered: &RecoveredRun) -> PersistentRun {
+        let head = recovered
+            .info
+            .durable_output_bytes
+            .unwrap_or(recovered.info.latest_output_bytes);
+        let mut binding = self.recovered_run(head, recovered.metadata_bytes);
+        if let Some(output) =
+            mutex_lock(&self.inner.recovered_output_heads).remove(&recovered.info.id)
+        {
+            binding.durable_head = output.committed;
+            binding.offered_head = Arc::new(AtomicU64::new(output.offered));
+        }
+        binding
+    }
+
     pub(crate) fn recovered_run(&self, durable_head: u64, metadata_bytes: u64) -> PersistentRun {
         PersistentRun {
             persistence: self.clone(),
@@ -2951,6 +2991,8 @@ type ActorInit = Result<
         Arc<StateLockGuard>,
         Vec<RecoveredRun>,
         Arc<Mutex<EffectiveStoragePolicy>>,
+        Arc<Mutex<crate::published_output::PublishedOutput>>,
+        HashMap<RunId, RecoveredOutputHead>,
     ),
     PersistenceError,
 >;
@@ -3018,18 +3060,36 @@ fn actor_main(
         }
     };
     store.upgrade_audit = Arc::clone(upgrade_audit);
+    let mut pending = VecDeque::new();
+    let mut recovered_output_heads = HashMap::new();
+    for (id, (replay, durable_head)) in std::mem::take(&mut store.recovered_output_debt) {
+        recovered_output_heads.insert(
+            id,
+            RecoveredOutputHead {
+                committed: Arc::clone(&durable_head),
+                offered: replay.latest_output_bytes,
+            },
+        );
+        pending.push_back(Command::Append {
+            id,
+            replay,
+            durable_head,
+        });
+    }
+    queue_depth.store(pending.len(), Ordering::Release);
     let init_payload = Ok((
         store.runtime_id,
         store.epoch.clone(),
         Arc::clone(&store.state_lock),
         recovered,
         Arc::clone(&store.effective_storage),
+        Arc::clone(&store.published_output),
+        recovered_output_heads,
     ));
     if init.send(init_payload).is_err() {
         return;
     }
 
-    let mut pending = VecDeque::new();
     let mut pending_lifecycle = None;
     let mut lifecycle_pending = VecDeque::new();
     let mut lifecycle_yielded = false;
@@ -3205,7 +3265,17 @@ fn actor_main(
                                 // loop's own next turn finds the command. Polling
                                 // both channels instead would cost idle wakeups,
                                 // which this daemon spent a round driving to zero.
-                                let next = if capacity_blocked.load(Ordering::Acquire)
+                                let now = Instant::now();
+                                let idle_retirement =
+                                    mutex_lock(&store.published_output).idle_retirement(now);
+                                // A Native reader could have deferred on that
+                                // same short lock. Wake it before parking here.
+                                if output_wake_requested.swap(false, Ordering::AcqRel)
+                                    && let Some(wake) = &*mutex_lock(output_wake)
+                                {
+                                    wake.wake();
+                                }
+                                let storage_check = (capacity_blocked.load(Ordering::Acquire)
                                     && (recovery_retry.is_some()
                                         || (external_capacity
                                             && (filesystem_debt
@@ -3213,17 +3283,16 @@ fn actor_main(
                                                     |(pages, free, limit, _)| {
                                                         pages < limit || *free > 0
                                                     },
-                                                ))))
-                                {
-                                    // A filesystem can regain space without a
-                                    // client command. Observe that funding only;
-                                    // unchanged capacity never reruns a mutation.
-                                    match receiver.recv_timeout(recovery_retry.map_or(
-                                        STORAGE_RETRY_INTERVAL,
-                                        |deadline| {
-                                            deadline.saturating_duration_since(Instant::now())
-                                        },
-                                    )) {
+                                                )))))
+                                .then(|| recovery_retry.unwrap_or(now + STORAGE_RETRY_INTERVAL));
+                                let deadline =
+                                    idle_retirement.into_iter().chain(storage_check).min();
+                                let next = if let Some(deadline) = deadline {
+                                    // Only existing recovery work or one empty
+                                    // shared mapping can set a parked deadline.
+                                    match receiver.recv_timeout(
+                                        deadline.saturating_duration_since(Instant::now()),
+                                    ) {
                                         Err(mpsc::RecvTimeoutError::Timeout) => {
                                             Ok(Command::LifecycleWake)
                                         }
@@ -4561,6 +4630,9 @@ impl StartupBatch<'_> {
 }
 
 struct StateStore {
+    recovered_output_debt: HashMap<RunId, (OutputReplay, Arc<AtomicU64>)>,
+    recovered_output_through: HashMap<RunId, u64>,
+    published_output: Arc<Mutex<crate::published_output::PublishedOutput>>,
     upgrade_audit: Arc<UpgradeAuditSlot>,
     state_dir: PathBuf,
     replay_dir: PathBuf,
@@ -4914,8 +4986,17 @@ impl StateStore {
             } => {
                 require_path_identity(path, *identity)?;
                 if committed {
-                    for (head, value) in heads {
+                    let mut output = mutex_lock(&self.published_output);
+                    for (id, head, value) in heads {
                         head.store(*value, Ordering::Release);
+                        output.confirm(*id, *value);
+                        if self
+                            .recovered_output_through
+                            .get(id)
+                            .is_some_and(|through| *through <= *value)
+                        {
+                            self.recovered_output_through.remove(id);
+                        }
                     }
                     if let Some((owner, bytes)) = metadata {
                         owner.store(*bytes, Ordering::Release);
@@ -5338,7 +5419,16 @@ impl StateStore {
         .collect::<Result<Vec<_>, _>>()?
         .try_into()
         .expect("five original owned paths");
+        let published_output = crate::published_output::PublishedOutput::open(
+            state_dir,
+            runtime_id,
+            admission_limits.resources.hot_output_bytes,
+        )
+        .map_err(|error| PersistenceError::io(state_dir, error))?;
         let mut store = Self {
+            published_output: Arc::new(Mutex::new(published_output)),
+            recovered_output_debt: HashMap::new(),
+            recovered_output_through: HashMap::new(),
             upgrade_audit: Arc::new(UpgradeAuditSlot::default()),
             recovery_identity,
             unresolved: None,
@@ -5417,13 +5507,76 @@ impl StateStore {
         )?;
         store.normalize_startup()?;
         store.validate_normalized_startup(validated_data_version)?;
-        let recovered = load_recovered_bounded(
-            &store.connection,
-            &store.replay_dir,
-            store.admission_limits.resources,
-        )?;
+        store.prepare_published_output_recovery()?;
+        let mut resources = store.admission_limits.resources;
+        let pending_bytes: u64 = store
+            .recovered_output_debt
+            .values()
+            .map(|(replay, _)| replay_payload(replay) as u64)
+            .sum();
+        resources.hot_output_bytes = resources.hot_output_bytes.saturating_sub(pending_bytes);
+        let mut recovered =
+            load_recovered_bounded(&store.connection, &store.replay_dir, resources)?;
+        for run in &mut recovered {
+            if let Some((pending, _)) = store.recovered_output_debt.get(&run.info.id) {
+                // The checked suffix enters the original bounded hot replay.
+                // Disk reads still own older pages, and the durable cursor
+                // advances only on the original actor's confirmed transaction.
+                run.replay.chunks.extend(pending.chunks.iter().cloned());
+                run.replay.latest_output_bytes = pending.latest_output_bytes;
+                run.info.latest_output_bytes = pending.latest_output_bytes;
+            }
+        }
         store.validate_files()?;
         Ok((store, recovered))
+    }
+
+    fn prepare_published_output_recovery(&mut self) -> Result<(), PersistenceError> {
+        let recovered = {
+            let mut output = mutex_lock(&self.published_output);
+            let owners: Vec<_> = output
+                .recovered_runs()
+                .map(|(id, epoch)| (id, epoch.to_owned()))
+                .collect();
+            let mut recovered = Vec::new();
+            for (id, epoch) in owners {
+                let (original_epoch, floor, head, truncated): (String, i64, i64, bool) = self
+                    .connection
+                    .query_row(
+                        "SELECT source_epoch, durable_first_available_byte, durable_output_bytes,
+                                replay_truncated FROM runs WHERE id = ?1",
+                        [id.to_string()],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                    )
+                    .map_err(|error| PersistenceError::database_at(&self.connection, error))?;
+                if original_epoch != epoch {
+                    return Err(PersistenceError::Corrupt(format!(
+                        "shared output belongs to a different incarnation of Run {id}"
+                    )));
+                }
+                let durable_head = nonnegative_u64(head, "shared output durable head")?;
+                output.confirm(id, durable_head);
+                let chunks = output
+                    .chunks(id, durable_head)
+                    .map_err(|error| PersistenceError::io(&self.state_dir, error))?;
+                if let Some(last) = chunks.last() {
+                    let replay = OutputReplay {
+                        first_available_byte: nonnegative_u64(floor, "shared output replay floor")?,
+                        latest_output_bytes: last.end_byte,
+                        chunks,
+                        truncated,
+                    };
+                    recovered.push((id, replay, Arc::new(AtomicU64::new(durable_head))));
+                }
+            }
+            recovered
+        };
+        for (id, replay, head) in recovered {
+            self.recovered_output_through
+                .insert(id, replay.latest_output_bytes);
+            self.recovered_output_debt.insert(id, (replay, head));
+        }
+        Ok(())
     }
 
     /// A resource observation cannot take away valid cold reads. Necessary
@@ -7395,6 +7548,14 @@ impl StateStore {
             usize::try_from(self.admission_limits.resources.wal_checkpoint_bytes / WAL_FRAME_BYTES)
                 .expect("validated WAL row funding fits usize")
                 .max(1);
+        let recovered_output: HashMap<_, _> = batch
+            .iter()
+            .filter_map(|(id, _, _)| {
+                self.recovered_output_through
+                    .get(id)
+                    .map(|head| (*id, *head))
+            })
+            .collect();
         let committed =
             self.commit_maintenance_batch_with_admission(witness, true, |transaction| {
                 let mut cursor_updates = HashMap::new();
@@ -7405,6 +7566,7 @@ impl StateStore {
                         &replay,
                         &mut writer,
                         effective.durable_run_output_bytes,
+                        recovered_output.get(&id).copied(),
                     )?;
                     let head = read_run_head(transaction, id)?;
                     cursor_updates.insert(id, head);
@@ -7508,7 +7670,7 @@ impl StateStore {
                         heads: batch
                             .iter()
                             .filter_map(|(id, _, head)| {
-                                updates.get(id).map(|value| (Arc::clone(head), *value))
+                                updates.get(id).map(|value| (*id, Arc::clone(head), *value))
                             })
                             .collect(),
                         metadata,
@@ -7531,9 +7693,20 @@ impl StateStore {
         self.test_hooks
             .append_transaction_commits
             .fetch_add(1, Ordering::AcqRel);
-        for (id, _, durable_head) in batch {
-            if let Some(head) = cursor_updates.get(id) {
-                durable_head.store(*head, Ordering::Release);
+        {
+            let mut output = mutex_lock(&self.published_output);
+            for (id, _, durable_head) in batch {
+                if let Some(head) = cursor_updates.get(id) {
+                    durable_head.store(*head, Ordering::Release);
+                    output.confirm(*id, *head);
+                    if self
+                        .recovered_output_through
+                        .get(id)
+                        .is_some_and(|through| *through <= *head)
+                    {
+                        self.recovered_output_through.remove(id);
+                    }
+                }
             }
         }
         if let Some((metadata_owner, metadata_bytes)) = terminal_metadata {
@@ -10673,8 +10846,14 @@ fn append_replay_external(
         .open(&path)
         .map_err(|source| PersistenceError::io(&path, source))?;
     let mut writer = ReplayFileWriter::open(replay_dir, replay_file)?;
-    let evicted =
-        append_replay_with_storage(transaction, id, replay, &mut writer, PER_RUN_REPLAY_BYTES)?;
+    let evicted = append_replay_with_storage(
+        transaction,
+        id,
+        replay,
+        &mut writer,
+        PER_RUN_REPLAY_BYTES,
+        None,
+    )?;
     writer.sync()?;
     Ok(evicted)
 }
@@ -10685,6 +10864,7 @@ fn append_replay_with_storage(
     replay: &OutputReplay,
     writer: &mut ReplayFileWriter,
     replay_limit: u64,
+    reviewed_recovery_through: Option<u64>,
 ) -> Result<bool, PersistenceError> {
     let id_text = id.to_string();
     let (durable_oldest, durable_head, replay_bytes, state_kind): (
@@ -10705,10 +10885,9 @@ fn append_replay_with_storage(
         .map_err(|error| PersistenceError::database_at(transaction, error))?;
     let durable_head_unsigned = nonnegative_u64(durable_head, "durable head")?;
     if state_kind != "running"
-        && replay
-            .chunks
-            .iter()
-            .any(|chunk| chunk.end_byte > durable_head_unsigned)
+        && replay.chunks.iter().any(|chunk| {
+            chunk.end_byte > durable_head_unsigned.max(reviewed_recovery_through.unwrap_or(0))
+        })
     {
         return Err(PersistenceError::Mutation(format!(
             "cannot advance replay for terminal Run {id}"

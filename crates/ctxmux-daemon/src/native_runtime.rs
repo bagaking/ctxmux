@@ -38,6 +38,7 @@ use crate::{
 // cleanup admission; the two limits describe different resources.
 const OUTPUT_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 pub(crate) const OUTPUT_READ_BUFFER_BYTES: usize = 8192;
+const SHARED_OUTPUT_RECHECK_INTERVAL: Duration = Duration::from_millis(250);
 
 type AfterWait = Box<dyn FnOnce() + Send + 'static>;
 
@@ -313,6 +314,7 @@ impl NativeRunRegistration {
             output: Some(OutputOwner {
                 paused: false,
                 pending_offer: false,
+                shared_output_retry: None,
                 reader: self
                     .reader
                     .take()
@@ -724,6 +726,7 @@ struct OutputOwner {
     reader: File,
     paused: bool,
     pending_offer: bool,
+    shared_output_retry: Option<Instant>,
     _control: NativeControlOwner,
     _guard: GaugeGuard,
 }
@@ -1724,7 +1727,11 @@ fn poll_deadline(entries: &[NativeEntry], signal_driven: &AtomicBool) -> Option<
                 _ => None,
             };
             let terminal_deadline = entry.terminal.as_ref().map(|terminal| terminal.deadline);
-            [stop_deadline, terminal_deadline]
+            let shared_output_retry = entry
+                .output
+                .as_ref()
+                .and_then(|output| output.shared_output_retry);
+            [stop_deadline, terminal_deadline, shared_output_retry]
         })
         .flatten()
         .min();
@@ -1755,7 +1762,6 @@ fn poll_and_read_outputs(
     resources: crate::ResourceLimits,
     fair_start: &mut usize,
 ) -> Result<bool, NativeServiceFailure> {
-    let deadline = poll_deadline(entries, signal_driven);
     let mut input_files = Vec::new();
     for (index, entry) in entries.iter_mut().enumerate() {
         entry
@@ -1767,10 +1773,19 @@ fn poll_and_read_outputs(
         if let Some(output) = &mut entry.output
             && let Some(run) = entry.run.upgrade()
         {
-            if output.paused || output.pending_offer {
+            if (output.paused || output.pending_offer)
+                && output
+                    .shared_output_retry
+                    .is_none_or(|retry| retry <= Instant::now())
+            {
+                output.shared_output_retry = None;
                 if let Some(mut turn) = run.try_output_turn() {
                     output.paused = turn.capacity() == 0;
                     output.pending_offer = turn.has_unoffered();
+                    if turn.journal_unavailable() {
+                        output.shared_output_retry =
+                            Some(Instant::now() + SHARED_OUTPUT_RECHECK_INTERVAL);
+                    }
                 } else {
                     output.paused = true;
                 }
@@ -1780,6 +1795,7 @@ fn poll_and_read_outputs(
             run.native_output_pressure(output.paused);
         }
     }
+    let deadline = poll_deadline(entries, signal_driven);
     // Each descriptor is a borrow of an existing owned FD. Input and output
     // may share an OFD, so every syscall handles WouldBlock as readiness loss.
     let mut poll_fds = vec![PollFd::new(&*wake_reader, PollFlags::IN)];
@@ -1901,6 +1917,10 @@ fn poll_and_read_outputs(
         if capacity == 0 {
             if let Some(output) = &mut entries[index].output {
                 output.paused = true;
+                if turn.journal_unavailable() {
+                    output.shared_output_retry =
+                        Some(Instant::now() + SHARED_OUTPUT_RECHECK_INTERVAL);
+                }
             }
             continue;
         }
