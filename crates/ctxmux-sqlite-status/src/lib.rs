@@ -23,8 +23,8 @@ pub struct CacheStatus {
     pub spills: u64,
 }
 
-/// Read the operating-system error retained by this exact SQLite connection.
-/// Call immediately after a failed SQLite operation, before issuing more SQL.
+/// Read the operating-system error retained by this exact `SQLite` connection.
+/// Call immediately after a failed `SQLite` operation, before issuing more SQL.
 /// A missing/zero observation is unknown, not proof of a particular cause.
 #[must_use]
 #[allow(unsafe_code)]
