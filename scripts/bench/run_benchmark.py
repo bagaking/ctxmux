@@ -105,11 +105,12 @@ def storage_sample(directory):
 
 
 def host_sample():
-    facts = {}
+    facts = {"monotonic": time.monotonic()}
     for name, path in {
         "cpu_stat": "/sys/fs/cgroup/cpu.stat", "cpu_pressure": "/sys/fs/cgroup/cpu.pressure",
         "memory_current": "/sys/fs/cgroup/memory.current", "memory_peak": "/sys/fs/cgroup/memory.peak",
-        "memory_events": "/sys/fs/cgroup/memory.events", "pids_current": "/sys/fs/cgroup/pids.current",
+        "memory_stat": "/sys/fs/cgroup/memory.stat", "memory_events": "/sys/fs/cgroup/memory.events",
+        "pids_current": "/sys/fs/cgroup/pids.current",
         "pids_events": "/sys/fs/cgroup/pids.events", "io_stat": "/sys/fs/cgroup/io.stat",
         "host_cpu_stat": "/proc/stat", "host_load": "/proc/loadavg", "pty_nr": "/proc/sys/kernel/pty/nr",
     }.items():
