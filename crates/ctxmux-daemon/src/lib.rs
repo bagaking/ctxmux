@@ -4020,12 +4020,9 @@ struct Run {
     persistence_unlocked: Notify,
     persistence_transition: Mutex<()>,
     persistence: Mutex<PersistenceBinding>,
-    /// Shares the actor's actual COMMIT cursor after its one durable binding.
-    /// Observation must not wait for a persistence publication transition.
-    durable_output_head: OnceLock<Arc<AtomicU64>>,
-    published_output: OnceLock<Arc<Mutex<published_output::PublishedOutput>>>,
-    durable_offered_head: OnceLock<Arc<AtomicU64>>,
-    durable_capacity_blocked: OnceLock<Arc<AtomicBool>>,
+    /// Shares the actor's output facts without waiting for the persistence
+    /// publication transition. Initialize all observations at one boundary.
+    durable_output: OnceLock<persistence::OutputBinding>,
     published_output_pressure: AtomicBool,
     attachments: AtomicUsize,
     qualification_stats: QualificationStats,
@@ -4735,10 +4732,7 @@ impl Run {
             output_unlocked: Notify::new(),
             persistence_unlocked: Notify::new(),
             persistence_transition: Mutex::new(()),
-            durable_output_head: std::sync::OnceLock::new(),
-            published_output: OnceLock::new(),
-            durable_offered_head: std::sync::OnceLock::new(),
-            durable_capacity_blocked: std::sync::OnceLock::new(),
+            durable_output: OnceLock::new(),
             published_output_pressure: AtomicBool::new(false),
             persistence: Mutex::new(PersistenceBinding::Disabled),
             attachments: AtomicUsize::new(0),
@@ -5064,10 +5058,7 @@ impl Run {
             output_unlocked: Notify::new(),
             persistence_unlocked: Notify::new(),
             persistence_transition: Mutex::new(()),
-            durable_output_head: std::sync::OnceLock::new(),
-            published_output: OnceLock::new(),
-            durable_offered_head: std::sync::OnceLock::new(),
-            durable_capacity_blocked: std::sync::OnceLock::new(),
+            durable_output: OnceLock::new(),
             published_output_pressure: AtomicBool::new(false),
             persistence: Mutex::new(match config.persistence_mode {
                 PersistenceMode::MemoryOnly => PersistenceBinding::Disabled,
@@ -5092,7 +5083,7 @@ impl Run {
     /// No strong index reference interferes with exact Run collection.
     fn register_retention(run: Arc<Self>) -> Arc<Self> {
         if let Some(durable) = run.lock_owner(&run.persistence).durable() {
-            run.bind_durable_output_head(durable);
+            run.bind_durable_output(durable);
         }
         if let Some(service) = &run.native_service {
             service.bind(&run);
@@ -5166,10 +5157,7 @@ impl Run {
             output_unlocked: Notify::new(),
             persistence_unlocked: Notify::new(),
             persistence_transition: Mutex::new(()),
-            durable_output_head: std::sync::OnceLock::new(),
-            published_output: OnceLock::new(),
-            durable_offered_head: std::sync::OnceLock::new(),
-            durable_capacity_blocked: std::sync::OnceLock::new(),
+            durable_output: OnceLock::new(),
             published_output_pressure: AtomicBool::new(false),
             persistence: Mutex::new(PersistenceBinding::Disabled),
             attachments: AtomicUsize::new(0),
@@ -5351,10 +5339,7 @@ impl Run {
             output_unlocked: Notify::new(),
             persistence_unlocked: Notify::new(),
             persistence_transition: Mutex::new(()),
-            durable_output_head: std::sync::OnceLock::new(),
-            published_output: OnceLock::new(),
-            durable_offered_head: std::sync::OnceLock::new(),
-            durable_capacity_blocked: std::sync::OnceLock::new(),
+            durable_output: OnceLock::new(),
             published_output_pressure: AtomicBool::new(false),
             persistence: Mutex::new(PersistenceBinding::Active(persistence)),
             attachments: AtomicUsize::new(0),
@@ -5487,10 +5472,7 @@ impl Run {
             output_unlocked: Notify::new(),
             persistence_unlocked: Notify::new(),
             persistence_transition: Mutex::new(()),
-            durable_output_head: std::sync::OnceLock::new(),
-            published_output: OnceLock::new(),
-            durable_offered_head: std::sync::OnceLock::new(),
-            durable_capacity_blocked: std::sync::OnceLock::new(),
+            durable_output: OnceLock::new(),
             published_output_pressure: AtomicBool::new(false),
             persistence: Mutex::new(PersistenceBinding::Active(persistence)),
             attachments: AtomicUsize::new(0),
@@ -5628,16 +5610,9 @@ impl Run {
     fn native_output_pressure(&self, pressured: bool) {
         let pressured = pressured
             || self
-                .durable_capacity_blocked
+                .durable_output
                 .get()
-                .is_some_and(|blocked| blocked.load(Ordering::Acquire))
-                && self
-                    .durable_offered_head
-                    .get()
-                    .zip(self.durable_output_head.get())
-                    .is_some_and(|(offered, committed)| {
-                        offered.load(Ordering::Acquire) > committed.load(Ordering::Acquire)
-                    });
+                .is_some_and(persistence::OutputBinding::has_capacity_debt);
         if self
             .published_output_pressure
             .swap(pressured, Ordering::AcqRel)
@@ -5666,9 +5641,9 @@ impl Run {
             state: mutex_lock(&self.state).clone(),
             latest_output_bytes: output.latest_output_bytes,
             durable_output_bytes: self
-                .durable_output_head
+                .durable_output
                 .get()
-                .map(|head| head.load(Ordering::Acquire)),
+                .map(persistence::OutputBinding::committed),
             first_available_byte: output.first_available_byte,
             attachments: self.attachments.load(Ordering::Acquire),
             applied_input_bytes: service
@@ -6280,8 +6255,8 @@ impl Run {
         // A crash-recovered terminal Run can still own publicly visible
         // replay above the committed cursor. Its original storage debt remains
         // funded until completion, so automatic collection cannot consume it.
-        if let Some(head) = self.durable_output_head.get()
-            && head.load(Ordering::Acquire) < self.output.snapshot().latest_output_bytes
+        if let Some(output) = self.durable_output.get()
+            && output.committed() < self.output.snapshot().latest_output_bytes
         {
             return None;
         }
@@ -6341,23 +6316,17 @@ impl Run {
         if let Some(native) = &self.native_runs {
             persistence.register_output_wake(native.owner_wake());
         }
-        self.bind_durable_output_head(&persistence);
+        self.bind_durable_output(&persistence);
         *binding = PersistenceBinding::CommittedPendingActivation {
             durable: persistence,
             terminal,
         };
     }
 
-    fn bind_durable_output_head(&self, persistence: &PersistentRun) {
-        self.published_output
-            .get_or_init(|| persistence.published_output());
-        self.durable_capacity_blocked
-            .get_or_init(|| persistence.capacity_blocked_flag());
-        self.durable_offered_head
-            .get_or_init(|| persistence.offered_head_owner());
+    fn bind_durable_output(&self, persistence: &PersistentRun) {
         assert!(
-            self.durable_output_head
-                .set(persistence.durable_head_owner())
+            self.durable_output
+                .set(persistence.output_binding())
                 .is_ok(),
             "one committed output owner per Run"
         );
@@ -8342,7 +8311,7 @@ mod tests {
         },
         process::{Command, Stdio},
         sync::{
-            Arc, Mutex,
+            Arc, Mutex, OnceLock,
             atomic::{AtomicBool, AtomicUsize, Ordering},
         },
         time::{Duration, Instant},
@@ -9380,10 +9349,7 @@ mod tests {
             output_unlocked: Notify::new(),
             persistence_unlocked: Notify::new(),
             persistence_transition: Mutex::new(()),
-            durable_output_head: std::sync::OnceLock::new(),
-            published_output: std::sync::OnceLock::new(),
-            durable_offered_head: std::sync::OnceLock::new(),
-            durable_capacity_blocked: std::sync::OnceLock::new(),
+            durable_output: OnceLock::new(),
             published_output_pressure: AtomicBool::new(false),
             persistence: Mutex::new(PersistenceBinding::Disabled),
             attachments: std::sync::atomic::AtomicUsize::new(0),
@@ -13550,10 +13516,7 @@ mod tests {
             output_unlocked: Notify::new(),
             persistence_unlocked: Notify::new(),
             persistence_transition: Mutex::new(()),
-            durable_output_head: std::sync::OnceLock::new(),
-            published_output: std::sync::OnceLock::new(),
-            durable_offered_head: std::sync::OnceLock::new(),
-            durable_capacity_blocked: std::sync::OnceLock::new(),
+            durable_output: OnceLock::new(),
             published_output_pressure: AtomicBool::new(false),
             persistence: Mutex::new(PersistenceBinding::Disabled),
             attachments: AtomicUsize::new(0),

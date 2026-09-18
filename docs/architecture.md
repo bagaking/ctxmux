@@ -926,6 +926,13 @@ Bounded replay reads, including startup hot-tail loading and idempotent byte
 comparison, seek the exact Run's predecessor extent through the existing
 Run/start-byte index before traversing the requested range. A partial first
 extent remains included; unrelated retained prefixes do not enlarge that work.
+A committed Run installs one in-memory persistence output binding. Its two
+Run-local cursors refer to the actor's offered and committed bytes. It reaches
+the shared capacity flag and same-boot journal through the same Runtime owner,
+so public observations can use the committed cursor independently of the
+mutable publication lock. Metadata admission measures the actual resident
+binding and separate Native output owner, including its retry state.
+
 Cold recovery checks every Run and the complete physical replay geometry once.
 After normalization it rechecks all Run semantics, logical replay windows,
 file bounds and operational invariants. Normalization changes lifecycle fields

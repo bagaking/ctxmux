@@ -1432,6 +1432,33 @@ pub(crate) struct PersistentRun {
     source_gap_after_byte: Arc<AtomicU64>,
 }
 
+/// The committed Run's output observations and same-boot journal share
+/// one binding. Keep the two Run-local cursors and borrow the shared
+/// pressure flag and journal through their existing Runtime owner.
+pub(crate) struct OutputBinding {
+    persistence: Persistence,
+    committed: Arc<AtomicU64>,
+    offered: Arc<AtomicU64>,
+}
+
+impl OutputBinding {
+    pub(crate) fn committed(&self) -> u64 {
+        self.committed.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn has_capacity_debt(&self) -> bool {
+        self.persistence
+            .inner
+            .capacity_pressure
+            .load(Ordering::Acquire)
+            && self.offered.load(Ordering::Acquire) > self.committed()
+    }
+
+    pub(crate) fn published(&self) -> &Mutex<crate::published_output::PublishedOutput> {
+        &self.persistence.inner.published_output
+    }
+}
+
 pub(crate) struct CommittedStart {
     pub(crate) durable: PersistentRun,
     pub(crate) post_commit_error: Option<PersistenceError>,
@@ -1453,10 +1480,12 @@ impl PersistentRun {
     pub(crate) fn is_failed(&self) -> bool {
         self.persistence.is_failed()
     }
-    /// Does not send actor work, read replay, or inspect the database. These are
-    /// independent observations, not a receipt that all accepted bytes are saved.
-    pub(crate) fn capacity_blocked_flag(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.persistence.inner.capacity_pressure)
+    pub(crate) fn output_binding(&self) -> OutputBinding {
+        OutputBinding {
+            persistence: self.persistence.clone(),
+            committed: Arc::clone(&self.durable_head),
+            offered: Arc::clone(&self.offered_head),
+        }
     }
 
     pub(crate) fn effective_storage_policy(&self) -> EffectiveStoragePolicy {
@@ -1520,20 +1549,8 @@ impl PersistentRun {
         self.durable_head.load(Ordering::Acquire)
     }
 
-    pub(crate) fn published_output(&self) -> Arc<Mutex<crate::published_output::PublishedOutput>> {
-        Arc::clone(&self.persistence.inner.published_output)
-    }
-
     pub(crate) fn output_epoch(&self) -> &str {
         &self.persistence.inner.epoch
-    }
-
-    pub(crate) fn durable_head_owner(&self) -> Arc<AtomicU64> {
-        Arc::clone(&self.durable_head)
-    }
-
-    pub(crate) fn offered_head_owner(&self) -> Arc<AtomicU64> {
-        Arc::clone(&self.offered_head)
     }
 
     /// The byte offset the next replay must start at.

@@ -162,7 +162,8 @@ impl Run {
         } else {
             None
         };
-        let journal = if let Some(owner) = self.published_output.get() {
+        let journal = if let Some(owner) = self.durable_output.get() {
+            let owner = owner.published();
             let durable = persistence.as_ref()?;
             let guard = if let Some(guard) = self.try_owner(owner) {
                 guard
