@@ -644,7 +644,7 @@
       "invariant": "Recovery exposes exact SQLite-committed replay coordinates across every referenced generation, or reports a typed integrity failure.",
       "preconditions": "A stopped SQLite store contains a parseable Run row and replay window.",
       "action": "Exercise inconsistent coordinates and crash or lose a COMMIT response during valid packed generation migration, then restart.",
-      "oracle": "Inconsistent coordinates fail before socket publication; valid interrupted migration resumes with byte-exact replay, and unknown COMMIT fences serving writes.",
+      "oracle": "Inconsistent coordinates fail before socket publication; valid interrupted migration resumes with byte-exact replay. Unknown COMMIT fences serving writes and preserves the original generation until the same owner settles the transaction and its accepted append debt. Restart recovers the exact bytes.",
       "platform": ["unix"],
       "tags": ["persistence", "atomicity", "crash", "corruption"],
       "disposition": "active",
@@ -663,7 +663,7 @@
         },
         {
           "path": "crates/ctxmux-daemon/src/persistence.rs",
-          "anchor": "uncertain_compaction_commit_latches_even_when_error_looks_like_disk_full"
+          "anchor": "uncertain_compaction_preserves_then_settles_original_generation_and_debt"
         }
       ]
     },
@@ -754,7 +754,7 @@
         },
         {
           "path": "crates/ctxmux-daemon/src/handoff.rs",
-          "anchor": "policy_optional_quotas_round_trip_through_private_v9_manifest"
+          "anchor": "policy_optional_quotas_round_trip_through_versioned_manifest"
         },
         {
           "path": "packages/sdk/test/activation.test.ts",
