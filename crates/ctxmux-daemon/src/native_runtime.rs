@@ -4347,6 +4347,58 @@ mod tests {
         (late, registration)
     }
 
+    #[test]
+    fn ready_pty_keeps_an_elapsed_stop_deadline_due() {
+        let owner = NativeRunOwner::default();
+        let commands = borrow_owner_commands(&owner);
+        let (run, mut registration) = capture_actual_registration(&owner, &commands);
+        drop(commands);
+        // Keep the actual child in a reaping guard while this test owns its PTY.
+        let child = registration
+            .child
+            .replace(crate::PendingChild::new(Box::new(WatchingChild)))
+            .unwrap();
+        let mut entries = [registration.into_entry()];
+        let (_wake, mut wake_reader) = super::OwnerWake::pair().unwrap();
+        let mut fds = [
+            super::PollFd::new(&wake_reader, super::PollFlags::IN),
+            super::PollFd::new(
+                &entries[0].output.as_ref().unwrap().reader,
+                super::PollFlags::IN,
+            ),
+        ];
+        let timeout = super::Timespec::try_from(Duration::from_secs(2)).unwrap();
+        assert_eq!(super::poll(&mut fds, Some(&timeout)).unwrap(), 1);
+        assert!(fds[0].revents().is_empty());
+        assert!(fds[1].revents().contains(super::PollFlags::IN));
+        let super::Lifecycle::Watching(watching) = &mut entries[0].lifecycle else {
+            panic!("real original PTY is watching");
+        };
+        let (reply, _result) = tokio::sync::oneshot::channel();
+        watching.pending_stop = Some(super::PendingStopAdmission {
+            reply,
+            deadline: Instant::now(),
+        });
+        let due = super::poll_and_read_outputs(
+            &mut entries,
+            &mut wake_reader,
+            &super::AtomicBool::new(true),
+            &super::OwnerDiagnostics::default(),
+            crate::ResourceLimits::DEFAULT,
+            &mut 0,
+        )
+        .unwrap();
+        assert_eq!(run.info().pid, child.child().process_id());
+        assert_eq!(
+            ctxmux_client::replay_bytes(&run.lock_owner(&run.output).replay(0).chunks),
+            b"READY"
+        );
+        assert!(
+            due,
+            "PTY readiness must not consume an elapsed Stop deadline"
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn accepted_late_registration_is_fenced_before_producer_release() {
         use ctxmux_protocol::{NativeOwnerStatus, NativeServiceFailure};
