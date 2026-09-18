@@ -8,18 +8,18 @@ use std::{
     time::Duration,
 };
 
+#[path = "support/runtime_identity.rs"]
+mod runtime_identity;
+use runtime_identity::assert_runtime_identity;
+
 use ctxmux_client::{Attachment, Client, ClientError, RuntimeCapabilityRequirements, replay_bytes};
 use ctxmux_protocol::{
     AttachmentCommandId, ClientFrame, ClientHello, CommandDisposition, ControlOutcome,
     CreateOperationKey, ErrorCode, ForkFidelity, ForkPlan, InputOperationKey, MAX_FRAME_BYTES,
-    PROTOCOL_VERSION, RUNTIME_CAPABILITY_NATIVE_EXECUTE_MATERIALIZED_LEVEL_B,
-    RUNTIME_CAPABILITY_NATIVE_FORK_LEVEL_A, RUNTIME_CAPABILITY_NATIVE_RECOVERABLE_INPUT,
-    RUNTIME_CAPABILITY_NATIVE_RECOVERABLE_STOP, RUNTIME_CAPABILITY_NATIVE_START,
-    RUNTIME_CAPABILITY_PERSISTENT_STATE, RUNTIME_CAPABILITY_PLANNED_EXEC_UPGRADE_CONTINUITY,
-    RUNTIME_CAPABILITY_TMUX_DISCOVER, RUNTIME_CAPABILITY_TMUX_IMPORT, RecoverableInput,
-    RecoverableStop, Request, RunEvent, RunId, RunInputKind, RunInputReference, RunLineage,
-    RunSignal, RunSpec, RunState, RuntimeIdPersistence, RuntimeIdentity, ServerFrame,
-    StopDisposition, StopOperationKey, TerminalSize, decode_frame, encode_frame,
+    PROTOCOL_VERSION, RUNTIME_CAPABILITY_NATIVE_START, RUNTIME_CAPABILITY_PERSISTENT_STATE,
+    RecoverableInput, RecoverableStop, Request, RunEvent, RunId, RunInputKind, RunInputReference,
+    RunLineage, RunSignal, RunSpec, RunState, RuntimeIdPersistence, ServerFrame, StopDisposition,
+    StopOperationKey, TerminalSize, decode_frame, encode_frame,
 };
 use ctxmux_test_support::{daemon_spawn_permit, scaled, scaled_polls};
 use futures_util::{SinkExt, StreamExt, future::join_all};
@@ -1063,101 +1063,6 @@ fn assert_control_failure(
     }
 }
 
-fn assert_persistent_runtime_identity(runtime: &RuntimeIdentity) {
-    assert_eq!(runtime.protocol_generation, PROTOCOL_VERSION);
-    assert_eq!(
-        runtime.runtime_id_persistence,
-        RuntimeIdPersistence::StateDir
-    );
-    assert_eq!(runtime.platform, std::env::consts::OS);
-    assert_eq!(runtime.arch, std::env::consts::ARCH);
-    let mut expected_capabilities = BTreeMap::from([
-        (RUNTIME_CAPABILITY_NATIVE_START.to_owned(), 1),
-        (
-            ctxmux_protocol::RUNTIME_CAPABILITY_NATIVE_INPUT_CHANNEL.to_owned(),
-            1,
-        ),
-        (
-            ctxmux_protocol::RUNTIME_CAPABILITY_NATIVE_INPUT_RANGE.to_owned(),
-            1,
-        ),
-        (
-            ctxmux_protocol::RUNTIME_CAPABILITY_CREATION_OBSERVATION.to_owned(),
-            1,
-        ),
-        (
-            ctxmux_protocol::RUNTIME_CAPABILITY_STORAGE_OBSERVATION.to_owned(),
-            1,
-        ),
-        (RUNTIME_CAPABILITY_NATIVE_RECOVERABLE_INPUT.to_owned(), 1),
-        (RUNTIME_CAPABILITY_NATIVE_RECOVERABLE_STOP.to_owned(), 1),
-        (RUNTIME_CAPABILITY_NATIVE_FORK_LEVEL_A.to_owned(), 1),
-        (
-            RUNTIME_CAPABILITY_NATIVE_EXECUTE_MATERIALIZED_LEVEL_B.to_owned(),
-            1,
-        ),
-        (RUNTIME_CAPABILITY_TMUX_DISCOVER.to_owned(), 1),
-        (RUNTIME_CAPABILITY_PERSISTENT_STATE.to_owned(), 1),
-        (
-            ctxmux_protocol::RUNTIME_CAPABILITY_CREATION_RETIREMENT.to_owned(),
-            1,
-        ),
-        (
-            RUNTIME_CAPABILITY_PLANNED_EXEC_UPGRADE_CONTINUITY.to_owned(),
-            1,
-        ),
-    ]);
-    if cfg!(target_os = "macos") {
-        expected_capabilities.insert(
-            ctxmux_protocol::RUNTIME_CAPABILITY_FOREGROUND_OBSERVATION.to_owned(),
-            1,
-        );
-    }
-    assert_eq!(runtime.capabilities, expected_capabilities);
-}
-
-fn assert_memory_only_runtime_identity(runtime: &RuntimeIdentity) {
-    assert_eq!(runtime.protocol_generation, PROTOCOL_VERSION);
-    assert_eq!(runtime.runtime_id_persistence, RuntimeIdPersistence::Daemon);
-    assert_eq!(runtime.platform, std::env::consts::OS);
-    assert_eq!(runtime.arch, std::env::consts::ARCH);
-    let mut expected_capabilities = BTreeMap::from([
-        (RUNTIME_CAPABILITY_NATIVE_START.to_owned(), 1),
-        (
-            ctxmux_protocol::RUNTIME_CAPABILITY_NATIVE_INPUT_CHANNEL.to_owned(),
-            1,
-        ),
-        (
-            ctxmux_protocol::RUNTIME_CAPABILITY_NATIVE_INPUT_RANGE.to_owned(),
-            1,
-        ),
-        (
-            ctxmux_protocol::RUNTIME_CAPABILITY_CREATION_OBSERVATION.to_owned(),
-            1,
-        ),
-        (
-            ctxmux_protocol::RUNTIME_CAPABILITY_STORAGE_OBSERVATION.to_owned(),
-            1,
-        ),
-        (RUNTIME_CAPABILITY_NATIVE_RECOVERABLE_INPUT.to_owned(), 1),
-        (RUNTIME_CAPABILITY_NATIVE_RECOVERABLE_STOP.to_owned(), 1),
-        (RUNTIME_CAPABILITY_NATIVE_FORK_LEVEL_A.to_owned(), 1),
-        (
-            RUNTIME_CAPABILITY_NATIVE_EXECUTE_MATERIALIZED_LEVEL_B.to_owned(),
-            1,
-        ),
-        (RUNTIME_CAPABILITY_TMUX_DISCOVER.to_owned(), 1),
-        (RUNTIME_CAPABILITY_TMUX_IMPORT.to_owned(), 1),
-    ]);
-    if cfg!(target_os = "macos") {
-        expected_capabilities.insert(
-            ctxmux_protocol::RUNTIME_CAPABILITY_FOREGROUND_OBSERVATION.to_owned(),
-            1,
-        );
-    }
-    assert_eq!(runtime.capabilities, expected_capabilities);
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn memory_only_cold_replacement_changes_both_runtime_identities() {
     let directory = Arc::new(tempfile::tempdir().expect("create replacement temp directory"));
@@ -1170,7 +1075,7 @@ async fn memory_only_cold_replacement_changes_both_runtime_identities() {
         .runtime_info()
         .await
         .expect("read first memory-only Runtime identity");
-    assert_memory_only_runtime_identity(&first_runtime);
+    assert_runtime_identity(&first_runtime, RuntimeIdPersistence::Daemon);
     first.stop_and_wait();
 
     let replacement =
@@ -1181,7 +1086,7 @@ async fn memory_only_cold_replacement_changes_both_runtime_identities() {
         .runtime_info()
         .await
         .expect("read replacement memory-only Runtime identity");
-    assert_memory_only_runtime_identity(&replacement_runtime);
+    assert_runtime_identity(&replacement_runtime, RuntimeIdPersistence::Daemon);
     assert_ne!(
         replacement_runtime.runtime_id, first_runtime.runtime_id,
         "memory-only cold replacement allocates a new logical Runtime"
@@ -2827,7 +2732,7 @@ async fn upgrade_preserves_response_loss_input_ledger_and_cursor() {
         .runtime_info()
         .await
         .expect("read pre-upgrade Runtime identity");
-    assert_persistent_runtime_identity(&before_runtime);
+    assert_runtime_identity(&before_runtime, RuntimeIdPersistence::StateDir);
     let daemon_instance = before_runtime.daemon_instance_id;
     let (mut attachment, snapshot) = daemon
         .client
@@ -2878,7 +2783,7 @@ async fn upgrade_preserves_response_loss_input_ledger_and_cursor() {
         .runtime_info()
         .await
         .expect("read post-upgrade Runtime identity");
-    assert_persistent_runtime_identity(&after_runtime);
+    assert_runtime_identity(&after_runtime, RuntimeIdPersistence::StateDir);
     assert_eq!(
         after_runtime.runtime_id, before_runtime.runtime_id,
         "planned upgrade preserves the logical Runtime"

@@ -8,18 +8,14 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "support/runtime_identity.rs"]
+mod runtime_identity;
+use runtime_identity::assert_runtime_identity;
+
 use ctxmux_client::{Attachment, Client, ClientError, replay_bytes};
 use ctxmux_protocol::{
-    CreateOperationKey, ErrorCode, ForkFidelity, ForkPlan, InterruptionReason, PROTOCOL_VERSION,
-    RUNTIME_CAPABILITY_CREATION_OBSERVATION, RUNTIME_CAPABILITY_CREATION_RETIREMENT,
-    RUNTIME_CAPABILITY_FOREGROUND_OBSERVATION,
-    RUNTIME_CAPABILITY_NATIVE_EXECUTE_MATERIALIZED_LEVEL_B, RUNTIME_CAPABILITY_NATIVE_FORK_LEVEL_A,
-    RUNTIME_CAPABILITY_NATIVE_INPUT_CHANNEL, RUNTIME_CAPABILITY_NATIVE_INPUT_RANGE,
-    RUNTIME_CAPABILITY_NATIVE_RECOVERABLE_INPUT, RUNTIME_CAPABILITY_NATIVE_RECOVERABLE_STOP,
-    RUNTIME_CAPABILITY_NATIVE_START, RUNTIME_CAPABILITY_PERSISTENT_STATE,
-    RUNTIME_CAPABILITY_PLANNED_EXEC_UPGRADE_CONTINUITY, RUNTIME_CAPABILITY_STORAGE_OBSERVATION,
-    RUNTIME_CAPABILITY_TMUX_DISCOVER, RunEvent, RunId, RunInfo, RunSpec, RunState,
-    RuntimeIdPersistence, RuntimeIdentity, TerminalSize,
+    CreateOperationKey, ErrorCode, ForkFidelity, ForkPlan, InterruptionReason, RunEvent, RunId,
+    RunInfo, RunSpec, RunState, RuntimeIdPersistence, TerminalSize,
 };
 use ctxmux_test_support::{daemon_spawn_permit, scaled};
 use serde_json::{Value, json};
@@ -814,41 +810,6 @@ fn shell_spec(script: &str) -> RunSpec {
     }
 }
 
-fn assert_persistent_runtime_identity(runtime: &RuntimeIdentity) {
-    assert_eq!(runtime.protocol_generation, PROTOCOL_VERSION);
-    assert_eq!(
-        runtime.runtime_id_persistence,
-        RuntimeIdPersistence::StateDir
-    );
-    assert_eq!(runtime.platform, std::env::consts::OS);
-    assert_eq!(runtime.arch, std::env::consts::ARCH);
-    assert_eq!(
-        runtime.capabilities,
-        BTreeMap::from([
-            (RUNTIME_CAPABILITY_NATIVE_START.to_owned(), 1),
-            (RUNTIME_CAPABILITY_NATIVE_INPUT_CHANNEL.to_owned(), 1),
-            (RUNTIME_CAPABILITY_NATIVE_INPUT_RANGE.to_owned(), 1),
-            (RUNTIME_CAPABILITY_CREATION_OBSERVATION.to_owned(), 1),
-            (RUNTIME_CAPABILITY_CREATION_RETIREMENT.to_owned(), 1),
-            (RUNTIME_CAPABILITY_FOREGROUND_OBSERVATION.to_owned(), 1),
-            (RUNTIME_CAPABILITY_STORAGE_OBSERVATION.to_owned(), 1),
-            (RUNTIME_CAPABILITY_NATIVE_RECOVERABLE_INPUT.to_owned(), 1),
-            (RUNTIME_CAPABILITY_NATIVE_RECOVERABLE_STOP.to_owned(), 1),
-            (RUNTIME_CAPABILITY_NATIVE_FORK_LEVEL_A.to_owned(), 1),
-            (
-                RUNTIME_CAPABILITY_NATIVE_EXECUTE_MATERIALIZED_LEVEL_B.to_owned(),
-                1,
-            ),
-            (RUNTIME_CAPABILITY_TMUX_DISCOVER.to_owned(), 1),
-            (RUNTIME_CAPABILITY_PERSISTENT_STATE.to_owned(), 1),
-            (
-                RUNTIME_CAPABILITY_PLANNED_EXEC_UPGRADE_CONTINUITY.to_owned(),
-                1,
-            ),
-        ])
-    );
-}
-
 /// Construct fragmentation only in this stopped, test-owned historical Run.
 /// Its original public identity/spec remain canonical; startup must validate
 /// the same schema and exact replay geometry before any new public consumer.
@@ -1350,7 +1311,7 @@ async fn running_record_becomes_interrupted_without_adopting_or_signalling_its_p
         .runtime_info()
         .await
         .expect("read first Runtime identity");
-    assert_persistent_runtime_identity(&first_runtime);
+    assert_runtime_identity(&first_runtime, RuntimeIdPersistence::StateDir);
     let live = first_client
         .start(shell_spec(
             "trap '' HUP TERM; printf 'stale-pid-sentinel'; exec /bin/sleep 60",
@@ -1397,7 +1358,7 @@ async fn running_record_becomes_interrupted_without_adopting_or_signalling_its_p
         .runtime_info()
         .await
         .expect("read replacement Runtime identity");
-    assert_persistent_runtime_identity(&replacement_runtime);
+    assert_runtime_identity(&replacement_runtime, RuntimeIdPersistence::StateDir);
     assert_eq!(replacement_runtime.runtime_id, first_runtime.runtime_id);
     assert_ne!(
         replacement_runtime.daemon_instance_id,
