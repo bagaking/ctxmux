@@ -936,7 +936,10 @@ fn owner_main(
                 &mut next_job_id,
                 resources,
             );
-            queue_ready_terminals(&mut entries, &mut queued);
+            queue_ready_terminals(&mut entries, &mut queued, |reader| {
+                let mut readiness = [PollFd::new(reader, PollFlags::IN)];
+                poll(&mut readiness, Some(&Timespec::default()))
+            });
             start_worker_jobs(
                 &mut queued,
                 &mut active,
@@ -1634,7 +1637,11 @@ fn set_lifecycle(entries: &mut [NativeEntry], run_id: RunId, lifecycle: Lifecycl
     }
 }
 
-fn queue_ready_terminals(entries: &mut [NativeEntry], queued: &mut VecDeque<WorkerJob>) {
+fn queue_ready_terminals(
+    entries: &mut [NativeEntry],
+    queued: &mut VecDeque<WorkerJob>,
+    mut probe_output: impl FnMut(&File) -> rustix::io::Result<usize>,
+) {
     for entry in entries {
         let drain_expired = entry
             .terminal
@@ -1645,12 +1652,8 @@ fn queue_ready_terminals(entries: &mut [NativeEntry], queued: &mut VecDeque<Work
             continue;
         }
         if drain_expired && let Some(output) = &entry.output {
-            // This is an idle-writer deadline, never a deadline for consuming a
-            // finite unread tail. A ready PTY or paused durable reader retains
-            // its output owner and gets another drain turn.
-            let mut readiness = [PollFd::new(&output.reader, PollFlags::IN)];
-            let ready_now =
-                poll(&mut readiness, Some(&Timespec::default())).is_ok_and(|count| count > 0);
+            // Only a successful check with no events proves an idle writer.
+            let quiet_now = probe_output(&output.reader).is_ok_and(|count| count == 0);
             let Some(run) = entry.run.upgrade() else {
                 continue;
             };
@@ -1663,7 +1666,7 @@ fn queue_ready_terminals(entries: &mut [NativeEntry], queued: &mut VecDeque<Work
                 continue;
             };
             let durable_paused = turn.capacity() == 0;
-            if ready_now || durable_paused {
+            if !quiet_now || durable_paused {
                 if let Some(terminal) = entry.terminal.as_mut() {
                     terminal.deadline = Instant::now() + OUTPUT_DRAIN_TIMEOUT;
                 }
