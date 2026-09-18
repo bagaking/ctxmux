@@ -1,10 +1,13 @@
 //! Cooperative Run output ownership for the sole Native reactor.
 //!
 //! Every output/transition/binding unlock wakes a reactor that actually deferred
-//! on that Run. A turn acquires raw admission before reading a PTY: a busy client
+//! on that mutex. A turn acquires raw admission before reading a PTY: a busy client
 //! view cannot make this actor read bytes and then wait with an unowned tail.
 use crate::{OutputLog, PersistenceMode, PersistentRun, Run, published_output::PublishedOutput};
-use std::sync::{Mutex, MutexGuard, TryLockError, atomic::Ordering};
+use std::sync::{
+    Mutex, MutexGuard, TryLockError,
+    atomic::{AtomicBool, Ordering},
+};
 
 /// Raw observations change only at real admission/retention, independently of
 /// optional terminal parsing or export. Status/List never acquire a VT lock.
@@ -41,10 +44,18 @@ pub(crate) const fn resident_output_facts_bytes() -> usize {
     std::mem::size_of::<Mutex<OutputFacts>>() + 2 * std::mem::size_of::<usize>()
 }
 
+#[derive(Default)]
+pub(crate) struct OutputDeferrals {
+    pub(crate) output: AtomicBool,
+    persistence: AtomicBool,
+    transition: AtomicBool,
+}
+
 pub(crate) struct RunOwnerGuard<'a, T> {
     guard: Option<MutexGuard<'a, T>>,
     run: &'a Run,
     changed: Option<&'a tokio::sync::Notify>,
+    deferred: Option<&'a AtomicBool>,
 }
 impl<T> std::ops::Deref for RunOwnerGuard<'_, T> {
     type Target = T;
@@ -63,7 +74,9 @@ impl<T> Drop for RunOwnerGuard<'_, T> {
         if let Some(changed) = self.changed {
             changed.notify_waiters();
         }
-        if self.run.owner_deferred.swap(false, Ordering::AcqRel)
+        if self
+            .deferred
+            .is_some_and(|deferred| deferred.swap(false, Ordering::AcqRel))
             && let Some(owner) = &self.run.native_runs
         {
             owner.owner_wake().wake();
@@ -71,25 +84,39 @@ impl<T> Drop for RunOwnerGuard<'_, T> {
     }
 }
 impl Run {
-    fn owner_changed<T>(&self, mutex: &Mutex<T>) -> Option<&tokio::sync::Notify> {
+    fn owner_signals<T>(
+        &self,
+        mutex: &Mutex<T>,
+    ) -> (Option<&tokio::sync::Notify>, Option<&AtomicBool>) {
         let address = std::ptr::from_ref(mutex).cast::<()>();
         if address == std::ptr::from_ref(&*self.output).cast::<()>() {
-            Some(&self.output_unlocked)
+            (
+                Some(&self.output_unlocked),
+                Some(&self.output_deferrals.output),
+            )
         } else if address == std::ptr::from_ref(&self.persistence).cast::<()>() {
-            Some(&self.persistence_unlocked)
+            (
+                Some(&self.persistence_unlocked),
+                Some(&self.output_deferrals.persistence),
+            )
+        } else if address == std::ptr::from_ref(&self.persistence_transition).cast::<()>() {
+            (None, Some(&self.output_deferrals.transition))
         } else {
-            None
+            (None, None)
         }
     }
 
     pub(crate) fn lock_owner<'a, T>(&'a self, mutex: &'a Mutex<T>) -> RunOwnerGuard<'a, T> {
+        let (changed, deferred) = self.owner_signals(mutex);
         RunOwnerGuard {
             guard: Some(crate::mutex_lock(mutex)),
             run: self,
-            changed: self.owner_changed(mutex),
+            changed,
+            deferred,
         }
     }
     pub(crate) fn try_owner<'a, T>(&'a self, mutex: &'a Mutex<T>) -> Option<RunOwnerGuard<'a, T>> {
+        let (changed, deferred) = self.owner_signals(mutex);
         let acquire = || match mutex.try_lock() {
             Ok(guard) => Some(guard),
             Err(TryLockError::Poisoned(error)) => Some(error.into_inner()),
@@ -99,16 +126,18 @@ impl Run {
             return Some(RunOwnerGuard {
                 guard: Some(guard),
                 run: self,
-                changed: self.owner_changed(mutex),
+                changed,
+                deferred,
             });
         }
-        self.owner_deferred.store(true, Ordering::Release);
-        // A real unlock between the failed try and flag publication must not
-        // strand this Run. A second try closes that missed-unlock window.
+        // Shared owners register their wake at the caller before retrying.
+        deferred?.store(true, Ordering::Release);
+        // Retry after registering so a concurrent unlock cannot strand this Run.
         acquire().map(|guard| RunOwnerGuard {
             guard: Some(guard),
             run: self,
-            changed: self.owner_changed(mutex),
+            changed,
+            deferred,
         })
     }
     pub(crate) fn try_output_protected_from(&self) -> Option<u64> {

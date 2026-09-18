@@ -109,7 +109,7 @@ fn ranking_uses_published_facts_without_touching_a_busy_terminal() {
     let _held = original.lock_owner(&original.output);
     assert_eq!(original.retained_output_bytes(), Some(5));
     assert!(
-        !original.owner_deferred.load(Ordering::Acquire),
+        !original.output_deferrals.output.load(Ordering::Acquire),
         "a size observation must not create an owner wake dependency"
     );
 }

@@ -4015,7 +4015,7 @@ struct Run {
     native_runs: Option<NativeRuntimeOwner>,
     native_service: Option<native_service::NativeService>,
     persistence_mode: PersistenceMode,
-    owner_deferred: AtomicBool,
+    output_deferrals: crate::native_output::OutputDeferrals,
     output_unlocked: Notify,
     persistence_unlocked: Notify,
     persistence_transition: Mutex<()>,
@@ -4739,7 +4739,7 @@ impl Run {
             native_runs: None,
             native_service: Some(native_service::NativeService::new(true)),
             persistence_mode: PersistenceMode::PersistentCapable,
-            owner_deferred: AtomicBool::new(false),
+            output_deferrals: crate::native_output::OutputDeferrals::default(),
             output_unlocked: Notify::new(),
             persistence_unlocked: Notify::new(),
             persistence_transition: Mutex::new(()),
@@ -5068,7 +5068,7 @@ impl Run {
             native_runs: Some(config.native_runs),
             native_service: Some(native_service::NativeService::new(false)),
             persistence_mode: config.persistence_mode,
-            owner_deferred: AtomicBool::new(false),
+            output_deferrals: crate::native_output::OutputDeferrals::default(),
             output_unlocked: Notify::new(),
             persistence_unlocked: Notify::new(),
             persistence_transition: Mutex::new(()),
@@ -5170,7 +5170,7 @@ impl Run {
             native_runs: None,
             native_service: None,
             persistence_mode: PersistenceMode::MemoryOnly,
-            owner_deferred: AtomicBool::new(false),
+            output_deferrals: crate::native_output::OutputDeferrals::default(),
             output_unlocked: Notify::new(),
             persistence_unlocked: Notify::new(),
             persistence_transition: Mutex::new(()),
@@ -5355,7 +5355,7 @@ impl Run {
             native_runs: None,
             native_service,
             persistence_mode: PersistenceMode::PersistentCapable,
-            owner_deferred: AtomicBool::new(false),
+            output_deferrals: crate::native_output::OutputDeferrals::default(),
             output_unlocked: Notify::new(),
             persistence_unlocked: Notify::new(),
             persistence_transition: Mutex::new(()),
@@ -5491,7 +5491,7 @@ impl Run {
             native_runs: Some(native_runs),
             native_service: Some(native_service::NativeService::new(false)),
             persistence_mode: PersistenceMode::PersistentCapable,
-            owner_deferred: AtomicBool::new(false),
+            output_deferrals: crate::native_output::OutputDeferrals::default(),
             output_unlocked: Notify::new(),
             persistence_unlocked: Notify::new(),
             persistence_transition: Mutex::new(()),
@@ -5694,7 +5694,7 @@ impl Run {
         resources: ResourceLimits,
     ) -> ctxmux_protocol::RunStorageObservation {
         let output = self.output.snapshot();
-        let binding = mutex_lock(&self.persistence);
+        let binding = self.lock_owner(&self.persistence);
         let durable = binding.durable();
         let persistence = durable.map(PersistentRun::storage_observation);
         // A memory-only Run has no durable owner or effective disk allowance.
@@ -9380,7 +9380,7 @@ mod tests {
             native_runs: None,
             native_service: None,
             persistence_mode: PersistenceMode::MemoryOnly,
-            owner_deferred: AtomicBool::new(false),
+            output_deferrals: crate::native_output::OutputDeferrals::default(),
             output_unlocked: Notify::new(),
             persistence_unlocked: Notify::new(),
             persistence_transition: Mutex::new(()),
@@ -13550,7 +13550,7 @@ mod tests {
             native_runs: None,
             native_service: None,
             persistence_mode: PersistenceMode::MemoryOnly,
-            owner_deferred: AtomicBool::new(false),
+            output_deferrals: crate::native_output::OutputDeferrals::default(),
             output_unlocked: Notify::new(),
             persistence_unlocked: Notify::new(),
             persistence_transition: Mutex::new(()),
