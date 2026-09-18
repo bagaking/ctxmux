@@ -508,20 +508,19 @@ admission and ordering must survive a local derived-view fault; an unavailable
 derived continuation must be explicit, with its supported raw path remaining
 truthful. Recovery must not silently manufacture an equivalent terminal view.
 
-The terminal row representation separates semantic width from initialized
-storage. Untouched exact default cells are implicit; normal history releases
-only an exact default suffix. Styled blanks, explicit spaces, Unicode payloads,
-wide partners, wrap relations and retained alternate physical cells remain
-explicit where required. Returning history to a live viewport, drawing, editing
-and reflow preserve the same cell meaning, including independent bold/faint
-intensity. Packed rendition and wide metadata keep the existing Cell size;
-attribute equality and serialization compare text rendition separately from
-wide-cell geometry. This saves representation cost without reducing retention
-policy or original-byte fidelity. Normal default-fill resize keeps untouched
-cells implicit, including when a height change visits historical rows;
-wide-pair clipping still follows the real semantic right edge. It does not fund
-aggregate terminal allocations or remove the daemon's remaining export and
-recovery policy limits; those resource boundaries still require qualification.
+The terminal row representation separates semantic width from the explicit
+cell span. Exact default cells at either edge are implicit. Styled blanks,
+explicit spaces, Unicode payloads, wide partners, wrap relations and retained
+alternate physical cells remain explicit where required. Returning history to a
+live viewport, drawing, editing and reflow preserve the same cell meaning,
+including independent bold/faint intensity. Packed rendition and wide metadata
+keep the existing Cell size. Attribute equality and serialization compare text
+rendition separately from wide-cell geometry. This reduces representation cost
+while preserving the retention policy and original bytes. Normal default-fill
+resize keeps untouched cells implicit, including when a height change visits
+historical rows. Wide-pair clipping follows the real semantic right edge.
+Aggregate terminal allocations and export and recovery limits still require
+independent qualification.
 
 Child lifecycle, runtime-service availability, and view availability are
 separate facts. `RunState::Running` does not prove that an input/output owner
