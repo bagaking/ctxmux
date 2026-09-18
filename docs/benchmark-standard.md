@@ -204,7 +204,12 @@ through `pipe-pane`.
 The shared collector handles producer output and probe traffic in the same
 process and event loop. A dedicated probe handles the same request and byte
 oracle in a separate process and connection alongside the same workload.
-Report the two paths under separate labels.
+Report each path separately. A client-side interval from socket write to reply
+decode includes receiver scheduling. To time daemon work, match server-side
+start and finish events to the same request or output range.
+Concurrent recorder waits overlap. Their sum measures time spent waiting
+across tasks and can exceed the elapsed measurement window.
+
 For a paired diagnostic, preserve the offered load, public attachment path,
 scheduled inputs, byte oracle and lossless recording in both arms. An
 AgentMux desktop keyboard-to-visible-echo measurement needs its own test.
