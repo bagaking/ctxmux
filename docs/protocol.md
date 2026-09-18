@@ -24,8 +24,8 @@ fallbacks or migrations.
   through paged thin `RunSummary` rows; the fallback is the generic backstop for
   any response embedding caller-controlled data (for example a `RunInfo` whose
   `RunSpec` is large).
-- Raw PTY bytes are represented as strict padded standard-base64 strings in
-  generation 16. SDK clients decode them once to `Uint8Array` values before
+- Raw PTY bytes are strict padded standard-base64 strings on the wire.
+  SDK clients decode them once to `Uint8Array` values before
   exposing events or applying byte-based queue limits.
 
 If a requested socket path is an ordinary file or symlink rather than a socket,
@@ -49,12 +49,13 @@ outside Native ownership.
 
 ## Connection state
 
-Every connection begins with `ClientFrame::Hello`. The daemon either returns a
-matching `ServerFrame::Hello` or an explicit `version_mismatch` error and closes
-the connection.
+Every connection begins with `ClientFrame::Hello`. The daemon requires an exact
+match with its wire generation. The Rust client and TypeScript SDK send their
+protocol package’s `PROTOCOL_VERSION`. On mismatch the daemon returns
+`version_mismatch` and closes the connection.
 
-The generation fence covers the wire contract only. A successful generation-16
-Hello carries exactly one Provider-neutral `RuntimeIdentity`:
+A matching generation establishes the wire contract. The `ServerFrame::Hello`
+reply carries one Provider-neutral `RuntimeIdentity`:
 
 ```ts
 type RuntimeIdentity = {
@@ -288,7 +289,7 @@ process authority.
 
 Tmux discovery remains available in persistent mode, but tmux import returns
 `unsupported_capability`: ctxmux does not persist or recover Control Mode
-ownership in generation 16.
+ownership.
 
 Unknown Runs, invalid dimensions, incompatible protocol versions, failed
 process spawns, durable mutation failures, and operations against a terminal
@@ -304,7 +305,7 @@ metadata capacity within the admitted SQLite page charge. Candidate Runs,
 their replay and byte-exact keys, and the successor Run/key change in one
 transaction; Backend or persistence failures remain their own error classes.
 
-Every generation-16 `RunSpec` includes `declared_inputs`, an ordered list of
+Every `RunSpec` includes `declared_inputs`, an ordered list of
 opaque workspace, artifact, or context references. The daemon records these
 references without dereferencing, copying, normalizing, or inferring ownership
 from them. Ordinary `start` returns `lineage: null`.
@@ -348,7 +349,7 @@ The key is returned only as a typed operation fact, never interpolated into erro
 messages. The key is not a `RunId`, Session identity, mutable tag,
 owner credential, or attach target.
 
-The daemon compares canonical typed requests after generation-16 decoding and
+The daemon compares canonical typed requests after decoding and
 default application, not raw JSON member order. A canonical Start is its exact
 `RunSpec`. A canonical Fork is its parent `RunId` plus exact `ForkPlan`; Level A
 therefore compares the parent and `level_a`, while Level B also compares its
@@ -860,7 +861,7 @@ reassemble several MiB of bounded history.
 The wire schema makes this distinction explicit: `AttachedHeader` contains an
 `OutputReplayHeader` with no `chunks` field. `AttachedSnapshot` and
 `OutputReplay` are client API types produced only after ordered reassembly; a
-generation-16 peer that puts `chunks` back into the header is invalid.
+wire header containing `chunks` is invalid.
 
 `Gap { latest_output_bytes, causes }` reports a delivery or continuation-view
 discontinuity. Its required fixed cause set contains `live_event_pressure`,
@@ -1060,9 +1061,8 @@ guard is armed, writes exactly one NDJSON record:
 ```
 
 The parent accepts bootstrap only when that instance equals the
-`runtime.daemonInstanceId` in the ordinary generation-16 public Hello from the selected
-socket. EOF, invalid JSON, a different instance, a closed descriptor, or a
-receipt write failure leaves that parent's bootstrap unconfirmed. Failure to
+`runtime.daemonInstanceId` in the public Hello from the selected socket. EOF,
+invalid JSON, a different instance, a closed descriptor, or a receipt write failure leaves that parent's bootstrap unconfirmed. Failure to
 write to the readiness observer does not retire the healthy Runtime: the daemon
 retains its serving socket and original work and records a bounded diagnostic,
 without pretending the receipt was delivered. The inherited channel proves
@@ -1343,7 +1343,7 @@ from those Rust types with `ts-rs`; they are not maintained as a second schema.
 `scripts/check-protocol-types.sh` generates into a temporary directory and
 fails on any checked-in drift. The TypeScript client implements the same hello,
 request, attachment, event, and error frames as the Rust client. It also
-validates the complete nested generation-16 frame at runtime, rejects duplicate
+validates each complete nested wire frame at runtime, rejects duplicate
 JSON members and malformed UTF-8, and rejects `u64` cursor values outside
 JavaScript's safe-integer range rather than exposing rounded state.
 
