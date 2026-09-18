@@ -33,12 +33,17 @@ Logical queue funding is not RSS. Publish both rather than substitute one.
 
 ## Workload and fault matrix
 
-Publish the selected matrix **before execution**, including repetitions,
-deadlines, offered rates, payload seeds, retention policy and held-out shapes.
-Every selected cell ends in a recorded success, failure, blocked precondition or
-unknown outcome. Missing cells cannot be called covered. Keep failed attempts
-when correcting a harness. Completion of a benchmark campaign does not imply
-that its product qualification passed.
+Publish the matrix **before execution** with repetitions, deadlines, offered
+rates, payload seeds, retention policy and held-out shapes. Report each cell
+as passed, failed, blocked or unknown. Identify missing coverage. Completing
+the campaign does not qualify the product. Keep failed attempts after a harness
+correction.
+
+For a scheduled fault, distinguish its planned time, actual injection and
+the time the required behavior was verified. Judge the result against the
+original window. If verification finishes late, report what was observed
+and keep the missed deadline visible. If the fault never ran, its effect
+remains untested.
 
 The baseline covers memory-only and persistent native Runs at 128, 512, 2048 and
 4000, with idle, all-active and asymmetric mixed phases. These are observation
