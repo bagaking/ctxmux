@@ -4519,6 +4519,64 @@ mod tests {
         assert_eq!(*mutex_lock(&order), b"ABA");
     }
 
+    #[tokio::test]
+    async fn rejecting_the_last_input_rearms_the_next_admission() {
+        use std::{
+            io::Read as _,
+            os::{fd::OwnedFd, unix::net::UnixStream},
+        };
+
+        let owner = NativeRunOwner::default();
+        let (writer, mut reader) = UnixStream::pair().unwrap();
+        writer.set_nonblocking(true).unwrap();
+        reader
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        let limits = crate::ResourceLimits::DEFAULT;
+        let control = NativeControlOwner::new_with_components(
+            RunId::new(),
+            None,
+            Some(super::NativeInputWriter::File(Arc::new(
+                std::fs::File::from(OwnedFd::from(writer)),
+            ))),
+            InputDrainGate::default(),
+            owner.owner_wake(),
+            limits.input_result_entries,
+            limits.input_result_bytes,
+            super::HandoffInputState::empty(),
+            false,
+        );
+        let first = control.begin_input(b"a".to_vec()).unwrap();
+        let stale = control
+            .begin_recoverable_input(
+                InputOperationKey::new("stale-cursor").unwrap(),
+                0,
+                b"b".to_vec(),
+            )
+            .unwrap();
+        control.progress_input(1, 1);
+        first.resolve().await.unwrap();
+        control.progress_input(1, 1);
+        assert_eq!(
+            stale.resolve().await.unwrap_err().error.code,
+            ErrorCode::InputCursorMismatch
+        );
+        {
+            let state = control.inner.lock_state();
+            assert!(state.input_queue.is_empty());
+            assert!(
+                !state.input_scheduled,
+                "a settled queue cannot suppress the next admission wake"
+            );
+        }
+        let later = control.begin_input(b"c".to_vec()).unwrap();
+        control.progress_input(1, 1);
+        later.resolve().await.unwrap();
+        let mut written = [0; 2];
+        reader.read_exact(&mut written).unwrap();
+        assert_eq!(&written, b"ac");
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn stop_fences_queued_input_but_does_not_wait_for_the_active_writer() {
         let (started_tx, started_rx) = mpsc::sync_channel(1);
