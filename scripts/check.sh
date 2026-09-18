@@ -91,6 +91,7 @@ esac
 cargo build --locked --quiet --package ctxmux-rss-sampler
 node --test --test-concurrency=1 scripts/*.test.mjs
 node scripts/check-fixtures.mjs
+python3 -B -m unittest discover -s scripts/bench -p 'test_*.py'
 node scripts/ci-reachability.mjs
 node scripts/reliability-policy.mjs
 
