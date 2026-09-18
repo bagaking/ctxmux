@@ -5996,12 +5996,16 @@ impl Run {
         let _transition = self.lock_owner(&self.persistence_transition);
         let (replay, saved) = {
             let mut output = self.lock_owner(&self.output);
-            let (scope, _) = output.terminal_snapshot(self.id);
-            let saved = if matches!(scope, TerminalContinuation::BasicVt { .. }) {
-                output.terminal.as_ref().and_then(TerminalModel::stored)
-            } else {
-                None
-            };
+            let first = output.first_available_byte();
+            let latest = output.latest_output_bytes();
+            let saved = output
+                .derive_terminal(ctxmux_protocol::NativeTerminalFaultStage::Export, |model| {
+                    model
+                        .checkpoint_for_replay(self.id, first, latest)
+                        .ok()
+                        .cloned()
+                })
+                .flatten();
             (output.replay(persistence.next_replay_start()), saved)
         };
         if !replay.chunks.is_empty() && !persistence.append_blocking(self.id, replay) {

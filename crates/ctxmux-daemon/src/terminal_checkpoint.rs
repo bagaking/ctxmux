@@ -147,44 +147,39 @@ impl TerminalModel {
         }
     }
 
+    pub(crate) fn checkpoint_for_replay(
+        &mut self,
+        id: RunId,
+        first: u64,
+        latest: u64,
+    ) -> Result<&StoredCheckpoint, Reason> {
+        self.cut(id, latest);
+        let saved = self.checkpoint.as_ref().ok_or(Reason::CheckpointTooLarge)?;
+        if !self.geometry_valid {
+            return Err(Reason::InvalidCheckpoint);
+        }
+        if saved.checkpoint.through_byte < first {
+            return Err(Reason::TailEvicted);
+        }
+        Ok(saved)
+    }
+
     pub(crate) fn continuation(
         &mut self,
         id: RunId,
         first: u64,
         latest: u64,
     ) -> (TerminalContinuation, Vec<u8>) {
-        self.cut(id, latest);
-        let Some(saved) = &self.checkpoint else {
-            return (
-                TerminalContinuation::Unavailable {
-                    reason: Reason::CheckpointTooLarge,
+        match self.checkpoint_for_replay(id, first, latest) {
+            Ok(saved) => (
+                TerminalContinuation::BasicVt {
+                    checkpoint: saved.checkpoint.clone(),
+                    resizes: saved.resizes.clone(),
                 },
-                Vec::new(),
-            );
-        };
-        if !self.geometry_valid {
-            return (
-                TerminalContinuation::Unavailable {
-                    reason: Reason::InvalidCheckpoint,
-                },
-                Vec::new(),
-            );
+                saved.restore.clone(),
+            ),
+            Err(reason) => (TerminalContinuation::Unavailable { reason }, Vec::new()),
         }
-        if saved.checkpoint.through_byte < first {
-            return (
-                TerminalContinuation::Unavailable {
-                    reason: Reason::TailEvicted,
-                },
-                Vec::new(),
-            );
-        }
-        (
-            TerminalContinuation::BasicVt {
-                checkpoint: saved.checkpoint.clone(),
-                resizes: saved.resizes.clone(),
-            },
-            saved.restore.clone(),
-        )
     }
 
     pub(crate) fn stored(&self) -> Option<StoredCheckpoint> {
