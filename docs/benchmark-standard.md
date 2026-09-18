@@ -48,6 +48,12 @@ prevents a tier, report that limit and preserve the intended tier. Do not shrink
 the target to produce a passing result. Explicit operator-cap refusal and
 default-policy capacity are different experiments.
 
+Before starting a capacity workload, verify PTY headroom inside the actual job
+namespace. On Linux, include the global ceiling, reserved slots, current use,
+and any per-mount devpts limit. Compare the available slots with the requested
+concurrent masters. Record insufficient headroom as an environment block and
+repeat the same workload on a suitable host. Keep the original refusal evidence.
+
 Exercise at least these complementary shapes and failures:
 
 - binary bursts, sparse request/reply, paced token-like fragments, ANSI TUI
