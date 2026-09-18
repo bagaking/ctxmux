@@ -136,12 +136,24 @@ slice needs them.
     complete staged blobs for private machine paths, personal identifiers,
     wall-clock timestamps and secrets. Stage only exact owned files and keep
     the selected source and its executed validation evidence identifiable.
-15. Keep cleanup incremental and evidence-based. Remove a worktree or branch
-    only after proving its work is preserved in main, its current changes are
-    preserved, and no active owner needs it. Remove only identified, unused,
-    rebuildable caches. Preserve failed runs, recovery evidence and user
-    Runtime state; leave other owners' edits visible and untouched. Never hide
-    files or delete evidence merely to make repository status look clean.
+15. Close each experiment by recording its reproducible inputs and removing
+    its generated files. Record a reachable source commit, any required input
+    or source delta, the lockfiles and toolchain, the commands and flags, and
+    the observed result in the task record. Keep the identity of the binary
+    actually tested. Rebuild or repackage on demand. Do not retain local
+    source tarballs, build trees, executable copies, debug bundles, or backup
+    stores of these outputs after their consumer finishes. Keep published
+    release references, session traces, user Run state and unique original
+    failure observations. A rebuild cannot reproduce a historical observation.
+    Preserve any uncommitted input before removing a generated file.
+
+    Release the worktree when its owner finishes. Verify that its exact HEAD
+    is reachable through a retained branch or named ref, record the path and
+    checkout command, and check for staged, unstaged, untracked and ignored
+    files, locks and active owners. Remove a clean idle checkout with
+    `git worktree remove`. Independently preserve local work and user state.
+    Branch deletion still requires proof of integration into main and release
+    by its owner. Never force a removal to conceal changes.
 16. Keep user configuration small and explicit. Ordinary use must not require
     tuning worker counts, queue sizes, fairness turns, WAL batches or handoff
     internals. Prefer owner-derived settings; retain an operator control only
@@ -168,8 +180,10 @@ source variants must use separate build-output directories. If existing shared
 outputs are reused, invalidate only the affected derived cache and prove an
 actual rebuild of the selected source plus the identity of the executed binary.
 Source hashes or a build tool's cached-success message alone do not prove this
-binding. Preserve failed runs caused by stale artifacts; do not relabel them as
-passing source validation or erase them after rebuilding.
+binding. For failures caused by stale artifacts, keep the original failure
+trace, the selected and executed identities, and the reproduction commands.
+Record the result of a subsequent rebuild separately. Apply delivery rule 15
+to the generated binaries and caches when validation finishes.
 
 Do not claim attach, persistence, recovery, or fork support from type definitions
 or mocks alone. The child process must demonstrably survive the client boundary
