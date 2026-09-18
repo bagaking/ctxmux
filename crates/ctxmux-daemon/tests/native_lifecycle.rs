@@ -1074,6 +1074,18 @@ fn assert_persistent_runtime_identity(runtime: &RuntimeIdentity) {
     let mut expected_capabilities = BTreeMap::from([
         (RUNTIME_CAPABILITY_NATIVE_START.to_owned(), 1),
         (
+            ctxmux_protocol::RUNTIME_CAPABILITY_NATIVE_INPUT_CHANNEL.to_owned(),
+            1,
+        ),
+        (
+            ctxmux_protocol::RUNTIME_CAPABILITY_NATIVE_INPUT_RANGE.to_owned(),
+            1,
+        ),
+        (
+            ctxmux_protocol::RUNTIME_CAPABILITY_CREATION_OBSERVATION.to_owned(),
+            1,
+        ),
+        (
             ctxmux_protocol::RUNTIME_CAPABILITY_STORAGE_OBSERVATION.to_owned(),
             1,
         ),
@@ -1086,6 +1098,10 @@ fn assert_persistent_runtime_identity(runtime: &RuntimeIdentity) {
         ),
         (RUNTIME_CAPABILITY_TMUX_DISCOVER.to_owned(), 1),
         (RUNTIME_CAPABILITY_PERSISTENT_STATE.to_owned(), 1),
+        (
+            ctxmux_protocol::RUNTIME_CAPABILITY_CREATION_RETIREMENT.to_owned(),
+            1,
+        ),
         (
             RUNTIME_CAPABILITY_PLANNED_EXEC_UPGRADE_CONTINUITY.to_owned(),
             1,
@@ -1107,6 +1123,18 @@ fn assert_memory_only_runtime_identity(runtime: &RuntimeIdentity) {
     assert_eq!(runtime.arch, std::env::consts::ARCH);
     let mut expected_capabilities = BTreeMap::from([
         (RUNTIME_CAPABILITY_NATIVE_START.to_owned(), 1),
+        (
+            ctxmux_protocol::RUNTIME_CAPABILITY_NATIVE_INPUT_CHANNEL.to_owned(),
+            1,
+        ),
+        (
+            ctxmux_protocol::RUNTIME_CAPABILITY_NATIVE_INPUT_RANGE.to_owned(),
+            1,
+        ),
+        (
+            ctxmux_protocol::RUNTIME_CAPABILITY_CREATION_OBSERVATION.to_owned(),
+            1,
+        ),
         (
             ctxmux_protocol::RUNTIME_CAPABILITY_STORAGE_OBSERVATION.to_owned(),
             1,
