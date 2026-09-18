@@ -121,6 +121,14 @@ a failure. Separate the gate result from the direction of a measured change,
 and identify the priority and effect of any open qualification gap. Keep
 P2 and P3 findings visible without making them release gates by default.
 
+Treat a reproducible failure to finish required Stop or Remove for an
+admitted Run under a funded qualification workload as P0. This blocks
+adoption and freezing even if the original child has exited and other
+measurements improve. Check each requested run outcome. An expected
+rejection in a pressure or eligibility test is judged by that case's
+declared outcome. Keep first-attempt failures visible when a later retry
+completes the required lifecycle.
+
 ### Frozen benchmark builds
 
 Use a semantic prerelease identifier for each frozen benchmark build. It
@@ -149,6 +157,16 @@ The second build's exact retirement patch SHA-256 is
 This binding covers the uninstrumented comparison build. Diagnostic artifacts
 keep their independently recorded source and executable identities.
 
+### Fleet capture throughput
+
+For the all-active burst, attach the collector and arm every Run behind the
+same release barrier. Report verified new payload bytes divided by elapsed
+time from the start of the shared release to verification of the last
+configured payload. The numerator excludes replayed history and fixture
+markers. Report attachment and arming times separately. The mixed burst
+activates only the selected quarter of the fleet and keeps the other Runs
+idle. Keep the sustained-output probe phase separate from both burst phases.
+
 ### Public terminal probe and desktop echo
 
 In fleet tables, label the older “interaction” row **Probe task start to
@@ -172,7 +190,10 @@ bytes in cursor order. The tmux arm sends hexadecimal bytes through its public
 Control Mode, waits for command completion and verifies the same reply shape
 through `pipe-pane`.
 
-Report shared-collector and dedicated-probe results under separate labels.
+The shared collector handles producer output and probe traffic in the same
+process and event loop. A dedicated probe handles the same request and byte
+oracle in a separate process and connection alongside the same workload.
+Report the two paths under separate labels.
 For a paired diagnostic, preserve the offered load, public attachment path,
 scheduled inputs, byte oracle and lossless recording in both arms. An
 AgentMux desktop keyboard-to-visible-echo measurement needs its own test.
