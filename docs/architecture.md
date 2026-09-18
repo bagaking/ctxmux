@@ -1372,9 +1372,9 @@ This client-owned reduction does not suppress daemon service facts or introduce
 a write-quantum history guarantee. The protocol document specifies which
 snapshot revisions a consumer may observe.
 
-## Planned one-shot native foreground observation
+## One-shot native foreground observation
 
-One exact Run may be observed through `observeForeground({runId})` without input, resize, signal, Stop, reap or a new Run. The original NativeEntry/NativeSession and PTY control provide the root/SID/master scope; OS member reads remain outside the shared native turn. A result is `observed`, `unknown`, or `unsupported`. Only a complete revalidated group is observed. Process incarnation and exec generation are opaque strings, never PID/name/birth alone. The SDK carries RuntimeIdentity from the same connection. Provider or Agent identity remains above ctxmux.
+On macOS, one exact Run may be observed through `observeForeground({runId})` without input, resize, signal, Stop, reap or a new Run. The original NativeEntry/NativeSession and PTY control provide the root/SID/master scope; OS member reads remain outside the shared native turn. A result is `observed`, `unknown`, or `unsupported`. Only a complete revalidated group is observed. Process incarnation and exec generation are opaque strings, never PID/name/birth alone. The SDK carries RuntimeIdentity from the same connection. Provider or Agent identity remains above ctxmux.
 
 The original owner fences beginning and completion against root incarnation, SID, foreground group, members and exec generations. A borrowed descriptor number cannot cross an asynchronous observation. An admitted OS worker keeps its concurrency slot until actual exit. Its result keeps the original byte permit through DTO ownership, encoding and the completed or failed send. Caller timeout is not cancellation of issued OS work. Pressure or uncertainty affects observation only, never healthy input/output or another Run. This one-shot does not advertise continuous exec/foreground notifications.
 

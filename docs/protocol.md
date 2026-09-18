@@ -121,21 +121,23 @@ unsupported; neither `0` nor `false` represents absence.
 
 The initial availability record is:
 
-| Exact key                                  | `daemon` | `state_dir` |
-| ------------------------------------------ | -------: | ----------: |
-| `native.start`                             |        1 |           1 |
-| `native.input_channel`                     |        1 |           1 |
-| `native.input_range`                       |        1 |           1 |
-| `native.recoverable_input`                 |        1 |           1 |
-| `native.recoverable_stop`                  |        1 |           1 |
-| `native.fork_level_a`                      |        1 |           1 |
-| `native.execute_materialized_level_b`      |        1 |           1 |
-| `tmux.discover`                            |        1 |           1 |
-| `tmux.import`                              |        1 |      absent |
-| `services.persistent_state`                |   absent |           1 |
-| `services.creation_observation`            |        1 |           1 |
-| `services.creation_retirement`             |        — |           1 |
-| `services.planned_exec_upgrade_continuity` |   absent |           1 |
+| Exact key                                  |  `daemon` | `state_dir` |
+| ------------------------------------------ | --------: | ----------: |
+| `native.start`                             |         1 |           1 |
+| `native.foreground_observation`            | 1 (macOS) |   1 (macOS) |
+| `native.input_channel`                     |         1 |           1 |
+| `native.input_range`                       |         1 |           1 |
+| `native.recoverable_input`                 |         1 |           1 |
+| `native.recoverable_stop`                  |         1 |           1 |
+| `native.fork_level_a`                      |         1 |           1 |
+| `native.execute_materialized_level_b`      |         1 |           1 |
+| `tmux.discover`                            |         1 |           1 |
+| `tmux.import`                              |         1 |      absent |
+| `services.persistent_state`                |    absent |           1 |
+| `services.creation_observation`            |         1 |           1 |
+| `services.storage_observation`             |         1 |           1 |
+| `services.creation_retirement`             |         — |           1 |
+| `services.planned_exec_upgrade_continuity` |    absent |           1 |
 
 An advertised endpoint capability does not promise that a particular Run,
 target, external tmux server, or caller-supplied plan is currently usable.
@@ -1519,8 +1521,8 @@ or opening a current replay generation. An older store without `replay_file`
 therefore reports `UnsupportedSchema`, preserves its database bytes, and does
 not publish a socket. This refusal does not migrate state or restore service.
 
-## Planned `observeForeground` read-only vertical
+## Read-only foreground observation
 
-This approved narrow design is not yet a shipped capability. The request selects only the existing `runId`. The response includes that exact Run reference and an `outcome` discriminant. `observed` carries the observation start/end interval, original root PID/incarnation and POSIX SID, foreground PGID, and the complete related processes with PID/incarnation/exec generation/SID/PGID/actual executable-entity evidence. Unknown reports a bounded cause; unsupported reports missing capability or unsupported backend/evidence. Partial data cannot be used as observed identity. Opaque physical generations are strings.
+The macOS Runtime advertises `native.foreground_observation: 1`. Other platforms omit the capability. The request selects only the existing `runId`. The response includes that exact Run reference and an `outcome` discriminant. `observed` carries the observation start/end interval, original root PID/incarnation and POSIX SID, foreground PGID, and the complete related processes with PID/incarnation/exec generation/SID/PGID/actual executable-entity evidence. Unknown reports a bounded cause; unsupported reports missing capability or unsupported backend/evidence. Partial data cannot be used as observed identity. Opaque physical generations are strings.
 
 The public client binds this result to Hello RuntimeIdentity from the same dispatch connection. Lack of observation support is local to this call; clients do not add it to their global required-capability gate. No argv, title, output, environment scan or Provider semantics is part of this protocol. Darwin is the first actual owner implementation; other backends are explicitly unsupported until independently qualified. Concurrent changes and resource pressure return unknown, without repeated retries or lifecycle actions.
