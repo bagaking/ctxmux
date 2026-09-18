@@ -78,6 +78,12 @@ working generations and cache accounting rather than treating these as free.
 Do not infer fsync counts from file size or process write bytes. Instrument the
 owner or use qualified syscall evidence, and report observer overhead.
 
+For stores with detached replay owners, report pending reclamation as its own
+owner count, extent count, and indexed payload bytes. Compare retained extents
+with retained Run counters. Inspect the physical references of both groups.
+Use the serving filesystem sample for allocated-byte comparisons when the SQL
+census runs against an archive copy.
+
 Logical retention and physical disk funding are separate comparison axes:
 
 - **Equal history:** both arms must retain the same independently verified raw
