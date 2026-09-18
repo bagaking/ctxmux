@@ -2,21 +2,11 @@
 
 ## Thesis
 
-Local developer tools still tend to treat a process as an implementation detail
-of the window that launched it. That coupling is fragile for ordinary terminals
-and becomes actively limiting for long-running coding agents.
+A shell or coding agent can outlive the window that started it. ctxmux is a
+**context-aware Run multiplexer**. Its daemon owns the native process.
+Clients can reconnect to the same Run, read its output, and keep working.
 
-ctxmux makes the Run the durable unit:
-
-> A terminal is a view. An editor is a view. A Run has a life of its own.
-
-The category is a **context-aware Run multiplexer**. It occupies the local
-infrastructure layer that tmux occupies for terminal sessions, but its public
-model is a Run rather than a terminal layout.
-
-ctxmux is independently useful at this layer. The daemon and CLI provide the
-standalone Run lifecycle; SDK consumers, editors, and Agent products are
-optional clients of the same public boundary.
+> Terminals are views. Runs are durable.
 
 ## Who it is for
 
@@ -41,18 +31,17 @@ declared capabilities, it may own or reference:
 - artifacts and lineage;
 - Integration-defined context needed to resume or fork with higher fidelity.
 
-The minimum promise is not that every hidden process state can be copied. The
-promise is that capabilities are explicit and callers can tell exactly which
-kind of persistence, resume, or fork they are requesting.
+A Run’s declared capabilities tell callers which forms of persistence, resume,
+and fork they can request.
 
 ## Product principles
 
 ### Runs are universal
 
 Shells, coding agents, servers, tests, benchmarks, and scripts share the same
-runtime lifecycle. Provider sessions, permissions, messages, and Agent status
-belong to an embedding client's Provider or Integration layer, not in the Run
-foundation.
+runtime lifecycle. An embedding product binds its own Session to a Run. The
+Provider is the source of any conversation history and prompt-acceptance
+evidence.
 
 ### Context fidelity is pluggable
 
@@ -63,14 +52,10 @@ Level B request unsupported.
 
 ### Clients are disposable
 
-Closing an editor, terminal, or SDK process must not implicitly kill a durable
-Run. Clients can reconnect through a stable local boundary.
-
-Run operations expose only facts owned by the runtime. For input, that can
-include whether one exact byte range crossed the PTY write boundary and whether
-a lost response can be recovered without writing the bytes twice. It does not
-include whether a terminal application interpreted those bytes as a submitted
-message.
+A native Run survives client disconnects. A replacement client reconnects
+to the same Runtime and Run ID. A client that loses a recoverable Input reply
+can retry the [original operation](protocol.md#recoverable-native-input)
+under its documented recovery conditions.
 
 ### Unsupported means unsupported
 
@@ -87,8 +72,8 @@ semantics.
 
 ### Local-first and embeddable
 
-The daemon and CLI run headlessly. An SDK, editor, or Agent product uses the
-same versioned local protocol.
+The daemon and CLI work on their own. SDKs, editors, and Agent products use
+the same versioned local protocol as the CLI.
 
 ## Success
 
