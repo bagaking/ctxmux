@@ -113,13 +113,13 @@ cross-compiled bundle, installer, compatibility layer, or remote backend.
 
 ## Cold replacement across state formats
 
-A consumer qualifies three independent boundaries before replacing a persistent
-Runtime: the client protocol, the live handoff format, and the state directory
-format. A matching client protocol only proves wire compatibility. The public
+A consumer qualifies the client protocol, live handoff format and state
+directory format separately before replacing a persistent Runtime. A matching
+client protocol proves wire compatibility. The public
 [lifetime contract](protocol.md#lifetime-and-persistent-mode) defines what cold
 startup and planned live handoff each preserve.
 
-Use three separate qualification cases for a change from schema 6 to schema 12:
+A schema-6 to schema-12 change has three qualification cases.
 
 1. Start and cold-reopen each version with its own state directory. Record the
    executable hashes, persistent Runtime UUID, Run IDs, dispositions, retained
