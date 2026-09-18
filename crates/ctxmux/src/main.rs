@@ -12,7 +12,7 @@ use std::{
 };
 
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode, size as terminal_size};
-use ctxmux_client::{Client, replay_bytes};
+use ctxmux_client::Client;
 use ctxmux_protocol::{
     CreateOperationKey, DaemonInstanceId, ForkFidelity, ForkPlan, PROTOCOL_VERSION,
     RecoverableStop, RunBackendKind, RunEvent, RunId, RunInfo, RunSpec, RunState, RunSummary,
@@ -30,33 +30,43 @@ use terminal_presentation::PendingCarry;
 fn usage() -> &'static str {
     "ctxmux — context-aware local Run multiplexer
 
-usage:
-  ctxmux --version
-  ctxmux [--socket <path>] ping
-  ctxmux [--socket <path>] runtime
-  ctxmux [--socket <path>] diagnostics
-  ctxmux [--socket <path>] storage <run-id>
-  ctxmux --socket <path> creation <key>
-  ctxmux --socket <path> creation-retire <key>
-  ctxmux --socket <path> creation-retirement <key>
-  ctxmux [--socket <path>] start [--json] [--operation-key <key>] [--cwd <path>] [--cols <n>] [--rows <n>] -- <program> [args...]
-  ctxmux [--socket <path>] tmux-list <tmux-socket>
-  ctxmux [--socket <path>] tmux-import <tmux-socket> <pane-id>
-  ctxmux [--socket <path>] fork [--json] [--operation-key <key>] <run-id>
-  ctxmux [--socket <path>] list
-  ctxmux [--socket <path>] status <run-id>
-  ctxmux [--socket <path>] remove <run-id>
-  ctxmux [--socket <path>] input <run-id> <text>
-  ctxmux [--socket <path>] input <run-id> --stdin
-  ctxmux [--socket <path>] resize <run-id> <cols> <rows>
-  ctxmux [--socket <path>] interrupt <run-id>
-  ctxmux [--socket <path>] attach <run-id> [after-byte]
-  ctxmux [--socket <path>] stop [--daemon-instance <uuid> --operation-key <key>] <run-id>
+usage: ctxmux [--socket <path>] <command>
+       ctxmux --help
+       ctxmux --version
 
-CTXMUX_SOCKET may be used instead of --socket. When neither is set, ctxmux uses
-$XDG_RUNTIME_DIR/ctxmux/ctxmux.sock or a process-temp path, and starts ctxmuxd
-if nothing is listening. The read-only creation command requires --socket or
-CTXMUX_SOCKET and never starts a daemon; not_retained is not replay permission."
+Run a process:
+  start [--json] [--operation-key <key>] [--cwd <path>] [--cols <n>] [--rows <n>] -- <program> [args...]
+  attach <run-id> [after-byte]    Follow output. Press Ctrl-b d to detach.
+  list                         List Runs in this Runtime.
+  status <run-id>               Inspect a Run and its output bounds.
+  stop [--daemon-instance <uuid> --operation-key <key>] <run-id>
+  remove <run-id>               Reclaim an already stopped Run.
+  fork [--json] [--operation-key <key>] <run-id>
+
+Drive a live Run:
+  input <run-id> <text>
+  input <run-id> --stdin
+  resize <run-id> <cols> <rows>
+  interrupt <run-id>
+
+Observe tmux panes:
+  tmux-list <tmux-socket>
+  tmux-import <tmux-socket> <pane-id>
+
+Inspect a Runtime and creation receipts:
+  ping
+  runtime
+  diagnostics
+  storage <run-id>
+  creation <key>
+  creation-retire <key>
+  creation-retirement <key>
+
+CTXMUX_SOCKET may be used instead of --socket. By default, ctxmux uses the
+socket under $XDG_RUNTIME_DIR/ctxmux or in the system temporary directory.
+Run commands start ctxmuxd if needed. Creation receipt commands require an
+explicit socket and use only the Runtime already listening. A not_retained
+receipt still requires checking the original operation before retrying."
 }
 
 // One socket round trip per invocation, and `attach` multiplexes with
@@ -89,6 +99,13 @@ async fn run() -> Result<(), String> {
         || env::var_os("CTXMUX_SOCKET").is_some_and(|value| !value.is_empty());
     let socket = take_socket(&mut args)?;
     let command = take_string(&mut args, "command")?;
+    if (args.is_empty() && is_help(&command))
+        || (command == "start"
+            && matches!(args.as_slice(), [arg] if arg.to_str().is_some_and(is_help)))
+    {
+        print_stdout(format_args!("{}", usage()))?;
+        return Ok(());
+    }
     if !matches!(
         command.as_str(),
         "ping"
@@ -127,6 +144,10 @@ async fn run() -> Result<(), String> {
     }
     let client = Client::new(socket);
     dispatch_command(&client, &command, args).await
+}
+
+fn is_help(argument: &str) -> bool {
+    matches!(argument, "-h" | "--help")
 }
 
 async fn dispatch_command(
@@ -584,13 +605,26 @@ async fn attach(client: &Client, mut args: Vec<OsString>) -> Result<(), String> 
         .then(RawModeGuard::enable)
         .transpose()?;
     let mut stdout = io::stdout().lock();
+    let mut recovery = OutputRecovery {
+        run_id: id,
+        raw_cursor: None,
+    };
     let mut carry = if physical_terminal {
         terminal_presentation::write_history(&snapshot, &mut stdout)
             .map_err(|error| format!("failed to write terminal history: {error}"))?
     } else {
-        stdout
-            .write_all(&replay_bytes(&snapshot.replay.chunks))
-            .map_err(|error| format!("failed to write output: {error}"))?;
+        for chunk in &snapshot.replay.chunks {
+            stdout
+                .write_all(&chunk.data)
+                .map_err(|error| format!("failed to write output: {error}"))?;
+        }
+        recovery.raw_cursor = Some(
+            snapshot
+                .replay
+                .chunks
+                .last()
+                .map_or(after_byte, |chunk| chunk.end_byte),
+        );
         PendingCarry::default()
     };
     stdout
@@ -600,10 +634,17 @@ async fn attach(client: &Client, mut args: Vec<OsString>) -> Result<(), String> 
         return Ok(());
     }
     if !interactive {
-        let followed = follow_output(&attachment, &mut stdout, &mut carry).await;
+        let followed = follow_output(&attachment, &mut stdout, &mut carry, &mut recovery).await;
         return followed.and(carry.finish(&mut stdout).map_err(|error| error.to_string()));
     }
-    let followed = follow_terminal(&attachment, &snapshot.run, &mut stdout, &mut carry).await;
+    let followed = follow_terminal(
+        &attachment,
+        &snapshot.run,
+        &mut stdout,
+        &mut carry,
+        &mut recovery,
+    )
+    .await;
     let finished = carry.finish(&mut stdout);
     let exit = followed?;
     finished.map_err(|error| error.to_string())?;
@@ -629,6 +670,13 @@ async fn attach(client: &Client, mut args: Vec<OsString>) -> Result<(), String> 
             Ok(())
         }
     }
+}
+
+/// The Raw cursor advances only after original bytes have been written and
+/// flushed. A screen paint cannot acknowledge a Raw history prefix.
+struct OutputRecovery {
+    run_id: RunId,
+    raw_cursor: Option<u64>,
 }
 
 enum TerminalExit {
@@ -678,6 +726,7 @@ async fn follow_terminal(
     run: &RunInfo,
     stdout: &mut io::StdoutLock<'_>,
     carry: &mut PendingCarry,
+    recovery: &mut OutputRecovery,
 ) -> Result<TerminalExit, String> {
     let input_enabled = run.capabilities.input;
     let mut applied_size = apply_initial_terminal_size(attachment, run).await?;
@@ -704,7 +753,7 @@ async fn follow_terminal(
                         pending_input.as_ref(), &mut input_rx, TerminalExit::Ended,
                     ));
                 };
-                if !write_event(event, stdout, carry)? {
+                if !write_event(event, stdout, carry, recovery)? {
                     return Ok(finish_terminal_input(
                         pending_input.as_ref(), &mut input_rx, TerminalExit::Ended,
                     ));
@@ -793,13 +842,14 @@ async fn follow_output(
     attachment: &ctxmux_client::Attachment,
     stdout: &mut io::StdoutLock<'_>,
     carry: &mut PendingCarry,
+    recovery: &mut OutputRecovery,
 ) -> Result<(), String> {
     while let Some(event) = attachment
         .next_event()
         .await
         .map_err(|error| error.to_string())?
     {
-        if !write_event(event, stdout, carry)? {
+        if !write_event(event, stdout, carry, recovery)? {
             return Ok(());
         }
     }
@@ -810,6 +860,7 @@ fn write_event(
     event: RunEvent,
     stdout: &mut impl Write,
     carry: &mut PendingCarry,
+    recovery: &mut OutputRecovery,
 ) -> Result<bool, String> {
     match event {
         RunEvent::Output { chunk } => {
@@ -817,6 +868,9 @@ fn write_event(
                 .write_live(&chunk.data, stdout)
                 .and_then(|()| stdout.flush())
                 .map_err(|error| format!("failed to write output: {error}"))?;
+            if let Some(cursor) = &mut recovery.raw_cursor {
+                *cursor = chunk.end_byte;
+            }
             Ok(true)
         }
         RunEvent::Exited { .. } | RunEvent::Interrupted { .. } => Ok(false),
@@ -849,10 +903,21 @@ fn write_event(
         RunEvent::Gap {
             latest_output_bytes,
             causes,
-        } => Err(format!(
-            "attachment output/view discontinuity at reported byte {latest_output_bytes}; causes={}; reattach from the last observed byte cursor",
-            serde_json::to_string(&causes).map_err(|error| error.to_string())?
-        )),
+        } => {
+            let causes = serde_json::to_string(&causes).map_err(|error| error.to_string())?;
+            let id = recovery.run_id;
+            let resume = match recovery.raw_cursor {
+                Some(cursor) => format!(
+                    "Raw output was written through byte {cursor} (exclusive). To read the retained suffix, use ctxmux attach {id} {cursor} with the same socket and pipe or redirect stdout."
+                ),
+                None => format!(
+                    "Open a fresh terminal view with ctxmux attach {id} using the same socket."
+                ),
+            };
+            Err(format!(
+                "attachment output/view gap at daemon byte {latest_output_bytes} (causes={causes}). {resume}"
+            ))
+        }
     }
 }
 
@@ -1242,11 +1307,57 @@ mod tests {
     }
 
     #[test]
+    fn raw_and_terminal_gaps_have_distinct_recovery_instructions() {
+        let id = ctxmux_protocol::RunId::new();
+        let mut raw = super::OutputRecovery {
+            run_id: id,
+            raw_cursor: Some(40),
+        };
+        let mut output = Vec::new();
+        let mut carry = super::PendingCarry::default();
+        assert!(
+            write_event(
+                RunEvent::Output {
+                    chunk: ctxmux_protocol::OutputChunk {
+                        start_byte: 40,
+                        end_byte: 43,
+                        data: b"abc".to_vec(),
+                    },
+                },
+                &mut output,
+                &mut carry,
+                &mut raw,
+            )
+            .unwrap()
+        );
+        assert_eq!(output, b"abc");
+        let gap = RunEvent::Gap {
+            latest_output_bytes: 200,
+            causes: ctxmux_protocol::OutputGapCauses::SUBSCRIBER_LAG,
+        };
+        let error = write_event(gap.clone(), &mut output, &mut carry, &mut raw).unwrap_err();
+        assert!(error.contains("daemon byte 200"));
+        assert!(error.contains(&format!("ctxmux attach {id} 43")));
+
+        let mut terminal = super::OutputRecovery {
+            run_id: id,
+            raw_cursor: None,
+        };
+        let error = write_event(gap, &mut output, &mut carry, &mut terminal).unwrap_err();
+        assert!(error.contains(&format!("ctxmux attach {id} using")));
+        assert!(!error.contains("Raw output was written"));
+    }
+
+    #[test]
     fn cli_fails_closed_on_non_output_observation_discontinuity() {
         let error = write_event(
             RunEvent::ObservationDiscontinuity,
             &mut Vec::new(),
             &mut super::PendingCarry::default(),
+            &mut super::OutputRecovery {
+                run_id: ctxmux_protocol::RunId::new(),
+                raw_cursor: Some(0),
+            },
         )
         .expect_err("CLI cannot repair non-output semantics with byte replay");
         assert!(error.contains("non-output observations"));

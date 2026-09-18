@@ -303,7 +303,7 @@ mod tests {
         for (bytes, wanted) in cases {
             let mut parser = vt100::Parser::new(24, 80, 0);
             let mut carry = Some(Vec::new());
-            for byte in bytes.iter() {
+            for byte in *bytes {
                 parser.process_tracking_carry(std::slice::from_ref(byte), &mut carry);
             }
             assert_eq!(carry.as_deref(), *wanted, "historical bytes {bytes:?}");
