@@ -297,6 +297,39 @@ loss durability: [SQLite WAL](https://sqlite.org/wal.html) and
 checkpoint behavior, consistency and commit durability. Record actual sync
 policy. File size or process I/O bytes are not an exact fsync count.
 
+### Disk and memory health
+
+Use the same Farm host, fixture schedule, retention and durability policy for
+the candidate and the selected baselines. Preserve the original fleet and
+fault cases. Keep the following coverage rows in the qualification report.
+
+| Workload | Disk evidence | Memory evidence |
+| --- | --- | --- |
+| Fixed idle window | After startup and catch-up, record absolute daemon block-write bytes and bytes per second over the declared window. Show maintenance separately when attributed. | Daemon PSS and whole-group memory at the start, end and sampled peak. Report the size of the idle fleet. |
+| Sparse small commits | Keep the offered interval and payload. Report total writes, observed durable-commit count, bytes per commit and time from emission to durable confirmation. Identify any commit-count lower bound. | Daemon and group peaks and post-output floor. |
+| Small interactive workload | Use a declared small count of real Run clients. Include prompt or command bursts, quiet intervals and reconnect. Keep exact input, echo and recovery evidence. | Sample idle, active, reconnect and stop. Report the change per additional Run between matched tiers, with their counts and workload mix. |
+| Sustained output and long normal/chaos | Join same-window committed original bytes with cumulative daemon block writes. Report per-file attribution and store peak or cleanup where measured. Apply the committed-write gate below. | Record daemon and group peak, end and post-close memory at the declared dwell. Retain the trajectory and resource failures. |
+| Repeated load on the same owner | Keep each load and quiet window, startup, maintenance and cleanup separate. Compare the same windows across rounds. | Compare peak and post-stop or reconnect floor after every wave on the original owner. Report growth across waves separately from peak size. |
+
+Use the [storage contract](replay-storage-benchmark.md) for committed bytes,
+retention and disk-space policy. Cumulative block writes are scoped to the
+daemon process. Directory allocation is sampled space. Device host-write
+counters are whole-device observations when readable, with scope and competing
+traffic stated. Attribute writes to WAL, main database, replay and maintenance
+only with the corresponding I/O evidence. Preserve the counterexample where
+space stays flat while writes continue. [Codex persistent logs](reviews/codex-persistent-log-write-churn.md)
+
+Use existing budgets within their qualified host and workload scopes. The Linux
+Farm sustained gate compares daemon block writes with three times the original
+bytes newly committed between verified endpoints. The separate dense gate
+allows the matched no-output directory cost plus 1.25 times the cold-verified
+retained bytes. Report missing measurements and unresolved budgets as
+unqualified. P0 bytes, input outcomes, original-owner service and recovery stay
+part of qualification. The real AgentMux Mac desktop has a separate check for
+disk, memory, recovery and keyboard-to-visible response during integration.
+Keep the selected source, exact executable, matched baselines, on-host archives
+and per-row verdicts in the existing Farm report and Feature evidence.
+
 Export raw artifacts with checksums before releasing the exact owned Farm
 environment. Verify cleanup of owned children, daemon and clients. Keep private
 hostnames, user paths, credentials and timestamped operational receipts out of

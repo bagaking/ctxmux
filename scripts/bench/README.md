@@ -11,6 +11,21 @@ Storage batching/compression qualification additionally follows the
 harness does not yet measure codec, tail-read amplification, decode-cache cost
 or every crash point in that contract. Keep those cells explicitly unqualified.
 
+Recompute the sustained block-write gate from an archived Farm arm with
+matched committed endpoints:
+
+```sh
+python3 scripts/bench/storage_writes.py "$FARM_PAIR_SUMMARY" \
+  --role candidate --daemon-sha256 "$BENCH_DAEMON_SHA256"
+```
+
+Keep the adjacent `report.sha256` from the same verified archive. Exit `0`
+means that this arm meets the sustained ratio. Exit `1` is a measured budget
+failure. Exit `2` means missing, unmatched or failed evidence. Run again for
+the matched baseline roles. The command reads archived counters only. Use the
+[resource coverage rows](../../docs/benchmark-standard.md#disk-and-memory-health)
+for the independent idle, sparse, interactive, long and repeated-load checks.
+
 For an explicitly authorized read-only census of an existing store:
 
 ```sh
