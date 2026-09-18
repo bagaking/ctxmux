@@ -74,6 +74,16 @@ consumer/provider acceptance remains separately named. Level B, imported tmux,
 remote endpoints, cross-generation handoff and host-reboot/crash-time PTY
 adoption are never inferred from native Level A tests.
 
+For a persistent cleanup regression, keep the failed cohort and its deletion
+order. Reopen a copy of that store to verify each original Run identity and
+its retained bytes before retrying Remove. Check child exit, logical removal,
+and reclamation of replay storage separately. A successful prefix of the
+deletions can change the cost of the remaining transactions. If the diagnosis
+uses isolated SQLite copies, measure actual WAL growth for the remaining
+transactions as well as the original ones. Compare that growth with the
+original admission estimate and budget. Qualify the repair through the public
+Runtime using the full ordered cleanup workload and cold recovery.
+
 ## Routine comparison report
 
 Lead each benchmark progress report with the result and link the full
