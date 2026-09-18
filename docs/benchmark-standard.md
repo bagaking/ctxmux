@@ -268,6 +268,13 @@ storage filesystem/capacity, host interference and owned-process census. The
 defines hierarchical limits; a container-local snapshot does not prove that
 ancestors are unconstrained. Report incomplete host visibility explicitly.
 
+Linux host samples retain `memory.stat` beside `memory.current` and record the
+monotonic start of the host reads. Use those fields to distinguish anonymous
+memory, file cache and other cgroup costs when available. For a reused Pod,
+include each arm's first observed memory total when interpreting peak changes.
+Process PSS and cgroup totals can cover different owners and sample times, so
+their independently reported peaks cannot attribute a difference.
+
 Persistent runs include write/checkpoint/replay cost. Measure producer, live
 delivery and durable fences separately. Process kill tests do not prove power
 loss durability: [SQLite WAL](https://sqlite.org/wal.html) and
