@@ -896,8 +896,7 @@ fn owner_main(
     // failed derived operation must not drop a child or its PTY authority.
     let result = crate::diagnostics::catch_native_unwind(AssertUnwindSafe(|| {
         loop {
-            let lifecycle_due = readiness.lifecycle_due();
-            if lifecycle_due {
+            if readiness.take_lifecycle_due() {
                 if drain_commands(commands, &mut entries, diagnostics, &mut wake_reader) {
                     detach_active_workers(&mut active);
                     drain_completions(
@@ -943,9 +942,31 @@ fn owner_main(
             // An already visible owner wake goes before the same poll's PTY
             // batch. Registrations append or fence entries without shifting
             // their indices, so the sampled readiness still applies here.
-            read_ready_outputs(&mut entries, &readiness.entries, resources, &mut fair_start);
-            if !lifecycle_due && readiness.lifecycle_due() {
-                readiness.entries.clear();
+            // Check the existing wake endpoint twice per admission window
+            // during a long ready batch. A single Run turn stays indivisible.
+            let interval = Duration::from_millis(resources.stop_admission_timeout_ms) / 2;
+            let mut next_probe = Instant::now() + interval;
+            let deadline = readiness.deadline;
+            if let Err(reason) = read_ready_outputs(
+                &mut entries,
+                &mut readiness,
+                resources,
+                &mut fair_start,
+                || {
+                    let now = Instant::now();
+                    if deadline.is_some_and(|deadline| now >= deadline) {
+                        return Ok(true);
+                    }
+                    if now < next_probe {
+                        return Ok(false);
+                    }
+                    next_probe = now + interval;
+                    consume_owner_wake(&mut wake_reader)
+                },
+            ) {
+                return reason;
+            }
+            if readiness.lifecycle_due() {
                 continue;
             }
             queue_ready_terminals(&mut entries, &mut queued, |reader| {
@@ -1767,11 +1788,22 @@ fn poll_deadline(entries: &[NativeEntry], signal_driven: &AtomicBool) -> Option<
 #[derive(Default)]
 struct PollReadiness {
     entries: Vec<(bool, bool)>,
+    next_entry: usize,
     owner_woken: bool,
     deadline: Option<Instant>,
 }
 
 impl PollReadiness {
+    fn take_lifecycle_due(&mut self) -> bool {
+        let timed_out = self
+            .deadline
+            .is_some_and(|deadline| Instant::now() >= deadline);
+        if timed_out {
+            self.deadline = None;
+        }
+        std::mem::take(&mut self.owner_woken) || timed_out
+    }
+
     fn lifecycle_due(&self) -> bool {
         self.owner_woken
             || self
@@ -1889,48 +1921,69 @@ fn poll_outputs(
     drop(poll_fds);
     drop(input_files);
     if owner_woken {
-        let mut buffer = [0_u8; 64];
-        loop {
-            match wake_reader.read(&mut buffer) {
-                Ok(0) => {
-                    return Err(NativeServiceFailure::OwnerIoFailed {
-                        stage: NativeOwnerIoStage::WakeDrain,
-                        os_error: None,
-                    });
-                }
-                Ok(_) => {}
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
-                Err(error) => {
-                    let _ = crate::diagnostics::record(format_args!(
-                        "ctxmuxd native owner wake drain failed: {error}"
-                    ));
-                    return Err(NativeServiceFailure::OwnerIoFailed {
-                        stage: NativeOwnerIoStage::WakeDrain,
-                        os_error: error.raw_os_error(),
-                    });
-                }
-            }
-        }
+        consume_owner_wake(wake_reader)?;
     }
     Ok(PollReadiness {
         entries: ready,
+        next_entry: 0,
         owner_woken,
         deadline,
     })
 }
 
+fn consume_owner_wake(wake_reader: &mut UnixStream) -> Result<bool, NativeServiceFailure> {
+    let mut buffer = [0_u8; 64];
+    let mut woken = false;
+    loop {
+        match wake_reader.read(&mut buffer) {
+            Ok(0) => {
+                return Err(NativeServiceFailure::OwnerIoFailed {
+                    stage: NativeOwnerIoStage::WakeDrain,
+                    os_error: None,
+                });
+            }
+            Ok(_) => woken = true,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(woken),
+            Err(error) => {
+                let _ = crate::diagnostics::record(format_args!(
+                    "ctxmuxd native owner wake drain failed: {error}"
+                ));
+                return Err(NativeServiceFailure::OwnerIoFailed {
+                    stage: NativeOwnerIoStage::WakeDrain,
+                    os_error: error.raw_os_error(),
+                });
+            }
+        }
+    }
+}
+
 fn read_ready_outputs(
     entries: &mut [NativeEntry],
-    ready: &[(bool, bool)],
+    readiness: &mut PollReadiness,
     resources: crate::ResourceLimits,
     fair_start: &mut usize,
-) {
-    let count = ready.len();
-    let start = if count == 0 { 0 } else { *fair_start % count };
-    for offset in 0..count {
+    mut owner_work_pending: impl FnMut() -> Result<bool, NativeServiceFailure>,
+) -> Result<(), NativeServiceFailure> {
+    let count = readiness.entries.len();
+    if readiness.next_entry == count {
+        return Ok(());
+    }
+    let start = *fair_start % count;
+    let mut made_turn = false;
+    for offset in readiness.next_entry..count {
         let index = (start + offset) % count;
-        let (output_ready, input_ready) = ready[index];
+        let (output_ready, input_ready) = readiness.entries[index];
+        if !output_ready && !input_ready {
+            continue;
+        }
+        // Always give the saved batch one real turn after a lifecycle pass.
+        if made_turn && owner_work_pending()? {
+            readiness.next_entry = offset;
+            readiness.owner_woken = true;
+            return Ok(());
+        }
+        made_turn = true;
         // One configurable quantum per ready Run; a large request remains
         // admitted and keeps its full byte charge through all later turns.
         if input_ready {
@@ -2000,9 +2053,10 @@ fn read_ready_outputs(
             }
         }
     }
-    if count > 0 {
-        *fair_start = (start + 1) % count;
-    }
+    readiness.next_entry = count;
+    readiness.owner_woken = owner_work_pending()?;
+    *fair_start = (start + 1) % count;
+    Ok(())
 }
 
 fn detach_active_workers(active: &mut HashMap<u64, thread::JoinHandle<()>>) {
@@ -4441,7 +4495,7 @@ mod tests {
             reply,
             deadline: Instant::now(),
         });
-        let ready = super::poll_outputs(
+        let mut ready = super::poll_outputs(
             &mut entries,
             &mut wake_reader,
             &super::AtomicBool::new(true),
@@ -4456,10 +4510,12 @@ mod tests {
         assert_eq!(run.info().latest_output_bytes, 0);
         super::read_ready_outputs(
             &mut entries,
-            &ready.entries,
+            &mut ready,
             crate::ResourceLimits::DEFAULT,
             &mut 0,
-        );
+            || Ok(false),
+        )
+        .unwrap();
         assert_eq!(run.info().pid, child.child().process_id());
         assert_eq!(
             ctxmux_client::replay_bytes(&run.lock_owner(&run.output).replay(0).chunks),
@@ -4538,7 +4594,7 @@ mod tests {
         );
         assert!(entries[0].output.is_some());
         let (_wake, mut wake_reader) = super::OwnerWake::pair().unwrap();
-        let ready = super::poll_outputs(
+        let mut ready = super::poll_outputs(
             &mut entries,
             &mut wake_reader,
             &super::AtomicBool::new(true),
@@ -4548,10 +4604,12 @@ mod tests {
         .unwrap();
         super::read_ready_outputs(
             &mut entries,
-            &ready.entries,
+            &mut ready,
             crate::ResourceLimits::DEFAULT,
             &mut 0,
-        );
+            || Ok(false),
+        )
+        .unwrap();
         let replay = run.lock_owner(&run.output).replay(0);
         assert_eq!(ctxmux_client::replay_bytes(&replay.chunks), b"FINAL");
         assert!(!replay.truncated);
