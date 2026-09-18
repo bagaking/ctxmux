@@ -11,8 +11,10 @@ use std::{
 use ctxmux_client::{Attachment, Client, ClientError, replay_bytes};
 use ctxmux_protocol::{
     CreateOperationKey, ErrorCode, ForkFidelity, ForkPlan, InterruptionReason, PROTOCOL_VERSION,
+    RUNTIME_CAPABILITY_CREATION_OBSERVATION, RUNTIME_CAPABILITY_CREATION_RETIREMENT,
     RUNTIME_CAPABILITY_FOREGROUND_OBSERVATION,
     RUNTIME_CAPABILITY_NATIVE_EXECUTE_MATERIALIZED_LEVEL_B, RUNTIME_CAPABILITY_NATIVE_FORK_LEVEL_A,
+    RUNTIME_CAPABILITY_NATIVE_INPUT_CHANNEL, RUNTIME_CAPABILITY_NATIVE_INPUT_RANGE,
     RUNTIME_CAPABILITY_NATIVE_RECOVERABLE_INPUT, RUNTIME_CAPABILITY_NATIVE_RECOVERABLE_STOP,
     RUNTIME_CAPABILITY_NATIVE_START, RUNTIME_CAPABILITY_PERSISTENT_STATE,
     RUNTIME_CAPABILITY_PLANNED_EXEC_UPGRADE_CONTINUITY, RUNTIME_CAPABILITY_STORAGE_OBSERVATION,
@@ -113,6 +115,249 @@ async fn detached_paced_output_commits_during_silence_and_recovers_after_crash()
             reason: InterruptionReason::DaemonRestart
         }
     ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn delivered_output_remains_replayable_when_daemon_dies_before_commit() {
+    check_published_tail(false).await;
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn delivered_output_can_replay_while_original_replay_file_is_unwritable() {
+    check_published_tail(true).await;
+}
+
+struct ReplayWriteFence(PathBuf);
+impl ReplayWriteFence {
+    fn set(&self, flag: &str) {
+        assert!(
+            Command::new("/usr/bin/chflags")
+                .arg(flag)
+                .arg(&self.0)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+}
+impl Drop for ReplayWriteFence {
+    fn drop(&mut self) {
+        let _ = Command::new("/usr/bin/chflags")
+            .arg("nouchg")
+            .arg(&self.0)
+            .status();
+    }
+}
+
+async fn check_published_tail(fence_recovered_writer: bool) {
+    async fn wait_for_durable_prefix(client: &Client, id: RunId, through: u64) {
+        timeout(scaled(Duration::from_secs(5)), async {
+            loop {
+                if client.status(id).await.unwrap().durable_output_bytes == Some(through) {
+                    break;
+                }
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("prefix is durable before blocking the database writer");
+    }
+
+    async fn observe_tail(view: &Attachment) {
+        let mut seen = Vec::new();
+        timeout(scaled(Duration::from_secs(5)), async {
+            while seen.len() < 4 {
+                match view.next_event().await.unwrap().expect("live tail event") {
+                    RunEvent::Output { chunk } => {
+                        assert_eq!(chunk.start_byte, 6 + seen.len() as u64);
+                        seen.extend_from_slice(&chunk.data);
+                    }
+                    RunEvent::ServiceChanged { .. } => {}
+                    other => panic!("live tail must arrive in order: {other:?}"),
+                }
+            }
+        })
+        .await
+        .expect("live output is independent of SQLite commit");
+        assert_eq!(seen, b"tail");
+    }
+
+    let temp = TempDir::new().unwrap();
+    let state = temp.path().join("state");
+    let socket = temp.path().join("ctxmux.sock");
+    let mut original = Daemon::start(socket.clone(), &state).await;
+    let client = original.client();
+    let identity = client.runtime_info().await.unwrap();
+    let run = client
+        .start(shell_spec(
+            "stty -echo; printf prefix; read go; printf tail; read end",
+        ))
+        .await
+        .unwrap();
+    wait_for_durable_prefix(&client, run.id, 6).await;
+    let (raw, _) = client.attach(run.id, 6).await.unwrap();
+    let (terminal, _) = client.attach_terminal(run.id, 6).await.unwrap();
+    let peer = client
+        .start(shell_spec(
+            r#"stty -echo; printf ready!; read input; printf %s "$input"; read end"#,
+        ))
+        .await
+        .unwrap();
+    wait_for_durable_prefix(&client, peer.id, 6).await;
+    let (peer_raw, _) = client.attach(peer.id, 6).await.unwrap();
+
+    let writer_lock = rusqlite::Connection::open(state.join("state.sqlite3")).unwrap();
+    let write_fence = fence_recovered_writer.then(|| {
+        let file: String = writer_lock
+            .query_row(
+                "SELECT replay_file FROM runtime_meta WHERE singleton=1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let fence = ReplayWriteFence(state.join("replay").join(file));
+        fence.set("uchg");
+        assert_eq!(
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(&fence.0)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        fence
+    });
+    writer_lock
+        .execute_batch("PRAGMA busy_timeout=5000; BEGIN IMMEDIATE;")
+        .unwrap();
+    client.input(run.id, b"go\n".to_vec()).await.unwrap();
+    client.input(peer.id, b"tail\n".to_vec()).await.unwrap();
+    tokio::join!(
+        observe_tail(&raw),
+        observe_tail(&terminal),
+        observe_tail(&peer_raw)
+    );
+    let seen = client.status(run.id).await.unwrap();
+    assert!(seen.state.is_running());
+    assert_eq!(seen.latest_output_bytes, 10);
+    assert_eq!(seen.durable_output_bytes, Some(6));
+    original.kill_and_wait();
+    writer_lock.execute_batch("ROLLBACK").unwrap();
+    drop(writer_lock);
+
+    let opens = if fence_recovered_writer { 2 } else { 1 };
+    for pass in 1..=opens {
+        let mut reopened = Daemon::start(socket.clone(), &state).await;
+        let recovered = reopened.client();
+        let after = recovered.runtime_info().await.unwrap();
+        assert_eq!(after.runtime_id, identity.runtime_id);
+        assert_ne!(after.daemon_instance_id, identity.daemon_instance_id);
+        for (id, expected) in [(run.id, b"prefixtail"), (peer.id, b"ready!tail")] {
+            let status = recovered.status(id).await.unwrap();
+            if fence_recovered_writer {
+                assert_eq!(status.durable_output_bytes, Some(6));
+            }
+            assert_eq!(
+                status.state,
+                RunState::Interrupted {
+                    reason: InterruptionReason::DaemonRestart
+                }
+            );
+            assert_eq!(
+                status.latest_output_bytes, 10,
+                "the same Run retains all publicly delivered bytes"
+            );
+            let (_, replay) = recovered.attach(id, 0).await.unwrap();
+            assert_eq!(replay.replay.first_available_byte, 0);
+            assert!(!replay.replay.truncated);
+            assert_eq!(replay_bytes(&replay.replay.chunks), expected);
+            let (_, resume) = recovered.attach(id, 10).await.unwrap();
+            assert!(resume.replay.chunks.is_empty());
+            assert_eq!(resume.replay.latest_output_bytes, 10);
+            assert!(!resume.replay.truncated);
+        }
+        if pass == opens {
+            drop(write_fence);
+            wait_for_durable_prefix(&recovered, run.id, 10).await;
+            wait_for_durable_prefix(&recovered, peer.id, 10).await;
+            return;
+        }
+        reopened.kill_and_wait();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shared_output_credit_returns_to_an_independent_run_after_commit() {
+    async fn wait_head(client: &Client, id: RunId, latest: u64, durable: u64) {
+        timeout(scaled(Duration::from_secs(5)), async {
+            loop {
+                let run = client.status(id).await.unwrap();
+                if run.latest_output_bytes == latest && run.durable_output_bytes == Some(durable) {
+                    return;
+                }
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    let temp = TempDir::new().unwrap();
+    let state = temp.path().join("state");
+    let daemon = Daemon::start_with_policy(
+        temp.path().join("ctxmux.sock"),
+        &state,
+        json!({ "hot_output_bytes": 8192 }),
+    )
+    .await;
+    let client = daemon.client();
+    let spec = shell_spec(r#"stty -echo; printf ready; read input; printf %s "$input"; read end"#);
+    let first = client.start(spec.clone()).await.unwrap();
+    wait_head(&client, first.id, 5, 5).await;
+    let peer = client.start(spec).await.unwrap();
+    wait_head(&client, peer.id, 5, 5).await;
+
+    let writer_lock = rusqlite::Connection::open(state.join("state.sqlite3")).unwrap();
+    writer_lock
+        .execute_batch("PRAGMA busy_timeout=5000; BEGIN IMMEDIATE;")
+        .unwrap();
+    client.input(first.id, b"debt\n".to_vec()).await.unwrap();
+    wait_head(&client, first.id, 9, 5).await;
+    // The only slot belongs to first's four uncommitted bytes. The peer
+    // accepts stdin while its Native reader waits for the original owner.
+    let (peer_output, _) = client.attach(peer.id, 5).await.unwrap();
+    client.input(peer.id, b"ok\n".to_vec()).await.unwrap();
+    timeout(scaled(Duration::from_secs(5)), async {
+        loop {
+            let status = client.status(peer.id).await.unwrap();
+            assert_eq!(status.latest_output_bytes, 5);
+            if matches!(
+                status.native_service.unwrap().output,
+                ctxmux_protocol::NativeOutputStatus::Backpressured {}
+            ) {
+                break;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("peer waits without draining unfunded output");
+    writer_lock.execute_batch("ROLLBACK").unwrap();
+    drop(writer_lock);
+
+    timeout(scaled(Duration::from_secs(5)), async {
+        loop {
+            if let RunEvent::Output { chunk } = peer_output.next_event().await.unwrap().unwrap() {
+                assert_eq!((chunk.start_byte, chunk.end_byte), (5, 7));
+                assert_eq!(chunk.data, b"ok");
+                break;
+            }
+        }
+    })
+    .await
+    .expect("committing the first Run wakes the original peer reader");
+    wait_head(&client, peer.id, 7, 7).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -307,7 +552,11 @@ impl Daemon {
                 return;
             }
             if let Some(status) = self.child.try_wait().expect("poll persistent ctxmuxd") {
-                panic!("persistent ctxmuxd exited before readiness: {status}");
+                let stderr = std::io::read_to_string(self.child.stderr.take().unwrap()).unwrap();
+                panic!(
+                    "persistent ctxmuxd exited before readiness: {status}
+{stderr}"
+                );
             }
             assert!(
                 Instant::now() < deadline,
@@ -577,6 +826,10 @@ fn assert_persistent_runtime_identity(runtime: &RuntimeIdentity) {
         runtime.capabilities,
         BTreeMap::from([
             (RUNTIME_CAPABILITY_NATIVE_START.to_owned(), 1),
+            (RUNTIME_CAPABILITY_NATIVE_INPUT_CHANNEL.to_owned(), 1),
+            (RUNTIME_CAPABILITY_NATIVE_INPUT_RANGE.to_owned(), 1),
+            (RUNTIME_CAPABILITY_CREATION_OBSERVATION.to_owned(), 1),
+            (RUNTIME_CAPABILITY_CREATION_RETIREMENT.to_owned(), 1),
             (RUNTIME_CAPABILITY_FOREGROUND_OBSERVATION.to_owned(), 1),
             (RUNTIME_CAPABILITY_STORAGE_OBSERVATION.to_owned(), 1),
             (RUNTIME_CAPABILITY_NATIVE_RECOVERABLE_INPUT.to_owned(), 1),
