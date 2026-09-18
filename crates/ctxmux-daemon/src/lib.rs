@@ -4239,83 +4239,75 @@ impl LiveEventOwner {
         }
     }
 
-    fn publish(&self, mut event: RunEvent) {
+    fn publish(&self, event: RunEvent) {
         let mut state = mutex_lock(&self.state);
-        // Fund actual container growth and the shared payload before publication.
-        // Retirement is Run-local; original output and durable replay remain
-        // authoritative. Leases held by async receivers remain charged.
-        let prepared = state
-            .sender
-            .as_ref()
-            .filter(|sender| sender.receiver_count() > 0)
-            .map(|sender| {
-                sender.prepare(if matches!(&event, RunEvent::Gap { .. }) {
-                    None
-                } else {
-                    Some(Self::payload_capacity(&event).saturating_add(EVENT_ALLOCATION_BYTES))
-                })
-            });
-        if prepared
-            .as_ref()
-            .is_some_and(|prepared| prepared.retired_output)
-        {
-            state.cursor.output_discontinuity_revision = state
-                .cursor
+        let LiveEventState { sender, cursor } = &mut *state;
+        let Some(sender) = sender else {
+            cursor.record(&event);
+            return;
+        };
+        let allocation = (!matches!(&event, RunEvent::Gap { .. }))
+            .then(|| Self::payload_capacity(&event).saturating_add(EVENT_ALLOCATION_BYTES));
+        if let Err(event) = sender.publish(allocation, event, |event, prepared| {
+            Self::stamp(cursor, event, prepared)
+        }) {
+            cursor.record(&event);
+        }
+    }
+
+    fn stamp(
+        cursor: &mut LiveEventCursor,
+        mut event: RunEvent,
+        prepared: live_event_journal::Prepared,
+    ) -> LiveRunEvent {
+        // Original output and durable replay remain authoritative. Leases held
+        // by receivers remain charged, even when the journal retires a slot.
+        if prepared.retired_output {
+            cursor.output_discontinuity_revision = cursor
                 .output_discontinuity_revision
                 .checked_add(1)
                 .expect("live output-discontinuity revision remains representable");
-            state.cursor.latest_output_discontinuity_byte = state
-                .cursor
+            cursor.latest_output_discontinuity_byte = cursor
                 .output_bytes
-                .max(state.cursor.latest_output_discontinuity_byte);
-            state
-                .cursor
+                .max(cursor.latest_output_discontinuity_byte);
+            cursor
                 .gap_causes
                 .record(ctxmux_protocol::OutputGapCauses::LIVE_EVENT_PRESSURE);
         }
-        let memory = prepared.and_then(|prepared| prepared.memory);
-        if memory.is_none()
-            && !matches!(&event, RunEvent::Gap { .. })
-            && state
-                .sender
-                .as_ref()
-                .is_some_and(|sender| sender.receiver_count() > 0)
-        {
-            event = match &event {
+        let memory = prepared.memory;
+        if memory.is_none() {
+            event = match event {
                 RunEvent::Output { chunk } => RunEvent::Gap {
                     latest_output_bytes: chunk.end_byte,
                     causes: ctxmux_protocol::OutputGapCauses::LIVE_EVENT_PRESSURE,
                 },
                 RunEvent::Tmux { .. } => RunEvent::ObservationDiscontinuity,
-                _ => event,
+                other => other,
             };
         }
 
-        let before = state.cursor;
-        state.cursor.record(&event);
-        if let Some(sender) = state.sender.as_ref() {
-            let published = match memory {
-                Some(memory) => PublishedRunEvent::Funded(Arc::new(FundedRunEvent {
-                    event,
-                    _memory: memory,
-                })),
-                None => match event {
-                    RunEvent::Gap {
-                        latest_output_bytes,
-                        causes,
-                    } => PublishedRunEvent::OutputGap(latest_output_bytes, causes),
-                    RunEvent::ObservationDiscontinuity | RunEvent::Tmux { .. } => {
-                        PublishedRunEvent::ObservationDiscontinuity
-                    }
-                    _ => PublishedRunEvent::SnapshotNeeded,
-                },
-            };
-            let envelope = LiveRunEvent {
-                published,
-                before,
-                after: state.cursor,
-            };
-            sender.send(envelope);
+        let before = *cursor;
+        cursor.record(&event);
+        let published = match memory {
+            Some(memory) => PublishedRunEvent::Funded(Arc::new(FundedRunEvent {
+                event,
+                _memory: memory,
+            })),
+            None => match event {
+                RunEvent::Gap {
+                    latest_output_bytes,
+                    causes,
+                } => PublishedRunEvent::OutputGap(latest_output_bytes, causes),
+                RunEvent::ObservationDiscontinuity | RunEvent::Tmux { .. } => {
+                    PublishedRunEvent::ObservationDiscontinuity
+                }
+                _ => PublishedRunEvent::SnapshotNeeded,
+            },
+        };
+        LiveRunEvent {
+            published,
+            before,
+            after: *cursor,
         }
     }
 

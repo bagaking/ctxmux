@@ -106,54 +106,20 @@ impl Sender {
         })
     }
 
-    pub fn receiver_count(&self) -> usize {
-        mutex_lock(&self.shared.state).receiver_count
-    }
-
-    // Called by the serialized Run publication owner before it creates the
-    // event cursor. Retirement facts therefore reach the next envelope's
-    // BEFORE cursor, including when the retired event was itself a Gap.
-    pub fn prepare(&self, allocation: Option<usize>) -> Prepared {
-        let mut state = mutex_lock(&self.shared.state);
-        state.reclaim();
-        let mut retired_output = false;
-        if state.first.is_some() && state.rest.len() == state.rest.capacity() {
-            let capacity = state
-                .rest
-                .capacity()
-                .checked_mul(2)
-                .map(|capacity| capacity.max(1));
-            let grown = capacity.and_then(|capacity| funded_deque(&self.shared.budget, capacity));
-            if let Some((mut rest, memory)) = grown {
-                rest.append(&mut state.rest);
-                state.rest = rest;
-                state.rest_memory = Some(memory);
-            } else {
-                retired_output |= state.retire();
-            }
-        }
-        let memory = allocation.and_then(|bytes| {
-            loop {
-                if let Some(memory) = self.shared.budget.reserve(bytes) {
-                    break Some(memory);
-                }
-                if state.first.is_none() {
-                    break None;
-                }
-                retired_output |= state.retire();
-            }
-        });
-        Prepared {
-            memory,
-            retired_output,
-        }
-    }
-
-    pub fn send(&self, event: LiveRunEvent) {
+    // The serialized Run publisher stamps the envelope after observing any
+    // retirement. A subscriber sees only the completed journal entry.
+    pub fn publish(
+        &self,
+        allocation: Option<usize>,
+        event: RunEvent,
+        stamp: impl FnOnce(RunEvent, Prepared) -> LiveRunEvent,
+    ) -> Result<(), RunEvent> {
         let mut state = mutex_lock(&self.shared.state);
         if state.closed || state.receiver_count == 0 {
-            return;
+            return Err(event);
         }
+        let prepared = state.prepare(&self.shared.budget, allocation);
+        let event = stamp(event, prepared);
         state.next = state
             .next
             .checked_add(1)
@@ -161,13 +127,12 @@ impl Sender {
         if state.first.is_none() {
             state.first = Some(event);
         } else {
-            // prepare funded or retired the required slot. Subscribers only
-            // consume; no receiver can increase this deque between calls.
             assert!(state.rest.len() < state.rest.capacity());
             state.rest.push_back(event);
         }
         drop(state);
         self.shared.ready.notify_waiters();
+        Ok(())
     }
 }
 
@@ -179,6 +144,41 @@ impl Drop for Sender {
 }
 
 impl State {
+    fn prepare(&mut self, budget: &ByteBudget, allocation: Option<usize>) -> Prepared {
+        self.reclaim();
+        let mut retired_output = false;
+        if self.first.is_some() && self.rest.len() == self.rest.capacity() {
+            let capacity = self
+                .rest
+                .capacity()
+                .checked_mul(2)
+                .map(|capacity| capacity.max(1));
+            let grown = capacity.and_then(|capacity| funded_deque(budget, capacity));
+            if let Some((mut rest, memory)) = grown {
+                rest.append(&mut self.rest);
+                self.rest = rest;
+                self.rest_memory = Some(memory);
+            } else {
+                retired_output |= self.retire();
+            }
+        }
+        let memory = allocation.and_then(|bytes| {
+            loop {
+                if let Some(memory) = budget.reserve(bytes) {
+                    break Some(memory);
+                }
+                if self.first.is_none() {
+                    break None;
+                }
+                retired_output |= self.retire();
+            }
+        });
+        Prepared {
+            memory,
+            retired_output,
+        }
+    }
+
     fn retire(&mut self) -> bool {
         let Some(retired) = self.first.take() else {
             return false;
@@ -329,18 +329,27 @@ mod tests {
     use super::*;
     use crate::{LiveEventCursor, PublishedRunEvent};
 
-    fn marker(byte: u64) -> LiveRunEvent {
-        LiveRunEvent {
-            published: PublishedRunEvent::OutputGap(
-                byte,
-                ctxmux_protocol::OutputGapCauses::UNKNOWN,
-            ),
-            before: LiveEventCursor::default(),
-            after: LiveEventCursor {
-                output_bytes: byte,
-                ..LiveEventCursor::default()
-            },
-        }
+    fn publish_marker(sender: &Sender, byte: u64) -> bool {
+        let causes = ctxmux_protocol::OutputGapCauses::UNKNOWN;
+        let event = RunEvent::Gap {
+            latest_output_bytes: byte,
+            causes,
+        };
+        let mut retired = false;
+        sender
+            .publish(None, event, |_, prepared| {
+                retired = prepared.retired_output;
+                LiveRunEvent {
+                    published: PublishedRunEvent::OutputGap(byte, causes),
+                    before: LiveEventCursor::default(),
+                    after: LiveEventCursor {
+                        output_bytes: byte,
+                        ..LiveEventCursor::default()
+                    },
+                }
+            })
+            .unwrap();
+        retired
     }
 
     #[tokio::test]
@@ -351,8 +360,7 @@ mod tests {
         let mut second = sender.subscribe().unwrap();
         let idle = budget.used();
         for byte in 0..1025 {
-            assert!(!sender.prepare(None).retired_output);
-            sender.send(marker(byte));
+            assert!(!publish_marker(&sender, byte));
             assert_eq!(first.recv().await.unwrap().after.output_bytes, byte);
         }
         assert!(budget.used() > idle);
@@ -375,13 +383,11 @@ mod tests {
         let budget = ByteBudget::new(1024 * 1024);
         let sender = Sender::new(budget.clone()).unwrap();
         let mut receiver = sender.subscribe().unwrap();
-        sender.prepare(None);
-        sender.send(marker(1));
+        publish_marker(&sender, 1);
         let held = budget
             .reserve(1024 * 1024 - usize::try_from(budget.used()).unwrap())
             .unwrap();
-        assert!(sender.prepare(None).retired_output);
-        sender.send(marker(2));
+        assert!(publish_marker(&sender, 2));
         assert!(matches!(receiver.recv().await, Err(RecvError::Lagged(1))));
         assert_eq!(receiver.recv().await.unwrap().after.output_bytes, 2);
         drop(held);
@@ -398,15 +404,13 @@ mod tests {
         let second = sender.subscribe().unwrap();
         let idle = budget.used();
         for byte in 0..256 {
-            sender.prepare(None);
-            sender.send(marker(byte));
+            publish_marker(&sender, byte);
             assert_eq!(first.recv().await.unwrap().after.output_bytes, byte);
         }
         drop(second);
         assert_eq!(budget.used(), idle);
         let mut replacement = sender.subscribe().unwrap();
-        sender.prepare(None);
-        sender.send(marker(256));
+        publish_marker(&sender, 256);
         assert_eq!(first.recv().await.unwrap().after.output_bytes, 256);
         assert_eq!(replacement.recv().await.unwrap().after.output_bytes, 256);
     }
@@ -415,8 +419,7 @@ mod tests {
     async fn closes_waiting_receivers_and_drains_a_published_boundary_first() {
         let sender = Sender::new(ByteBudget::new(1024 * 1024)).unwrap();
         let mut receiver = sender.subscribe().unwrap();
-        sender.prepare(None);
-        sender.send(marker(1));
+        publish_marker(&sender, 1);
         drop(sender);
         assert_eq!(receiver.recv().await.unwrap().after.output_bytes, 1);
         assert!(matches!(receiver.recv().await, Err(RecvError::Closed)));
@@ -450,8 +453,7 @@ mod tests {
         for byte in 0..1025 {
             barrier.wait().await;
             tokio::task::yield_now().await;
-            assert!(!sender.prepare(None).retired_output);
-            sender.send(marker(byte));
+            assert!(!publish_marker(&sender, byte));
         }
         drop(sender);
         while let Some(result) = readers.join_next().await {
