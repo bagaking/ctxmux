@@ -6,6 +6,8 @@ static EMPTY_CELL: std::sync::LazyLock<crate::cell::Cell> =
 #[derive(Clone, Debug)]
 pub struct Row {
     cells: Vec<crate::cell::Cell>,
+    // Omitted cells at either edge have the exact default value.
+    first: u16,
     cols: u16,
     retained: Option<Vec<crate::cell::Cell>>,
     wrapped: bool,
@@ -14,7 +16,8 @@ pub struct Row {
 impl Row {
     pub fn new(cols: u16) -> Self {
         Self {
-            cells: Vec::with_capacity(usize::from(cols)),
+            cells: Vec::new(),
+            first: 0,
             cols,
             retained: None,
             wrapped: false,
@@ -31,6 +34,7 @@ impl Row {
         }
         if attrs == crate::attrs::Attrs::default() {
             self.cells.clear();
+            self.first = 0;
         } else {
             self.materialize();
             for cell in &mut self.cells {
@@ -41,9 +45,12 @@ impl Row {
     }
 
     fn cells(&self) -> impl Iterator<Item = &crate::cell::Cell> {
-        self.cells
-            .iter()
-            .chain(std::iter::repeat(&*EMPTY_CELL).take(usize::from(self.cols) - self.cells.len()))
+        let start = usize::from(self.first);
+        let end = start + self.cells.len();
+        std::iter::repeat(&*EMPTY_CELL)
+            .take(start)
+            .chain(&self.cells)
+            .chain(std::iter::repeat(&*EMPTY_CELL).take(usize::from(self.cols) - end))
     }
 
     pub fn retained_cols(&self) -> u16 {
@@ -59,22 +66,41 @@ impl Row {
 
     /// Only exact default cells are implicit. Width, wrapping, colors, wide
     /// partners and every retained physical cell keep their original meaning.
-    /// Live rows reserve their width without initializing untouched defaults;
-    /// bulk mutation materializes them, and history releases unused capacity.
+    /// Bulk mutation can materialize default cells. History keeps the span
+    /// that carries actual content, attributes or cell geometry.
     pub fn compact_history(&mut self) {
         if self.retained.is_some() {
             return;
         }
-        let explicit = self
+        let Some(first) = self.cells.iter().position(|cell| cell != &*EMPTY_CELL) else {
+            self.cells = Vec::new();
+            self.first = 0;
+            return;
+        };
+        let end = self
             .cells
             .iter()
             .rposition(|cell| cell != &*EMPTY_CELL)
-            .map_or(0, |index| index + 1);
-        self.cells.truncate(explicit);
+            .expect("the first explicit cell exists")
+            + 1;
+        self.cells.truncate(end);
+        self.cells.drain(..first);
+        self.first += u16::try_from(first).unwrap();
         self.cells.shrink_to_fit();
     }
 
+    fn materialize_leading(&mut self) {
+        if self.first != 0 {
+            let count = usize::from(std::mem::take(&mut self.first));
+            self.cells.splice(
+                ..0,
+                std::iter::repeat_with(crate::cell::Cell::default).take(count),
+            );
+        }
+    }
+
     fn materialize(&mut self) {
+        self.materialize_leading();
         self.cells
             .resize(usize::from(self.cols), crate::cell::Cell::default());
     }
@@ -83,14 +109,17 @@ impl Row {
         self.cells
             .iter()
             .rposition(|cell| cell.has_contents() || cell.is_wide_continuation())
-            .map_or(0, |index| index + 1)
+            .map_or(0, |index| usize::from(self.first) + index + 1)
     }
 
     pub fn get(&self, col: u16) -> Option<&crate::cell::Cell> {
         if col >= self.cols {
             None
         } else {
-            Some(self.cells.get(usize::from(col)).unwrap_or(&EMPTY_CELL))
+            let cell = col
+                .checked_sub(self.first)
+                .and_then(|index| self.cells.get(usize::from(index)));
+            Some(cell.unwrap_or(&EMPTY_CELL))
         }
     }
 
@@ -98,11 +127,23 @@ impl Row {
         if col >= self.cols {
             return None;
         }
-        let required = usize::from(col) + 1;
+        if self.cells.is_empty() {
+            self.first = col;
+        } else if col < self.first {
+            self.materialize_leading();
+        }
+        let index = usize::from(col - self.first);
+        let required = index + 1;
         if self.cells.len() < required {
+            let capacity = self.cells.capacity();
+            if required > capacity {
+                let width = usize::from(self.cols - self.first);
+                let next = required.max(capacity * 2).min(width);
+                self.cells.reserve_exact(next - self.cells.len());
+            }
             self.cells.resize(required, crate::cell::Cell::default());
         }
-        self.cells.get_mut(usize::from(col))
+        self.cells.get_mut(index)
     }
 
     pub fn erase(&mut self, i: u16, attrs: crate::attrs::Attrs) {
@@ -117,12 +158,17 @@ impl Row {
         self.retained = None;
         // Default growth changes semantic width, not stored content. Resizing
         // a viewport must not expand every sparse normal-history row.
-        self.cells.truncate(usize::from(len));
+        self.cells
+            .truncate(usize::from(len.saturating_sub(self.first)));
+        if self.cells.is_empty() {
+            self.first = 0;
+        }
         self.wrapped = false;
         // A clipped wide pair cannot leave a leading half at the right edge:
         // every drawing/erase/formatter consumer relies on its next cell.
         if let Some(last_cell) = len
             .checked_sub(1)
+            .and_then(|last| last.checked_sub(self.first))
             .and_then(|last| self.cells.get_mut(usize::from(last)))
         {
             if last_cell.is_wide() {
