@@ -128,7 +128,7 @@ def census(database):
     try:
         connection.execute("BEGIN")
         schema = connection.execute("PRAGMA user_version").fetchone()[0]
-        if schema != 6:
+        if schema not in (6, 7):
             raise ValueError("unsupported census schema; not a corruption diagnosis")
         runs = list(
             connection.execute(
@@ -136,9 +136,26 @@ def census(database):
                 "replay_bytes,replay_truncated,metadata_bytes FROM runs"
             )
         )
+        retained_scope = ""
+        detached_replay = None
+        if schema == 7:
+            detached_owners = "SELECT id FROM replay_owners WHERE retained_run_id IS NULL"
+            (owners,) = connection.execute(
+                f"SELECT count(*) FROM ({detached_owners})"
+            ).fetchone()
+            extents, payload_bytes = connection.execute(
+                "SELECT count(*),coalesce(sum(data_bytes),0) FROM replay_chunks "
+                f"WHERE run_id IN ({detached_owners})"
+            ).fetchone()
+            detached_replay = {
+                "owners": owners,
+                "extents": extents,
+                "indexed_payload_bytes": payload_bytes,
+            }
+            retained_scope = f"WHERE run_id NOT IN ({detached_owners})"
         histogram = dict(
             connection.execute(
-                "SELECT data_bytes,count(*) FROM replay_chunks GROUP BY data_bytes"
+                f"SELECT data_bytes,count(*) FROM replay_chunks {retained_scope} GROUP BY data_bytes"
             )
         )
         row_counts = dict(
@@ -193,6 +210,7 @@ def census(database):
         if total
         else None,
         "indexed_bytes_match_retained": indexed_bytes == total,
+        "detached_replay": detached_replay,
         "database_pages": {
             "page_bytes": page_size,
             "pages": page_count,
