@@ -110,6 +110,11 @@ inapplicable and semantically different results. Where exact equivalence is
 unavailable, show the costs and identify the capability and measurement
 boundary.
 
+When a long scenario spans multiple Farm Pods, run the same public integration
+artifact in each Pod. Give each repeat its own Pod-labeled column in the full
+table. Judge improvement or regression only between matched arms in the same
+Pod. A candidate comparison across Pods remains a cross-batch reference.
+
 Keep all measured rows and an explicit coverage status for each dimension
 under [What a result must establish](#what-a-result-must-establish). Include
 first-attempt Stop and Remove, complete shutdown, final child census, failures
