@@ -119,6 +119,7 @@ test(
       "native.fork_level_a": 1,
       "native.input_range": 1,
       "native.input_channel": 1,
+      "native.input_receipt": 1,
       "native.recoverable_input": 1,
       "native.recoverable_stop": 1,
       "native.start": 1,

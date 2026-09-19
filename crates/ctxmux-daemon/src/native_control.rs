@@ -18,8 +18,8 @@ use std::{sync::Weak, thread};
 
 use ctxmux_protocol::{
     AppliedInputRange, CommandDisposition, ControlFailure, ControlReceipt, ErrorCode,
-    InputOperationKey, NativeInputPhase, NativeInputStatus, NativeServiceFailure, ProtocolError,
-    RunId, RunSignal, StopDisposition, TerminalSize,
+    InputOperationKey, InputReceiptObservation, NativeInputPhase, NativeInputStatus,
+    NativeServiceFailure, ProtocolError, RunId, RunSignal, StopDisposition, TerminalSize,
 };
 use portable_pty::{Child, MasterPty, PtySize};
 use serde::{Deserialize, Serialize};
@@ -1734,6 +1734,45 @@ impl NativeControlOwner {
         })
     }
 
+    pub(crate) async fn observe_input_receipt(
+        &self,
+        operation_key: &InputOperationKey,
+        expected_byte: u64,
+    ) -> Result<InputReceiptObservation, ProtocolError> {
+        operation_key
+            .validate()
+            .map_err(|error| ProtocolError::new(ErrorCode::InvalidRequest, error.to_string()))?;
+        let state = self
+            .inner
+            .wait_admission_state(true)
+            .await
+            .map_err(|failure| failure.error)?;
+        let Some(operation) = state.input_operations.get(operation_key) else {
+            // Every completed operation is nonempty and starts at its
+            // baseline. An evicted success therefore left this cursor higher.
+            return Ok(if expected_byte < state.applied_input_bytes {
+                InputReceiptObservation::Unavailable {}
+            } else {
+                InputReceiptObservation::Absent {}
+            });
+        };
+        if operation.request().expected_byte != expected_byte {
+            return Err(ProtocolError::new(
+                ErrorCode::InputOperationConflict,
+                "retained native Input has a different original baseline",
+            ));
+        }
+        Ok(match operation {
+            InputOperationEntry::Pending { .. } => InputReceiptObservation::Pending {},
+            InputOperationEntry::Completed { range, .. } => {
+                InputReceiptObservation::Applied { range: *range }
+            }
+            InputOperationEntry::Unknown { failure, .. } => InputReceiptObservation::Unknown {
+                failure: failure.clone(),
+            },
+        })
+    }
+
     fn input_request(
         key: &InputOperationKey,
         expected_byte: u64,
@@ -3324,8 +3363,8 @@ mod tests {
     #[cfg(target_os = "macos")]
     use ctxmux_protocol::RunSignal;
     use ctxmux_protocol::{
-        AppliedInputRange, CommandDisposition, ControlReceipt, ErrorCode, InputOperationKey, RunId,
-        StopDisposition, TerminalSize,
+        AppliedInputRange, CommandDisposition, ControlReceipt, ErrorCode, InputOperationKey,
+        InputReceiptObservation, RunId, StopDisposition, TerminalSize,
     };
     use portable_pty::PtySize;
 
@@ -4145,6 +4184,10 @@ mod tests {
             16,
         );
         let first_key = InputOperationKey::new("first").expect("valid key");
+        assert_eq!(
+            owner.observe_input_receipt(&first_key, 0).await.unwrap(),
+            InputReceiptObservation::Absent {}
+        );
         let first = owner
             .begin_recoverable_input(first_key.clone(), 0, b"A".to_vec())
             .expect("admit first operation")
@@ -4157,6 +4200,10 @@ mod tests {
                 start_byte: 0,
                 end_byte: 1,
             }
+        );
+        assert_eq!(
+            owner.observe_input_receipt(&first_key, 0).await.unwrap(),
+            InputReceiptObservation::Applied { range: first }
         );
 
         assert_eq!(
@@ -4198,6 +4245,10 @@ mod tests {
                 start_byte: 2,
                 end_byte: 3,
             }
+        );
+        assert_eq!(
+            owner.observe_input_receipt(&first_key, 0).await.unwrap(),
+            InputReceiptObservation::Unavailable {}
         );
         let stale = owner
             .begin_recoverable_input(first_key, 0, b"A".to_vec())
@@ -4243,6 +4294,10 @@ mod tests {
             super::INPUT_RESULT_MAX_ENTRIES,
             super::INPUT_RESULT_MAX_REQUEST_BYTES,
             snapshot,
+        );
+        assert_eq!(
+            adopted.observe_input_receipt(&key, 0).await.unwrap(),
+            InputReceiptObservation::Applied { range }
         );
         assert_eq!(
             adopted
@@ -4303,6 +4358,12 @@ mod tests {
             super::INPUT_RESULT_MAX_ENTRIES,
             super::INPUT_RESULT_MAX_REQUEST_BYTES,
             snapshot,
+        );
+        assert_eq!(
+            adopted.observe_input_receipt(&key, 0).await.unwrap(),
+            InputReceiptObservation::Unknown {
+                failure: failure.clone()
+            }
         );
         assert_eq!(
             adopted
@@ -4374,10 +4435,12 @@ mod tests {
             .recv_timeout(Duration::from_secs(2))
             .expect("first caller reaches writer");
         let joined = owner
-            .begin_recoverable_input(key, 0, b"AB".to_vec())
+            .begin_recoverable_input(key.clone(), 0, b"AB".to_vec())
             .expect("matching pending caller joins");
 
+        let observed = owner.observe_input_receipt(&key, 0).await;
         release_writer(&release);
+        assert_eq!(observed.unwrap(), InputReceiptObservation::Pending {});
         let expected = AppliedInputRange {
             start_byte: 0,
             end_byte: 2,

@@ -39,10 +39,13 @@ import type { ForkPlan } from "./generated/ForkPlan.js";
 import type { RunStorageObservation } from "./generated/RunStorageObservation.js";
 import type { RunForegroundObservation } from "./generated/RunForegroundObservation.js";
 import type { InputOperationKey } from "./generated/InputOperationKey.js";
+import type { InputReceiptKey } from "./generated/InputReceiptKey.js";
+import type { InputReceiptObservation } from "./generated/InputReceiptObservation.js";
 import {
   MAX_CREATE_OPERATION_KEY_BYTES,
   MAX_INPUT_OPERATION_KEY_BYTES,
   PROTOCOL_VERSION,
+  RUNTIME_CAPABILITY_NATIVE_INPUT_RECEIPT,
   RUNTIME_CAPABILITY_NATIVE_RECOVERABLE_STOP,
   RUNTIME_CAPABILITY_NATIVE_TERMINAL_READ_POSITION,
   RUNTIME_CAPABILITY_NATIVE_LIST_LIVE,
@@ -172,6 +175,12 @@ export interface RecoverableInputOperation {
   readonly expectedByte: number;
   readonly data: ByteInput;
 }
+
+/** The original operation's read address. No input payload is needed. */
+export type InputReceiptQuery = Pick<
+  RecoverableInputOperation,
+  "daemonInstance" | "operationKey" | "runId" | "expectedByte"
+>;
 
 /** One explicit recoverable Stop followed by an attachment to its exact Run. */
 export interface RecoverableStopAttachment {
@@ -713,6 +722,47 @@ export class CtxmuxClient {
       );
     }
     return accepted;
+  }
+
+  /** Read one original Native Input receipt without submitting input. */
+  public async observeInputReceipt(
+    query: InputReceiptQuery,
+    options: { readonly signal?: AbortSignal } = {},
+  ): Promise<InputReceiptObservation> {
+    validateCursor(query.expectedByte, "expectedByte");
+    const key: InputReceiptKey = {
+      daemon_instance: query.daemonInstance,
+      id: query.runId,
+      operation_key: inputOperationKey(query.operationKey),
+      expected_byte: query.expectedByte,
+    };
+    const { wire, runtime } = await this.#connectForDispatch(options.signal);
+    try {
+      const capability = RUNTIME_CAPABILITY_NATIVE_INPUT_RECEIPT;
+      const advertised = runtime.capabilities[capability];
+      if (advertised !== 1)
+        throw new CtxmuxUnsupportedCapabilityError(capability, 1, advertised);
+      await wire.send({
+        type: "request",
+        request: { type: "observe_input_receipt", key },
+      } satisfies ClientFrame);
+      const frame = serverFrame(await wire.receive());
+      if (frame.type === "error") throw protocolError(frame.error);
+      if (
+        frame.type !== "response" ||
+        frame.response.type !== "input_receipt" ||
+        runtime.daemonInstanceId !== key.daemon_instance ||
+        frame.response.key.daemon_instance !== key.daemon_instance ||
+        frame.response.key.id !== key.id ||
+        frame.response.key.operation_key !== key.operation_key ||
+        frame.response.key.expected_byte !== key.expected_byte
+      ) {
+        throw unexpected("exact native Input receipt", frame.type);
+      }
+      return frame.response.outcome;
+    } finally {
+      wire.close();
+    }
   }
 
   public async recoverableInput(

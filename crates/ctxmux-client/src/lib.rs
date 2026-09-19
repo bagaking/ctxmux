@@ -20,11 +20,12 @@ use std::{
 use ctxmux_protocol::{
     AppliedInputRange, AttachedSnapshot, AttachmentCommandId, ClientFrame, ClientHello,
     CommandDisposition, ControlFailure, ControlReceipt, CreateOperationKey, DaemonInstanceId,
-    ForkPlan, FrameError, MAX_FRAME_BYTES, OutputChunk, OutputReplay, PROTOCOL_VERSION,
-    ProtocolError, RUNTIME_CAPABILITY_NATIVE_RECOVERABLE_STOP, RecoverableInput, RecoverableStop,
-    Request, Response, RunEvent, RunId, RunInfo, RunSignal, RunSpec, RunSummary,
-    RuntimeCapabilityVersionError, RuntimeIdentity, ServerFrame, StopDisposition, StopOperationKey,
-    TerminalSize, TmuxPaneInfo, decode_frame, encode_frame, validate_runtime_capability_version,
+    ForkPlan, FrameError, InputReceiptKey, InputReceiptObservation, MAX_FRAME_BYTES, OutputChunk,
+    OutputReplay, PROTOCOL_VERSION, ProtocolError, RUNTIME_CAPABILITY_NATIVE_RECOVERABLE_STOP,
+    RecoverableInput, RecoverableStop, Request, Response, RunEvent, RunId, RunInfo, RunSignal,
+    RunSpec, RunSummary, RuntimeCapabilityVersionError, RuntimeIdentity, ServerFrame,
+    StopDisposition, StopOperationKey, TerminalSize, TmuxPaneInfo, decode_frame, encode_frame,
+    validate_runtime_capability_version,
 };
 use futures_util::{SinkExt, StreamExt};
 use thiserror::Error;
@@ -495,6 +496,53 @@ impl Client {
             ServerFrame::Error { error } => Err(error.into()),
             _ => Err(ClientError::UnexpectedFrame(
                 "expected exact Run storage observation",
+            )),
+        }
+    }
+
+    /// Read the original recoverable Input receipt without sending any input.
+    ///
+    /// # Errors
+    /// Returns capability, incarnation, exact-operation, transport or protocol errors.
+    pub async fn observe_input_receipt(
+        &self,
+        key: InputReceiptKey,
+    ) -> Result<InputReceiptObservation, ClientError> {
+        let (mut wire, runtime) = self.connect_for_dispatch().await?;
+        validate_runtime_capability_requirements(
+            &runtime,
+            &BTreeMap::from([(
+                ctxmux_protocol::RUNTIME_CAPABILITY_NATIVE_INPUT_RECEIPT.to_owned(),
+                1,
+            )]),
+        )?;
+        send(
+            &mut wire,
+            &ClientFrame::Request {
+                request: Request::ObserveInputReceipt { key: key.clone() },
+            },
+        )
+        .await?;
+        match receive(&mut wire).await? {
+            ServerFrame::Response {
+                response:
+                    Response::InputReceipt {
+                        key: echoed,
+                        outcome,
+                    },
+            } if runtime.daemon_instance_id == key.daemon_instance && key == echoed => {
+                if let InputReceiptObservation::Applied { range } = &outcome
+                    && (range.start_byte != key.expected_byte || range.end_byte <= range.start_byte)
+                {
+                    return Err(ClientError::UnexpectedFrame(
+                        "invalid applied Input receipt range",
+                    ));
+                }
+                Ok(outcome)
+            }
+            ServerFrame::Error { error } => Err(error.into()),
+            _ => Err(ClientError::UnexpectedFrame(
+                "expected exact native Input receipt",
             )),
         }
     }

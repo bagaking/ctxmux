@@ -2,6 +2,7 @@
 import type { AttachmentView } from "./AttachmentView.js";
 import type { CreateOperationKey } from "./CreateOperationKey.js";
 import type { ForkPlan } from "./ForkPlan.js";
+import type { InputReceiptKey } from "./InputReceiptKey.js";
 import type { RecoverableInput } from "./RecoverableInput.js";
 import type { RecoverableStop } from "./RecoverableStop.js";
 import type { RunId } from "./RunId.js";
@@ -46,6 +47,7 @@ export type Request =
   | { type: "open_input"; id: RunId }
   | { type: "input"; id: RunId; data: Array<number> }
   | { type: "recoverable_input"; operation: RecoverableInput }
+  | { type: "observe_input_receipt"; key: InputReceiptKey }
   | { type: "resize"; id: RunId; size: TerminalSize }
   | { type: "signal"; id: RunId; signal: RunSignal }
   | { type: "stop"; operation: RecoverableStop }

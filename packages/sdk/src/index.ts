@@ -31,6 +31,7 @@ export type {
   ControlAccepted,
   CtxmuxClientOptions,
   InputReceipt,
+  InputReceiptQuery,
   RecoverableInputOperation,
   RecoverableStopAttachment,
   ResizeReceipt,
@@ -105,6 +106,7 @@ export {
   RUNTIME_CAPABILITY_NATIVE_FORK_LEVEL_A,
   RUNTIME_CAPABILITY_NATIVE_INPUT_CHANNEL,
   RUNTIME_CAPABILITY_NATIVE_INPUT_RANGE,
+  RUNTIME_CAPABILITY_NATIVE_INPUT_RECEIPT,
   RUNTIME_CAPABILITY_NATIVE_RECOVERABLE_INPUT,
   RUNTIME_CAPABILITY_NATIVE_RECOVERABLE_STOP,
   RUNTIME_CAPABILITY_NATIVE_TERMINAL_READ_POSITION,
@@ -122,6 +124,8 @@ export {
 export type { AttachedHeader } from "./generated/AttachedHeader.js";
 export type { AttachedSnapshot } from "./generated/AttachedSnapshot.js";
 export type { AppliedInputRange } from "./generated/AppliedInputRange.js";
+export type { InputReceiptKey } from "./generated/InputReceiptKey.js";
+export type { InputReceiptObservation } from "./generated/InputReceiptObservation.js";
 export type { AttachmentCommandId } from "./generated/AttachmentCommandId.js";
 export type { ClientFrame } from "./generated/ClientFrame.js";
 export type { CommandDisposition } from "./generated/CommandDisposition.js";

@@ -2411,6 +2411,10 @@ impl RunManager {
                 1,
             ),
             (RUNTIME_CAPABILITY_NATIVE_RECOVERABLE_INPUT.to_owned(), 1),
+            (
+                ctxmux_protocol::RUNTIME_CAPABILITY_NATIVE_INPUT_RECEIPT.to_owned(),
+                1,
+            ),
             (RUNTIME_CAPABILITY_NATIVE_RECOVERABLE_STOP.to_owned(), 1),
             (RUNTIME_CAPABILITY_NATIVE_FORK_LEVEL_A.to_owned(), 1),
             (
@@ -8632,6 +8636,20 @@ async fn execute_request(
             let next_cursor = has_more.then(|| runs.last().map(|run| run.id)).flatten();
             Ok(Response::Runs { runs, next_cursor })
         }
+        Request::ObserveInputReceipt { key } => {
+            if key.daemon_instance != manager.daemon_instance {
+                return Err(ProtocolError::new(
+                    ErrorCode::DaemonInstanceMismatch,
+                    "native Input receipt belongs to another daemon incarnation",
+                ));
+            }
+            let (run, _archive) = manager.pin_for_read(key.id).await?;
+            let outcome = run
+                .native_control()?
+                .observe_input_receipt(&key.operation_key, key.expected_byte)
+                .await?;
+            Ok(Response::InputReceipt { key, outcome })
+        }
         Request::Status { id } => Ok(Response::Status {
             run: manager.public_info(id).await?,
         }),
@@ -10699,6 +10717,19 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         }).await.expect("actual listener maintenance parks both terminal Runs with only one funded Input ledger");
+
+        assert_eq!(
+            client
+                .observe_input_receipt(ctxmux_protocol::InputReceiptKey {
+                    daemon_instance: input.daemon_instance,
+                    id: input.id,
+                    operation_key: input.operation_key.clone(),
+                    expected_byte: input.expected_byte,
+                })
+                .await
+                .unwrap(),
+            ctxmux_protocol::InputReceiptObservation::Applied { range: applied }
+        );
 
         eprintln!(
             "closed no-receipt observation payload approximately {} bytes before hash table overhead",

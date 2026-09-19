@@ -37,6 +37,9 @@ pub const RUNTIME_CAPABILITY_NATIVE_INPUT_RANGE: &str = "native.input_range";
 /// Apply or recover one caller-keyed native Input operation.
 pub const RUNTIME_CAPABILITY_NATIVE_RECOVERABLE_INPUT: &str = "native.recoverable_input";
 
+/// Observe one caller-keyed native Input receipt without submitting its bytes.
+pub const RUNTIME_CAPABILITY_NATIVE_INPUT_RECEIPT: &str = "native.input_receipt";
+
 /// Apply or recover one caller-keyed native complete-session Stop operation.
 pub const RUNTIME_CAPABILITY_NATIVE_RECOVERABLE_STOP: &str = "native.recoverable_stop";
 
@@ -1267,6 +1270,33 @@ pub struct RecoverableInput {
     pub data: Vec<u8>,
 }
 
+/// Read address for one original recoverable Input operation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct InputReceiptKey {
+    pub daemon_instance: DaemonInstanceId,
+    pub id: RunId,
+    pub operation_key: InputOperationKey,
+    /// Frozen applied input cursor of the original operation.
+    pub expected_byte: u64,
+}
+
+/// Snapshot of the original Native input ledger. No outcome authorizes replay.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum InputReceiptObservation {
+    Applied {
+        range: AppliedInputRange,
+    },
+    Pending {},
+    Unknown {
+        failure: ControlFailure,
+    },
+    /// No retained entry and no complete write is possible at this baseline.
+    Absent {},
+    /// No retained entry and the cursor has passed the original baseline.
+    Unavailable {},
+}
+
 /// Caller-retained request for one recoverable native Stop operation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct RecoverableStop {
@@ -1703,6 +1733,8 @@ pub enum Request {
     Input { id: RunId, data: Vec<u8> },
     /// Write one caller-keyed native Input whose result survives reconnect.
     RecoverableInput { operation: RecoverableInput },
+    /// Read a caller-keyed native Input receipt without entering the writer.
+    ObserveInputReceipt { key: InputReceiptKey },
     /// Resize a live Run's PTY.
     Resize { id: RunId, size: TerminalSize },
     /// Deliver one portable signal to a live Run.
@@ -1812,6 +1844,11 @@ pub enum ControlOutcome {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Response {
+    /// Read-only result correlated to the original Input address.
+    InputReceipt {
+        key: InputReceiptKey,
+        outcome: InputReceiptObservation,
+    },
     /// Original-owner result of sealing one exact creation key.
     CreationRetirement { retirement: CreationRetirement },
     /// Read-only observation of one exact durable creation fence.

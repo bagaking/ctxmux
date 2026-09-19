@@ -18,6 +18,8 @@ export const RUNTIME_CAPABILITY_NATIVE_INPUT_RANGE =
   "native.input_range" as const;
 export const RUNTIME_CAPABILITY_NATIVE_RECOVERABLE_INPUT =
   "native.recoverable_input" as const;
+export const RUNTIME_CAPABILITY_NATIVE_INPUT_RECEIPT =
+  "native.input_receipt" as const;
 export const RUNTIME_CAPABILITY_NATIVE_RECOVERABLE_STOP =
   "native.recoverable_stop" as const;
 export const RUNTIME_CAPABILITY_NATIVE_FORK_LEVEL_A =

@@ -4,6 +4,7 @@ import type { TerminalReadPosition } from "./generated/TerminalReadPosition.js";
 import type { ServerFrame } from "./generated/ServerFrame.js";
 import {
   MAX_CREATE_OPERATION_KEY_BYTES,
+  MAX_INPUT_OPERATION_KEY_BYTES,
   MAX_RUNTIME_BUILD_ID_BYTES,
   MAX_RUNTIME_CAPABILITY_VERSION,
 } from "./generated/constants.js";
@@ -423,6 +424,10 @@ export function validateRunSpec(value: unknown, path = "$runSpec"): RunSpec {
 function response(value: unknown, path: string): void {
   const valueRecord = record(value, path);
   switch (discriminant(valueRecord, path)) {
+    case "input_receipt":
+      exactFields(valueRecord, path, ["type", "key", "outcome"]);
+      inputReceipt(valueRecord, path);
+      return;
     case "creation_retirement":
     case "creation_retirement_observation": {
       const field =
@@ -537,6 +542,59 @@ function response(value: unknown, path: string): void {
       return;
     default:
       throw invalid(`${path}.type`, "a known response discriminant");
+  }
+}
+
+function inputReceipt(response: Record<string, unknown>, path: string): void {
+  const keyPath = `${path}.key`;
+  const key = record(response.key, keyPath);
+  exactFields(key, keyPath, [
+    "daemon_instance",
+    "id",
+    "operation_key",
+    "expected_byte",
+  ]);
+  canonicalUuid(key.daemon_instance, `${keyPath}.daemon_instance`);
+  runId(key.id, `${keyPath}.id`);
+  const operationKey = string(key.operation_key, `${keyPath}.operation_key`);
+  if (
+    !operationKey ||
+    Buffer.byteLength(operationKey) > MAX_INPUT_OPERATION_KEY_BYTES
+  )
+    throw invalid(`${keyPath}.operation_key`, "valid Input operation key");
+  validateCursorValue(key.expected_byte, `${keyPath}.expected_byte`);
+
+  const outcomePath = `${path}.outcome`;
+  const outcome = record(response.outcome, outcomePath);
+  switch (outcome.state) {
+    case "applied":
+      exactFields(outcome, outcomePath, ["state", "range"]);
+      appliedInputRange(outcome.range, `${outcomePath}.range`);
+      if (
+        Number(record(outcome.range, `${outcomePath}.range`).start_byte) !==
+        Number(key.expected_byte)
+      )
+        throw invalid(
+          `${outcomePath}.range.start_byte`,
+          "the original expected byte",
+        );
+      return;
+    case "unknown":
+      exactFields(outcome, outcomePath, ["state", "failure"]);
+      controlFailure(outcome.failure, `${outcomePath}.failure`);
+      if (
+        record(outcome.failure, `${outcomePath}.failure`).disposition !==
+        "unknown"
+      )
+        throw invalid(`${outcomePath}.failure.disposition`, "unknown");
+      return;
+    case "pending":
+    case "absent":
+    case "unavailable":
+      exactFields(outcome, outcomePath, ["state"]);
+      return;
+    default:
+      throw invalid(`${outcomePath}.state`, "known Input receipt observation");
   }
 }
 

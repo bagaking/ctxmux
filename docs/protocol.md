@@ -130,6 +130,7 @@ The initial availability record is:
 | `native.input_channel`                     |         1 |           1 |
 | `native.input_range`                       |         1 |           1 |
 | `native.recoverable_input`                 |         1 |           1 |
+| `native.input_receipt`                     |         1 |           1 |
 | `native.recoverable_stop`                  |         1 |           1 |
 | `native.fork_level_a`                      |         1 |           1 |
 | `native.execute_materialized_level_b`      |         1 |           1 |
@@ -540,6 +541,37 @@ Partial write, flush failure, or writer panic returns an `unknown` failure,
 retains that keyed unknown result, and poisons the Input lane. No applied range
 or cursor advance is invented. A cold replacement daemon returns
 `daemon_instance_mismatch`; ctxmux never claims cross-crash exactly-once Input.
+
+#### Read-only recoverable Input receipts
+
+`native.input_receipt: 1` advertises `observe_input_receipt { key }`. The key
+contains the original `daemon_instance`, Run `id`, `operation_key`, and frozen
+`expected_byte`. The request carries no payload and never enters the PTY
+writer. The response echoes the key in `input_receipt { key, outcome }`.
+The ledger and applied cursor are sampled under the same Native owner lock.
+
+| Outcome state | Evidence available                                                                                                                                            |
+| ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `applied`     | The retained result contains the exact nonempty physical `range` of the original operation.                                                                   |
+| `pending`     | The original keyed operation is admitted and has no settled result at the time of the read.                                                                   |
+| `unknown`     | The owner retained a failure and any confirmed prefix. It cannot prove the complete write.                                                                    |
+| `absent`      | The key has no retained result and the cursor has not passed the supplied original baseline. A completed write of this operation would have passed it.        |
+| `unavailable` | The key has no retained result and the cursor has passed that baseline. A completed result may have been evicted, or another write may have moved the cursor. |
+
+The daemon refuses the wrong incarnation before looking up the Run. A Run
+without a retained Native owner has no observable ledger. A retained key
+with a different original baseline returns `input_operation_conflict`.
+The same key on another Run is an independent address. Store the original
+full address before dispatch. A client applying a receipt to its own journal
+checks that the start equals the original expected byte and the range
+length equals the original input byte length. None of the observations grants permission to replay input. Receipt
+retention and planned exec handoff follow the existing ledger contract.
+A terminal Run uses its existing retained incarnation owner, including after
+the durable history registry releases the resident Run payload.
+
+The TypeScript SDK exposes `observeInputReceipt({ daemonInstance, runId,
+operationKey, expectedByte }, { signal })`. The Rust client accepts
+`InputReceiptKey` in `observe_input_receipt`.
 
 ### Recoverable native Stop
 
