@@ -2064,6 +2064,11 @@ impl<'a> PersistentPublicationOwner<'a> {
         #[cfg(test)]
         if let Some(hook) = &self.manager.creation_hook {
             hook.capture_run(
+                CreationHookPoint::BeforePersistentRegistryConsume,
+                Arc::clone(pending.run()),
+            );
+            hook.pause_once(CreationHookPoint::BeforePersistentRegistryConsume);
+            hook.capture_run(
                 CreationHookPoint::PanicBeforePersistentRegistryConsume,
                 Arc::clone(pending.run()),
             );
@@ -2195,6 +2200,7 @@ enum CreationHookPoint {
     PanicAfterSpawn,
     PanicAfterPersistentCommit,
     PanicBeforePersistentRegistryConsume,
+    BeforePersistentRegistryConsume,
     AfterPublication,
 }
 
@@ -4485,7 +4491,6 @@ enum PersistenceBinding {
     Disabled,
     Pending {
         terminal: Option<RunState>,
-        reaped_reader: Option<Box<native_runtime::ReapedShutdownReader>>,
     },
     CommittedPendingActivation {
         durable: PersistentRun,
@@ -5211,10 +5216,9 @@ impl Run {
             published_output_pressure: AtomicBool::new(false),
             persistence: Mutex::new(match config.persistence_mode {
                 PersistenceMode::MemoryOnly => PersistenceBinding::Disabled,
-                PersistenceMode::PersistentCapable => PersistenceBinding::Pending {
-                    terminal: None,
-                    reaped_reader: None,
-                },
+                PersistenceMode::PersistentCapable => {
+                    PersistenceBinding::Pending { terminal: None }
+                }
             }),
             attachments: AtomicUsize::new(0),
             qualification_stats: config.qualification_stats,
@@ -6464,66 +6468,31 @@ impl Run {
             PersistenceMode::PersistentCapable,
             "only persistence-capable Runs can bind durable state"
         );
-        let transition = self.lock_owner(&self.persistence_transition);
+        let _transition = self.lock_owner(&self.persistence_transition);
         let mut binding = self.lock_owner(&self.persistence);
-        let (terminal, reaped_reader) =
-            match std::mem::replace(&mut *binding, PersistenceBinding::Disabled) {
-                PersistenceBinding::Pending {
-                    terminal,
-                    reaped_reader,
-                } => (terminal, reaped_reader),
-                PersistenceBinding::Disabled
-                | PersistenceBinding::CommittedPendingActivation { .. }
-                | PersistenceBinding::Active(_) => {
-                    panic!("persistent Run installs one committed binding")
-                }
-            };
+        let PersistenceBinding::Pending { terminal } = &mut *binding else {
+            panic!("persistent Run installs one committed binding");
+        };
         if let Some(native) = &self.native_runs {
             persistence.register_output_wake(native.owner_wake());
         }
         self.bind_durable_output(&persistence);
         *binding = PersistenceBinding::CommittedPendingActivation {
             durable: persistence,
-            terminal,
+            terminal: terminal.take(),
         };
-        drop(binding);
-        drop(transition);
-        if let Some(reader) = reaped_reader {
-            reader.preserve_after_owner_stop();
-        }
-    }
-
-    fn park_reaped_reader(
-        &self,
-        reader: native_runtime::ReapedShutdownReader,
-    ) -> Option<native_runtime::ReapedShutdownReader> {
-        let mut binding = self.lock_owner(&self.persistence);
-        if let PersistenceBinding::Pending { reaped_reader, .. } = &mut *binding
-            && self.output_publication.get().is_none()
-        {
-            assert!(reaped_reader.replace(Box::new(reader)).is_none());
-            None
-        } else {
-            Some(reader)
-        }
     }
 
     fn confirm_creation_output_rollback(&self) {
-        let reader = {
-            let mut binding = self.lock_owner(&self.persistence);
-            assert!(
-                self.output_publication
-                    .set(OutputPublication::RolledBack)
-                    .is_ok()
-            );
-            match &mut *binding {
-                PersistenceBinding::Pending { reaped_reader, .. } => reaped_reader.take(),
-                _ => None,
-            }
-        };
-        if let Some(reader) = reader {
-            reader.retire_after_rollback(self);
-        } else if let Some(native) = &self.native_runs {
+        // Serialize the durable/rollback choices for the original PTY.
+        let binding = self.lock_owner(&self.persistence);
+        assert!(
+            self.output_publication
+                .set(OutputPublication::RolledBack)
+                .is_ok()
+        );
+        drop(binding);
+        if let Some(native) = &self.native_runs {
             native.owner_wake().wake();
         }
     }

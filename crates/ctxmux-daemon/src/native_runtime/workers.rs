@@ -12,7 +12,7 @@ use std::{
 use ctxmux_protocol::RunId;
 
 use super::shutdown::ShutdownCleanup;
-use super::{CleanupOutcome, OwnerWake, WorkerJob, execute_cleanup};
+use super::{CleanupOutcome, FinalizeJob, OwnerWake, WorkerJob, execute_cleanup};
 
 /// Admitted cleanups claimed by their original worker after owner shutdown.
 type ShutdownCleanups = OnceLock<Mutex<Vec<ShutdownCleanup>>>;
@@ -142,34 +142,14 @@ impl Workers {
         reason = "a failed dispatch returns the original owning job without allocation"
     )]
     pub(super) fn submit(&mut self, kind: WorkerKind, request: Request) -> Result<(), WorkerJob> {
-        let result = self.lane_mut(kind).requests.try_send(request);
-        let result = match result {
-            Err(TrySendError::Disconnected(request)) if matches!(kind, WorkerKind::Finalize) => {
-                // No receiver can take this job. Restore the original bounded
-                // service before handing off its still-owned exit status.
-                match Lane::start(
-                    self.finalize.limit,
-                    kind,
-                    &self.completion_tx,
-                    &self.wake,
-                    None,
-                ) {
-                    Ok(lane) => {
-                        // Completions sent by the old group still own their slots.
-                        self.finalize.requests = lane.requests;
-                        self.finalize.requests.try_send(request)
-                    }
-                    Err(error) => {
-                        if self.finalize_retry.is_none() {
-                            let _ = crate::diagnostics::record(format_args!(
-                                "ctxmuxd Native terminal publication waiting for a worker: {error}"
-                            ));
-                        }
-                        Err(TrySendError::Disconnected(request))
-                    }
-                }
-            }
-            other => other,
+        let result = match kind {
+            WorkerKind::Cleanup => self.cleanup.requests.try_send(request),
+            WorkerKind::Finalize => self.finalize.submit_finalizer(
+                request,
+                &self.completion_tx,
+                &self.wake,
+                &mut self.finalize_retry,
+            ),
         };
         match result {
             Ok(()) => {
@@ -203,6 +183,18 @@ impl Workers {
         }
     }
 
+    pub(super) fn retire(self) -> RetiredFinalizers {
+        // Dropping the serving receiver hands buffered/late cleanup outcomes
+        // to their original ShutdownCleanup. Keep the same finalization lane.
+        drop(self.completions);
+        RetiredFinalizers {
+            lane: self.finalize,
+            completion_tx: self.completion_tx,
+            wake: self.wake,
+            retry: self.finalize_retry,
+        }
+    }
+
     pub(super) fn finish(&mut self, completion: Completion) {
         let kind = completion.kind;
         drop(completion);
@@ -221,6 +213,43 @@ impl Workers {
     }
 }
 
+pub(super) struct RetiredFinalizers {
+    lane: Lane,
+    completion_tx: SyncSender<Completion>,
+    wake: OwnerWake,
+    retry: Option<Instant>,
+}
+
+impl RetiredFinalizers {
+    pub(super) fn submit(&mut self, job: FinalizeJob) -> Result<(), FinalizeJob> {
+        if self.retry.is_some_and(|deadline| Instant::now() < deadline) {
+            return Err(job);
+        }
+        let request = Request {
+            job: WorkerJob::Finalize(job),
+            #[cfg(test)]
+            postlude: None,
+            #[cfg(all(test, target_os = "linux"))]
+            terminal_before_completion_send: None,
+        };
+        let result =
+            self.lane
+                .submit_finalizer(request, &self.completion_tx, &self.wake, &mut self.retry);
+        match result {
+            Ok(()) => {
+                self.retry = None;
+                Ok(())
+            }
+            Err(TrySendError::Disconnected(request) | TrySendError::Full(request)) => {
+                let WorkerJob::Finalize(job) = request.job else {
+                    unreachable!("only original terminal outcomes reach the finalizer");
+                };
+                Err(job)
+            }
+        }
+    }
+}
+
 struct Lane {
     requests: SyncSender<Request>,
     active: usize,
@@ -228,6 +257,40 @@ struct Lane {
 }
 
 impl Lane {
+    #[allow(
+        clippy::result_large_err,
+        reason = "a refused dispatch must return its original owning job"
+    )]
+    fn submit_finalizer(
+        &mut self,
+        request: Request,
+        completion_tx: &SyncSender<Completion>,
+        wake: &OwnerWake,
+        retry: &mut Option<Instant>,
+    ) -> Result<(), TrySendError<Request>> {
+        let request = match self.requests.try_send(request) {
+            Err(TrySendError::Disconnected(request)) => request,
+            result => return result,
+        };
+        match Self::start(self.limit, WorkerKind::Finalize, completion_tx, wake, None) {
+            Ok(lane) => {
+                // Outstanding completions still own their original slots.
+                self.requests = lane.requests;
+                *retry = None;
+                self.requests.try_send(request)
+            }
+            Err(error) => {
+                if retry.is_none() {
+                    let _ = crate::diagnostics::record(format_args!(
+                        "ctxmuxd Native terminal publication waiting for a worker: {error}"
+                    ));
+                }
+                *retry = Some(Instant::now() + crate::HOST_RESOURCE_BACKOFF);
+                Err(TrySendError::Disconnected(request))
+            }
+        }
+    }
+
     fn start(
         limit: usize,
         kind: WorkerKind,
@@ -299,7 +362,7 @@ fn run_worker(
             let Outcome::Cleaned(CleanupOutcome::Terminal { state }) = &outcome else {
                 panic!("diagnostic requires the actual reaped Terminal outcome");
             };
-            hold.wait(state.clone(), None)
+            hold.wait(state.clone())
         });
         let delivered = completions
             .send(Completion {
@@ -313,9 +376,10 @@ fn run_worker(
         if let Some(observed) = delivery {
             let _ = observed.send(delivered);
         }
-        if !delivered {
+        if delivered {
+            wake.wake();
+        } else if matches!(kind, WorkerKind::Cleanup) {
             return;
         }
-        wake.wake();
     }
 }

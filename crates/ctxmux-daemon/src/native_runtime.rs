@@ -37,8 +37,6 @@ use crate::{
 
 mod shutdown;
 mod workers;
-pub(crate) use shutdown::ReapedShutdownReader;
-use shutdown::{preserve_shutdown_authority, preserve_unfinished_entry};
 use workers::{WorkerKind, Workers};
 
 // Persistence finalization is serialized by the persistence actor. Keep a
@@ -245,6 +243,8 @@ struct OwnerDiagnostics {
     terminal_fence_snapshot: Mutex<Option<tests::shutdown_terminal_facts::FenceObserver>>,
     #[cfg(all(test, target_os = "linux"))]
     after_shutdown_handoff: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(all(test, target_os = "linux"))]
+    retirement_journal_wait: Mutex<Option<(RunId, mpsc::Sender<()>)>>,
     #[cfg(test)]
     poll_error: Mutex<Option<Errno>>,
     #[cfg(test)]
@@ -937,6 +937,7 @@ impl WorkerJob {
 struct FinalizeJob {
     run: Arc<Run>,
     state: RunState,
+    reaped_entry: Option<Box<NativeEntry>>,
 }
 
 impl FinalizeJob {
@@ -948,6 +949,10 @@ impl FinalizeJob {
             // The durable owner may already hold the offer after an unwind.
             self.run
                 .native_owner_stopped(NativeServiceFailure::OwnerUnwound);
+        }
+        if let Some(entry) = self.reaped_entry {
+            drop(entry);
+            self.run.native_entry_retired();
         }
     }
 }
@@ -1065,7 +1070,17 @@ fn owner_main(
                         .as_ref()
                         .unwrap();
                     assert!(!queued.iter().any(|job| job.run_id() == hold.run_id));
-                    let _ = hold.wait(terminal.state.clone(), Some(next_probe));
+                    let _ = hold.wait(terminal.state.clone());
+                    // Observe the actual released fence here. The subsequent
+                    // batch may yield on its deadline before checking Wake.
+                    match wake_reader.drain() {
+                        Ok(wake) if wake.control => {
+                            readiness.owner_woken = true;
+                            continue;
+                        }
+                        Ok(_) => {}
+                        Err(reason) => return reason,
+                    }
                 }
             }
             if let Err(reason) = read_ready_outputs(
@@ -1160,43 +1175,28 @@ fn owner_main(
     for entry in &mut entries {
         complete_stopped_entry(entry, reason);
     }
-    // The original cleanup result must outlive the PTY owner, independently
-    // of any producer still holding a command sender.
-    workers.finish_on_owner_stop(preserve_shutdown_authority(&mut entries, &mut queued));
+    // Serving has stopped. The same Native owner still owes the original
+    // exits and the bytes that were never read from their PTYs.
+    let (reaped, reaped_outputs) = mpsc::channel();
+    workers.finish_on_owner_stop(shutdown::preserve_shutdown_authority(
+        &mut entries,
+        &mut queued,
+        &reaped,
+    ));
+    drop(reaped);
     #[cfg(all(test, target_os = "linux"))]
     if let Some(after_handoff) = mutex_lock(&diagnostics.after_shutdown_handoff).take() {
         after_handoff();
     }
-    drop(workers);
-    // Accepted registrations retain authority even if their producer sent only
-    // after completion. Fence each arrival before waiting for another command.
-    while let Ok(command) = commands.recv() {
-        match command {
-            OwnerCommand::Register(registration) => {
-                let mut entry = registration.into_entry();
-                complete_stopped_entry(&mut entry, reason);
-                preserve_unfinished_entry(entry);
-            }
-            OwnerCommand::HandoffReady { respond, .. } => {
-                drop(respond);
-            }
-            OwnerCommand::ExtractForHandoff { respond, .. } => {
-                let _ = respond.send(Err(
-                    "native owner stopped before handoff extraction".to_owned()
-                ));
-            }
-            OwnerCommand::Shutdown => {}
-            #[cfg(test)]
-            OwnerCommand::UnwindForTest => {}
-            #[cfg(test)]
-            OwnerCommand::ReplaceWakeReaderForTest { reader } => drop(reader),
-            #[cfg(test)]
-            OwnerCommand::ProbePendingStopForTest { respond, .. } => {
-                let _ = respond.send(false);
-            }
-        }
-    }
-    owner_finished.store(true, Ordering::Release);
+    shutdown::settle_reaped_outputs(
+        commands,
+        reason,
+        owner_finished,
+        &reaped_outputs,
+        workers.retire(),
+        #[cfg(all(test, target_os = "linux"))]
+        diagnostics,
+    );
 }
 
 fn complete_stopped_entry(entry: &mut NativeEntry, reason: NativeServiceFailure) {
@@ -1769,73 +1769,74 @@ fn queue_ready_terminals(
     mut probe_output: impl FnMut(&File) -> rustix::io::Result<PollFlags>,
 ) {
     for entry in entries {
-        let Some(terminal) = &entry.terminal else {
-            continue;
-        };
-        let drain_expired = Instant::now() >= terminal.deadline;
-        let run = entry.run.upgrade();
-        if let Some(run) = &run {
-            entry.close_rolled_back_output_after_reap(run);
-        }
-        let ready = entry.output.is_none() || drain_expired;
-        if !ready {
-            continue;
-        }
-        if drain_expired && let Some(output) = &entry.output {
-            let events = probe_output(&output.reader);
-            let Some(run) = &run else {
-                continue;
-            };
-            // Linux can sample readable data just before the slave sends its
-            // last bytes and closes. Recheck only an observed empty hangup so
-            // the same reader can report that tail after the close is visible.
-            // Darwin poll includes POLLIN at EOF and uses the admitted read.
-            let drained = cfg!(target_os = "linux")
-                && run.persistence_mode == crate::PersistenceMode::PersistentCapable
-                && run.output_publication.get().is_none()
-                && events == Ok(PollFlags::HUP)
-                && probe_output(&output.reader) == Ok(PollFlags::HUP);
-            if drained {
-                run.native_output_closed(None);
-                entry.output = None;
-            } else {
-                // Only a successful check with no events proves an idle writer.
-                let quiet_now = events.is_ok_and(|events| events.is_empty());
-                let Ok((mut turn, capacity)) = run.try_output_turn() else {
-                    // Busy is not source loss. Only its actual guard release can
-                    // wake this reader; do not publish Gap or drop unread bytes.
-                    if let Some(terminal) = entry.terminal.as_mut() {
-                        terminal.deadline = Instant::now() + OUTPUT_DRAIN_TIMEOUT;
-                    }
-                    continue;
-                };
-                let durable_paused = capacity == 0;
-                if !quiet_now || durable_paused {
-                    if let Some(terminal) = entry.terminal.as_mut() {
-                        terminal.deadline = Instant::now() + OUTPUT_DRAIN_TIMEOUT;
-                    }
-                    continue;
-                }
-                let latest_output_bytes = turn.mark_source_gap();
-                run.publish_event(crate::RunEvent::Gap {
-                    latest_output_bytes,
-                    causes: ctxmux_protocol::OutputGapCauses::SOURCE_DISCONTINUITY,
-                });
-                drop(turn);
-                entry.output = None;
-            }
-        }
-        let Some(terminal) = entry.terminal.take() else {
-            continue;
-        };
-        if let Some(run) = run {
-            queued.push_back(WorkerJob::Finalize(FinalizeJob {
-                run,
-                state: terminal.state,
-            }));
+        if let Some(job) = ready_terminal(entry, &mut probe_output) {
+            queued.push_back(WorkerJob::Finalize(job));
             entry.lifecycle = Lifecycle::Queued;
         }
     }
+}
+
+fn ready_terminal(
+    entry: &mut NativeEntry,
+    mut probe_output: impl FnMut(&File) -> rustix::io::Result<PollFlags>,
+) -> Option<FinalizeJob> {
+    let drain_expired = Instant::now() >= entry.terminal.as_ref()?.deadline;
+    let run = entry.run.upgrade();
+    if let Some(run) = &run {
+        entry.close_rolled_back_output_after_reap(run);
+    }
+    let ready = entry.output.is_none() || drain_expired;
+    if !ready {
+        return None;
+    }
+    if drain_expired && let Some(output) = &entry.output {
+        let events = probe_output(&output.reader);
+        let run = run.as_ref()?;
+        // Linux can sample readable data just before the slave sends its
+        // last bytes and closes. Recheck only an observed empty hangup so
+        // the same reader can report that tail after the close is visible.
+        // Darwin poll includes POLLIN at EOF and uses the admitted read.
+        let drained = cfg!(target_os = "linux")
+            && run.persistence_mode == crate::PersistenceMode::PersistentCapable
+            && run.output_publication.get().is_none()
+            && events == Ok(PollFlags::HUP)
+            && probe_output(&output.reader) == Ok(PollFlags::HUP);
+        if drained {
+            run.native_output_closed(None);
+            entry.output = None;
+        } else {
+            // Only a successful check with no events proves an idle writer.
+            let quiet_now = events.is_ok_and(|events| events.is_empty());
+            let Ok((mut turn, capacity)) = run.try_output_turn() else {
+                // Busy is not source loss. Only its actual guard release can
+                // wake this reader; do not publish Gap or drop unread bytes.
+                if let Some(terminal) = entry.terminal.as_mut() {
+                    terminal.deadline = Instant::now() + OUTPUT_DRAIN_TIMEOUT;
+                }
+                return None;
+            };
+            let durable_paused = capacity == 0;
+            if !quiet_now || durable_paused {
+                if let Some(terminal) = entry.terminal.as_mut() {
+                    terminal.deadline = Instant::now() + OUTPUT_DRAIN_TIMEOUT;
+                }
+                return None;
+            }
+            let latest_output_bytes = turn.mark_source_gap();
+            run.publish_event(crate::RunEvent::Gap {
+                latest_output_bytes,
+                causes: ctxmux_protocol::OutputGapCauses::SOURCE_DISCONTINUITY,
+            });
+            drop(turn);
+            entry.output = None;
+        }
+    }
+    let terminal = entry.terminal.take()?;
+    run.map(|run| FinalizeJob {
+        run,
+        state: terminal.state,
+        reaped_entry: None,
+    })
 }
 
 /// The poll timeout for one owner cycle: the earliest of any pending-Stop
@@ -4897,7 +4898,11 @@ mod tests {
             let reason = ctxmux_protocol::NativeServiceFailure::OwnerStopped;
             super::complete_stopped_entry(&mut entries[0], reason);
             let (_guard, mut subscription) = run.subscribe();
-            assert!(super::preserve_shutdown_authority(&mut entries, &mut queued).is_empty());
+            let (reaped, _outputs) = mpsc::channel();
+            assert!(
+                super::shutdown::preserve_shutdown_authority(&mut entries, &mut queued, &reaped)
+                    .is_empty()
+            );
             assert!(run.terminal_visibility_ready());
             let mut exits = Vec::new();
             while let Ok(event) = subscription.receiver.try_recv() {
@@ -4946,10 +4951,16 @@ mod tests {
             &mut entries[0],
             ctxmux_protocol::NativeServiceFailure::OwnerStopped,
         );
+        let (reaped, outputs) = mpsc::channel();
         assert!(
-            super::preserve_shutdown_authority(&mut entries, &mut super::VecDeque::new())
-                .is_empty()
+            super::shutdown::preserve_shutdown_authority(
+                &mut entries,
+                &mut super::VecDeque::new(),
+                &reaped
+            )
+            .is_empty()
         );
+        let _original_custody = outputs.try_recv().expect("retain the unread original PTY");
         assert!(run.info().state.is_running());
         assert!(!run.native_control().unwrap().entry_retired());
         while let Ok(event) = events.receiver.try_recv() {

@@ -30,18 +30,14 @@ const LIMIT: Duration = Duration::from_secs(5);
 
 pub(in crate::native_runtime) struct FenceHold {
     pub(in crate::native_runtime) run_id: RunId,
-    reached: tokio::sync::oneshot::Sender<(RunState, Option<Instant>)>,
+    reached: tokio::sync::oneshot::Sender<RunState>,
     release: mpsc::Receiver<()>,
     delivered: Option<mpsc::Sender<bool>>,
 }
 
 impl FenceHold {
-    pub(in crate::native_runtime) fn wait(
-        self,
-        state: RunState,
-        next_probe: Option<Instant>,
-    ) -> Option<mpsc::Sender<bool>> {
-        if self.reached.send((state, next_probe)).is_ok() {
+    pub(in crate::native_runtime) fn wait(self, state: RunState) -> Option<mpsc::Sender<bool>> {
+        if self.reached.send(state).is_ok() {
             self.release.recv_timeout(LIMIT).unwrap();
         }
         self.delivered
@@ -169,13 +165,9 @@ async fn check_fence_with_delivery(cut: Cut, fence: Fence, delivery: Delivery) {
     });
 
     finalization::input(client, &original, b"original\n").await;
-    let (reaped_state, next_probe) = tokio::time::timeout(LIMIT, parked).await.unwrap().unwrap();
+    let reaped_state = tokio::time::timeout(LIMIT, parked).await.unwrap().unwrap();
     assert_eq!(reaped_state, EXIT);
     assert!(run.child_reaped());
-    assert_eq!(
-        next_probe.is_some(),
-        matches!(cut, Cut::BeforeFinalizeQueue)
-    );
     let before = tokio::time::timeout(LIMIT, async {
         loop {
             let before = client.status(original.id).await.unwrap();
@@ -208,9 +200,6 @@ async fn check_fence_with_delivery(cut: Cut, fence: Fence, delivery: Delivery) {
         Some(RAW.len() as u64),
         "the original raw tail is already durably confirmed at the cut"
     );
-    if let Some(next_probe) = next_probe {
-        tokio::time::sleep_until(tokio::time::Instant::from_std(next_probe)).await;
-    }
     let (report, snapshot_at_fence) = tokio::sync::oneshot::channel();
     *mutex_lock(&diagnostics.terminal_fence_snapshot) = Some(FenceObserver {
         run_id: original.id,
@@ -431,7 +420,7 @@ async fn drained_cleanup_retains_original_run_after_registry_is_dropped() {
 }
 
 struct ParkedCleanup {
-    reached: tokio::sync::oneshot::Receiver<(RunState, Option<Instant>)>,
+    reached: tokio::sync::oneshot::Receiver<RunState>,
     release: mpsc::Sender<()>,
     delivered: mpsc::Receiver<bool>,
 }
@@ -453,14 +442,8 @@ fn park_cleanup(owner: &NativeRunOwner, run_id: RunId) -> ParkedCleanup {
     }
 }
 
-async fn reaped_state(
-    reached: tokio::sync::oneshot::Receiver<(RunState, Option<Instant>)>,
-) -> RunState {
-    tokio::time::timeout(LIMIT, reached)
-        .await
-        .unwrap()
-        .unwrap()
-        .0
+async fn reaped_state(reached: tokio::sync::oneshot::Receiver<RunState>) -> RunState {
+    tokio::time::timeout(LIMIT, reached).await.unwrap().unwrap()
 }
 
 async fn start_marked_private(
@@ -719,4 +702,157 @@ async fn shutdown_cleanup_before_creation_rollback_releases_original_reader() {
         outstanding.is_empty(),
         "confirmed late rollback must release its original private reader: {outstanding:?}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shutdown_recovers_late_creation_commit_with_original_startup_output() {
+    verify_reaped_creation_output(
+        crate::CreationHookPoint::AfterSpawnWithRunHold,
+        false,
+        false,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shutdown_recovers_bound_creation_after_shared_journal_unlocks() {
+    verify_reaped_creation_output(
+        crate::CreationHookPoint::BeforePersistentRegistryConsume,
+        true,
+        false,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shutdown_consumes_cleanup_delivered_after_original_creation_publishes() {
+    verify_reaped_creation_output(
+        crate::CreationHookPoint::BeforePersistentRegistryConsume,
+        true,
+        true,
+    )
+    .await;
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "one real PTY and the same Run cross the shutdown, publication and original-format restart boundaries"
+)]
+async fn verify_reaped_creation_output(
+    point: crate::CreationHookPoint,
+    hold_journal: bool,
+    deliver_after_publication: bool,
+) {
+    use rustix::{
+        event::PollFlags,
+        process::{Pid, Signal, kill_process},
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let marker = dir.path().join("private.pid");
+    let (store, recovered) = Persistence::open(&state).unwrap();
+    let (hook, mut spawned) = crate::tests::creation::creation_hook(point, false);
+    let server = InProcessServer::start(Arc::new(RunManager {
+        creation_hook: Some(hook.clone()),
+        ..RunManager::persistent(store.clone(), recovered)
+    }));
+    let owner = &server.manager.native_runs;
+    let neighbor = finalization::start_shell(&server.client).await;
+    finalization::input(&server.client, &neighbor, b"neighbor\n").await;
+    server.client.stop_once(neighbor.id).await.unwrap();
+    wait_for_exit(&server.client, neighbor.id).await;
+    expect_original_raw(&server.client, &neighbor, b"READYneighbor\0").await;
+
+    hook.arm();
+    let request = tokio::spawn(start_marked_private(server.client.clone(), marker.clone()));
+    tokio::time::timeout(LIMIT, spawned.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let private = mutex_lock(&hook.captured_runs)[0].clone();
+    wait_for_marker(&marker, private.pid).await;
+    let cleanup = park_cleanup(owner, private.id);
+    let child = Pid::from_raw(private.pid.unwrap().try_into().unwrap()).unwrap();
+    kill_process(child, Signal::TERM).unwrap();
+    let exit = reaped_state(cleanup.reached).await;
+    assert!(private.child_reaped());
+    let journal = hold_journal.then(|| private.durable_output().unwrap().published());
+    let (report, at_fence) = tokio::sync::oneshot::channel();
+    *mutex_lock(&owner.inner.diagnostics.terminal_fence_snapshot) = Some(FenceObserver {
+        run_id: private.id,
+        report,
+    });
+    fence_live_owner(owner, Fence::BrokenWakePeer);
+    await_owner_retirement(owner).await;
+    let fence = at_fence.await.unwrap();
+    assert!(
+        fence.cleaning
+            && fence
+                .reader_flags
+                .unwrap()
+                .contains(PollFlags::IN | PollFlags::HUP)
+    );
+    let guard = journal.map(mutex_lock);
+    let wait = hold_journal.then(|| {
+        let (signal, wait) = mpsc::channel();
+        *mutex_lock(&owner.inner.diagnostics.retirement_journal_wait) = Some((private.id, signal));
+        wait
+    });
+
+    let mut delivery = Some((cleanup.release, cleanup.delivered));
+    if !deliver_after_publication {
+        let (release, delivered) = delivery.take().unwrap();
+        release.send(()).unwrap();
+        assert!(!delivered.recv_timeout(LIMIT).unwrap());
+    }
+    hook.release();
+    let committed = tokio::time::timeout(LIMIT, request)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!((committed.id, committed.pid), (private.id, private.pid));
+    if let Some((release, delivered)) = delivery {
+        release.send(()).unwrap();
+        assert!(!delivered.recv_timeout(LIMIT).unwrap());
+    }
+    if let Some(wait) = wait {
+        wait.recv_timeout(LIMIT)
+            .expect("the original reader actually attempts a funded turn");
+        let withheld = server.client.status(private.id).await.unwrap();
+        assert!(withheld.state.is_running());
+        assert_eq!(withheld.latest_output_bytes, 0);
+        assert!(!private.native_control().unwrap().entry_retired());
+        expect_original_raw(&server.client, &neighbor, b"READYneighbor\0").await;
+    }
+    drop(guard);
+
+    wait_for_exit(&server.client, private.id).await;
+    let (attachment, snapshot) = server.client.attach(private.id, 0).await.unwrap();
+    assert_eq!(snapshot.run.state, exit);
+    assert_eq!(replay_bytes(&snapshot.replay.chunks), b"PRIVATE");
+    drop(attachment);
+    tokio::time::timeout(LIMIT, async {
+        while !private.native_control().unwrap().entry_retired() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    drop(private);
+    hook.release_captured_runs();
+    server.abort_and_wait().await;
+    store.assert_exclusive_owner();
+    drop(store);
+
+    let (_owner, restored) = Persistence::open(&state).unwrap();
+    let saved = restored
+        .iter()
+        .find(|run| run.info.id == committed.id)
+        .unwrap();
+    assert_eq!(saved.info.pid, committed.pid);
+    assert_eq!(saved.info.state, exit);
+    assert_eq!(replay_bytes(&saved.replay.chunks), b"PRIVATE");
+    assert!(saved.source_gap_after_byte.is_none());
 }
