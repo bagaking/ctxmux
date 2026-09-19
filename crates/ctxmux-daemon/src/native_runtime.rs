@@ -2661,26 +2661,25 @@ mod tests {
         });
         tokio::task::yield_now().await;
         let data = b"healthy-under-control-pressure";
-        let outcome = tokio::time::timeout(
-            Duration::from_secs(2),
+        let outcome = tokio::time::timeout(Duration::from_secs(2), async {
             healthy_control
-                .begin_recoverable_input(
+                .begin_recoverable_input_async(
                     InputOperationKey::new("healthy-with-held-peer").unwrap(),
                     0,
                     data.to_vec(),
                 )
-                .unwrap()
-                .resolve(),
-        )
+                .await?
+                .resolve()
+                .await
+        })
         .await;
         // Always release the real held control before asserting, even on RED,
         // so a regression cannot leave an unjoinable owner or test child.
-        if outcome.is_err() {
+        if !matches!(&outcome, Ok(Ok(_))) {
             release_tx.send(()).unwrap();
             holder.join().unwrap();
-            panic!("one held Run control blocked healthy Run input");
+            panic!("one held Run control prevented healthy Run input: {outcome:?}");
         }
-        outcome.unwrap().unwrap();
         while healthy.info().latest_output_bytes < 5 + data.len() as u64 {
             assert!(Instant::now() < deadline);
             tokio::time::sleep(Duration::from_millis(1)).await;
@@ -4628,6 +4627,11 @@ mod tests {
         let mut probes = 0;
         super::queue_ready_terminals(&mut entries, &mut queued, |reader| {
             assert_eq!(reader.as_raw_fd(), reader_fd);
+            // Observe actual slave closure before reading the readiness bits.
+            let mut hangup = [super::PollFd::new(reader, super::PollFlags::empty())];
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let timeout = super::Timespec::try_from(remaining).unwrap();
+            super::poll(&mut hangup, Some(&timeout))?;
             let mut readiness = [super::PollFd::new(reader, super::PollFlags::IN)];
             super::poll(&mut readiness, Some(&super::Timespec::default()))?;
             let events = readiness[0].revents();
