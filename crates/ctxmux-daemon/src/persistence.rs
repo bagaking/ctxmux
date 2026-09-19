@@ -4740,6 +4740,7 @@ struct StorageWorkFunding {
     available: u64,
     scratch: u64,
     compact: bool,
+    physical: u64,
 }
 
 struct StartupRunningRow {
@@ -5372,7 +5373,9 @@ impl StateStore {
         // retiring any prefix, prove that its remaining confirmed suffix fits
         // a replacement using currently available scratch.
         let compact = physical > aggregate.saturating_mul(2);
-        if compact {
+        if compact && self.compaction_sources_pending.is_empty() {
+            // The first copy must fit replacement scratch. A published copy
+            // consumes that scratch; do not charge its completed bytes again.
             aggregate = aggregate.min(available.saturating_sub(work));
         }
         let per_run = resources
@@ -5401,34 +5404,51 @@ impl StateStore {
             available,
             scratch: work,
             compact,
+            physical,
         })
     }
 
-    fn prepare_storage_work(&mut self, payload: u64) -> Result<(), PersistenceError> {
+    /// Fund one append and, if it needs space, give the original offer back
+    /// to the actor after one confirmed maintenance turn.
+    fn prepare_replay_turn(&mut self, payload: u64) -> Result<bool, PersistenceError> {
         let funding = self.observe_storage_funding(payload)?;
+        if payload == 0 {
+            return Ok(true);
+        }
         let aggregate = self.effective_storage_policy().durable_replay_bytes;
-        if funding.compact {
-            loop {
-                let retained = self.packed.index.retained_bytes();
-                if retained <= aggregate {
-                    break;
+        let allowance = aggregate
+            .saturating_mul(3)
+            .saturating_add(MAX_TRANSACTION_PAYLOAD_BYTES as u64);
+        let needs_space = funding.compact || funding.physical.saturating_add(payload) > allowance;
+        if needs_space && self.compaction_sources_pending.is_empty() {
+            let retained = self.packed.index.retained_bytes();
+            if retained > aggregate {
+                if self.reclaim_confirmed_prefix(retained - aggregate, None)? {
+                    return Ok(false);
                 }
-                if !self.reclaim_confirmed_prefix(retained - aggregate, None)? {
-                    return Err(PersistenceError::FilesystemCapacity {
-                        available: Some(funding.available),
-                        required: funding.scratch.saturating_add(retained),
-                        detail: "confirmed suffix has no funded replacement scratch".to_owned(),
-                    });
-                }
-                let _ = crate::diagnostics::record(format_args!(
-                    "filesystem pressure retired oldest confirmed replay prefix; configured replay={:?}; effective replay={aggregate}; confirmed heads and recovery metadata preserved",
-                    self.admission_limits.resources.durable_replay_bytes
-                ));
+                return Err(PersistenceError::FilesystemCapacity {
+                    available: Some(funding.available),
+                    required: funding.scratch.saturating_add(retained),
+                    detail: "confirmed suffix has no funded replacement scratch".to_owned(),
+                });
             }
             self.force_compaction = true;
-            self.maybe_compact_replay()?;
         }
-        Ok(())
+
+        // Reuse this offer funding, including for normal bounded maintenance.
+        self.compact_replay(Some(1))?;
+        if !needs_space {
+            return Ok(true);
+        }
+        if self.compaction_pending {
+            return Ok(false);
+        }
+        if directory_file_len(&self.replay_dir)?.saturating_add(payload) > allowance {
+            return Err(PersistenceError::ResourcePressure(
+                "unreferenced replay cleanup must finish before the configured storage budget can fund this append".to_owned()
+            ));
+        }
+        Ok(true)
     }
 
     fn replay_compaction_trigger_bytes(&self) -> u64 {
@@ -6289,7 +6309,7 @@ impl StateStore {
                 "original durable creation still has an unpublished retained Run owner".to_owned(),
             ));
         }
-        self.prepare_storage_work(0)?;
+        self.observe_storage_funding(0)?;
         let metadata: i64 = self
             .connection
             .query_row(
@@ -6349,7 +6369,7 @@ impl StateStore {
             ))));
         }
 
-        if let Err(error) = self.prepare_storage_work(0) {
+        if let Err(error) = self.observe_storage_funding(0) {
             let _ = receipt.decide(StartDisposition::NotCommitted);
             return Ok(StageDriveResult::ReadyFailed(StageFailure {
                 fatal: !error.is_admission_failure(),
@@ -7759,6 +7779,24 @@ impl StateStore {
             }
             self.reclaiming_output.remove(id);
         }
+        if terminal.is_some()
+            || batch
+                .iter()
+                .any(|(_, replay, _)| replay.truncated || !replay.chunks.is_empty())
+        {
+            let payload = batch
+                .iter()
+                .map(|(_, replay, _)| replay_payload(replay))
+                .sum::<usize>();
+            if payload > MAX_TRANSACTION_PAYLOAD_BYTES {
+                return Err(PersistenceError::Mutation(format!(
+                    "output transaction payload {payload} exceeds the 1 MiB admission ceiling"
+                )));
+            }
+            if !self.prepare_replay_turn(payload as u64)? {
+                return Ok(false);
+            }
+        }
         let result = self.append_transaction_once(batch, terminal, shutdown);
         if let Err(error) = &result
             && self.reclaim_database_pages(error)?
@@ -7814,35 +7852,6 @@ impl StateStore {
                 .all(|(_, replay, _)| replay.chunks.is_empty() && !replay.truncated)
         {
             return Ok(true);
-        }
-        let payload = batch
-            .iter()
-            .map(|(_, replay, _)| replay_payload(replay))
-            .sum::<usize>();
-        if payload > MAX_TRANSACTION_PAYLOAD_BYTES {
-            return Err(PersistenceError::Mutation(format!(
-                "output transaction payload {payload} exceeds the 1 MiB admission ceiling"
-            )));
-        }
-        self.prepare_storage_work(payload as u64)?;
-        // This turn already funded payload and replacement scratch. Only idle
-        // maintenance needs a separate filesystem observation of its own.
-        self.compact_replay(Some(1))?;
-        // Old and replacement generations share one scratch allowance. If
-        // foreground writes consume that headroom, finish admitted maintenance
-        // before accepting more payload, rather than latching ordinary growth.
-        let replay_allowance = self
-            .effective_storage_policy()
-            .durable_replay_bytes
-            .saturating_mul(3)
-            .saturating_add(MAX_TRANSACTION_PAYLOAD_BYTES as u64);
-        if directory_file_len(&self.replay_dir)?.saturating_add(payload as u64) > replay_allowance {
-            self.maybe_compact_replay()?;
-            if directory_file_len(&self.replay_dir)?.saturating_add(payload as u64)
-                > replay_allowance
-            {
-                return Err(PersistenceError::ResourcePressure("unreferenced replay cleanup must finish before the configured storage budget can fund this append".to_owned()));
-            }
         }
         if shutdown.is_some_and(|flag| flag.load(Ordering::Acquire)) {
             return Err(PersistenceError::ActorStopped);
@@ -8993,6 +9002,7 @@ impl StateStore {
     /// coordinate batches. The active name and each extent are SQLite-owned;
     /// a crash at any batch leaves a complete readable set of referenced files.
     /// Packed offsets still rebase, so lifetime output never becomes file size.
+    #[cfg(test)]
     fn maybe_compact_replay(&mut self) -> Result<(), PersistenceError> {
         self.compact_replay(None)
     }
@@ -9009,7 +9019,8 @@ impl StateStore {
             }
             let aggregate = self.effective_storage_policy().durable_replay_bytes;
             let retained = self.packed.index.retained_bytes();
-            if funding.compact && retained > aggregate {
+            if funding.compact && self.compaction_sources_pending.is_empty() && retained > aggregate
+            {
                 if self.reclaim_confirmed_prefix(retained - aggregate, None)? {
                     // Prefix retirement is its own bounded owner turn. Sample
                     // funding again before copying any replacement payload.
@@ -9036,6 +9047,10 @@ impl StateStore {
             if let Err(error) = &result
                 && self.reclaim_database_pages(error)?
             {
+                if batches.is_some() {
+                    self.compaction_pending = true;
+                    return Ok(());
+                }
                 continue;
             }
             return result;
@@ -13589,7 +13604,7 @@ mod tests {
         assert_eq!(reopened.effective_storage_policy().durable_replay_bytes, 0);
         assert!(reopened.effective_storage_policy().database_bytes > 384 * 1024 * 1024);
         assert!(matches!(
-            reopened.prepare_storage_work(0),
+            reopened.observe_storage_funding(0),
             Err(PersistenceError::FilesystemCapacity { .. })
         ));
         assert_eq!(
@@ -13632,7 +13647,10 @@ mod tests {
         hooks
             .filesystem_available_override_plus_one
             .store(30 * 1024 * 1024 + 1, Ordering::Release);
-        store.prepare_storage_work(0).unwrap();
+        assert!(
+            (0..=80).any(|_| store.prepare_replay_turn(1).unwrap()),
+            "a finite series of funded turns must converge"
+        );
         let after = super::directory_allocated_bytes(&store.replay_dir).unwrap();
         assert!(
             after < before,
@@ -13655,7 +13673,7 @@ mod tests {
             .filesystem_available_override_plus_one
             .store(1, Ordering::Release);
         assert!(matches!(
-            store.prepare_storage_work(1),
+            store.prepare_replay_turn(1),
             Err(PersistenceError::FilesystemCapacity { .. })
         ));
         assert_eq!(
@@ -13663,6 +13681,116 @@ mod tests {
                 .read(&store.connection)
                 .unwrap(),
             old
+        );
+    }
+
+    #[test]
+    fn external_pressure_replay_copy_yields_while_preserving_the_same_append() {
+        let temp = TempDir::new().unwrap();
+        let state_dir = temp.path().join("state");
+        let hooks = Arc::new(PersistenceTestHooks::default());
+        let (mut store, _) = StateStore::open(
+            &state_dir,
+            &AdmissionLimits::OPERATIONAL,
+            None,
+            Arc::clone(&hooks),
+        )
+        .unwrap();
+        let [original, neighbor] = insert_valid_replay_test_runs(&mut store);
+        let head = Arc::new(AtomicU64::new(0));
+        let saved = b"independent history";
+        let bytes = MAX_TRANSACTION_PAYLOAD_BYTES as u64;
+        let history = vec![b'a'; MAX_TRANSACTION_PAYLOAD_BYTES];
+        let groups = 40;
+        for index in 0..groups {
+            assert!(
+                store
+                    .append_batch_with_shutdown(
+                        &[(
+                            original,
+                            replay(vec![chunk(index * bytes, &history)]),
+                            Arc::clone(&head),
+                        )],
+                        None
+                    )
+                    .unwrap()
+            );
+        }
+        assert!(
+            store
+                .append_batch_with_shutdown(
+                    &[(
+                        neighbor,
+                        replay(vec![chunk(0, saved)]),
+                        Arc::new(AtomicU64::new(0)),
+                    )],
+                    None
+                )
+                .unwrap()
+        );
+        let initial_head = groups * bytes;
+        let before = directory_file_len(&store.replay_dir).unwrap();
+        let staged = [(
+            original,
+            replay(vec![chunk(initial_head, b"z")]),
+            Arc::clone(&head),
+        )];
+        // Control the available blocks observation. The copy, the SQLite
+        // coordinate changes and all acknowledgements are real.
+        hooks
+            .filesystem_available_override_plus_one
+            .store(30 * 1024 * 1024 + 1, Ordering::Release);
+        let first = store.append_batch_with_shutdown(&staged, None).unwrap();
+        let copied = hooks.compaction_storage_attempts.load(Ordering::Acquire);
+        assert!(
+            !first && copied <= 1,
+            "one foreground turn must yield before acknowledging fresh bytes, copies={copied}, committed={first}"
+        );
+        assert_eq!(head.load(Ordering::Acquire), initial_head);
+        assert_eq!(
+            ctxmux_client::replay_bytes(
+                &store
+                    .read_packed_page(neighbor, 0, saved.len() as u64)
+                    .unwrap()
+                    .chunks
+            ),
+            saved
+        );
+        // Try the exact original operation after each admitted turn.
+        for _ in 0..=groups * 2 {
+            if store.append_batch_with_shutdown(&staged, None).unwrap() {
+                break;
+            }
+        }
+        assert_eq!(head.load(Ordering::Acquire), initial_head + 1);
+        assert!(directory_file_len(&store.replay_dir).unwrap() < before);
+        let expected = store.replay_window(original).unwrap();
+        drop(store);
+        let (store, _) = StateStore::open(
+            &state_dir,
+            &AdmissionLimits::OPERATIONAL,
+            None,
+            Arc::new(PersistenceTestHooks::default()),
+        )
+        .unwrap();
+        assert_eq!(store.replay_window(original).unwrap(), expected);
+        assert_eq!(
+            ctxmux_client::replay_bytes(
+                &store
+                    .read_packed_page(original, initial_head - 1, initial_head + 1)
+                    .unwrap()
+                    .chunks
+            ),
+            b"az"
+        );
+        assert_eq!(
+            ctxmux_client::replay_bytes(
+                &store
+                    .read_packed_page(neighbor, 0, saved.len() as u64)
+                    .unwrap()
+                    .chunks
+            ),
+            saved
         );
     }
 

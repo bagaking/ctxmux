@@ -958,7 +958,9 @@ idle turns, including fragmented single generations and interrupted migrations.
 Each turn resamples funding, retires only a funded prefix when necessary, and
 copies at most the existing maintenance work unit. Valid mixed generations
 remain readable before compaction finishes; readiness does not depend on that
-optional work.
+optional work. If an append needs that space first, it keeps its original
+pending bytes and resumes after a funded retention or copy turn. Independent
+metadata operations and confirmed replay can progress between turns.
 
 Persistent Remove and admission-triggered exact replacement withdraw the Run,
 its creation key, and its retained replay binding in a single page-admitted
