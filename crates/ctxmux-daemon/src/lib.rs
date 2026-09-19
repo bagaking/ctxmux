@@ -14648,8 +14648,11 @@ mod tests {
         let pages: i64 = database
             .query_row("PRAGMA page_count", [], |row| row.get(0))
             .unwrap();
+        let page_bytes: i64 = database
+            .query_row("PRAGMA page_size", [], |row| row.get(0))
+            .unwrap();
         assert!(
-            u64::try_from(pages).unwrap() * 4096
+            u64::try_from(pages).unwrap() * u64::try_from(page_bytes).unwrap()
                 <= SQLITE_PAGE_CAPACITY_PUBLIC_RESOURCES
                     .database_bytes
                     .unwrap()
