@@ -6078,6 +6078,7 @@ impl Run {
             output.resize_revision = resize_revision;
             output.resume_reply_terminal(
                 id,
+                recovered.info.first_available_byte,
                 terminal.as_ref(),
                 reply_through,
                 &persistence,
@@ -7920,6 +7921,10 @@ impl OutputLog {
 
     fn from_replay(replay: OutputReplay, budget: RetentionBudget, source_gap: Option<u64>) -> Self {
         let retained_bytes = replay.chunks.iter().map(|chunk| chunk.data.len()).sum();
+        let source_gap = source_gap.or_else(|| {
+            (replay.truncated && replay.first_available_byte == 0)
+                .then_some(replay.latest_output_bytes)
+        });
         // Recovered bytes are live retained payload the moment they load, so
         // they count against the budget exactly as freshly pushed bytes do.
         budget.add(retained_bytes);
@@ -7928,10 +7933,7 @@ impl OutputLog {
             chunks: replay.chunks.into(),
             front_skip: 0,
             latest_output_bytes: replay.latest_output_bytes,
-            source_gap_after_byte: source_gap.or_else(|| {
-                (replay.truncated && replay.first_available_byte == 0)
-                    .then_some(replay.latest_output_bytes)
-            }),
+            source_gap_after_byte: source_gap,
             budget,
             terminal: None,
             retained_terminal: None,
@@ -7961,6 +7963,14 @@ impl OutputLog {
         output
     }
 
+    // A retained tail may be split between the durable store and hot replay.
+    // Neither can supply a missing source byte.
+    fn terminal_replay_floor(&self, durable_floor: u64) -> Option<u64> {
+        self.source_gap_after_byte
+            .is_none()
+            .then(|| self.first_available_byte().min(durable_floor))
+    }
+
     fn recover_terminal(
         mut self,
         id: RunId,
@@ -7971,11 +7981,11 @@ impl OutputLog {
     ) -> Self {
         // A saved screen can outlive the Run's durable source discontinuity.
         // Contiguous retained offsets cannot prove which PTY bytes were lost.
-        if self.terminal_absence != TerminalCheckpointUnavailableReason::SourceGap
+        if let Some(first) = self.terminal_replay_floor(durable_floor)
             && let Some(saved) = persistence.load_terminal_checkpoint(id)
         {
             let fence = saved.checkpoint.through_byte;
-            if fence < self.first_available_byte().min(durable_floor) {
+            if fence < first {
                 self.terminal_absence = TerminalCheckpointUnavailableReason::TailEvicted;
             } else if fence < self.first_available_byte() {
                 if let Some((pending, revision)) = derive_terminal(|| {
@@ -8021,11 +8031,15 @@ impl OutputLog {
     fn resume_reply_terminal(
         &mut self,
         id: RunId,
+        durable_floor: u64,
         terminal: Option<&HandoffTerminal>,
         reply_through: u64,
         persistence: &PersistentRun,
         confirmed_size: Option<TerminalSize>,
     ) {
+        let Some(first) = self.terminal_replay_floor(durable_floor) else {
+            return;
+        };
         self.terminal = derive_terminal(|| {
             if reply_through != self.latest_output_bytes
                 || terminal?.resize_revision != self.resize_revision
@@ -8035,9 +8049,9 @@ impl OutputLog {
             TerminalModel::resume(
                 terminal?,
                 confirmed_size?,
-                persistence.load_terminal_checkpoint(id).filter(|saved| {
-                    saved.valid_for(id, self.first_available_byte(), self.latest_output_bytes)
-                }),
+                persistence
+                    .load_terminal_checkpoint(id)
+                    .filter(|saved| saved.valid_for(id, first, self.latest_output_bytes)),
             )
         })
         .flatten();
