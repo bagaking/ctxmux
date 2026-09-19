@@ -103,6 +103,7 @@
         "crates/ctxmux-daemon/src/native_service.rs",
         "crates/ctxmux-daemon/src/published_output.rs",
         "crates/ctxmux-daemon/src/native_runtime.rs",
+        "crates/ctxmux-daemon/src/native_runtime/shutdown.rs",
         "crates/ctxmux-daemon/src/native_runtime/workers.rs",
         "crates/ctxmux-daemon/src/native_session.rs",
         "crates/ctxmux-daemon/src/native_spawn_env.rs",
@@ -110,6 +111,7 @@
         "crates/ctxmux-daemon/src/fd_budget.rs",
         "crates/ctxmux-daemon/src/retention.rs",
         "crates/ctxmux-daemon/src/terminal_checkpoint.rs",
+        "crates/ctxmux-daemon/src/terminal_recovery.rs",
         "crates/ctxmux-daemon/src/resources.rs",
         "crates/ctxmux-daemon/src/qualification_stats.rs",
         "crates/ctxmux-daemon/src/main.rs",
@@ -133,7 +135,15 @@
       "floor_class": "runtime",
       "paths": [
         "crates/ctxmux-daemon/src/persistence.rs",
+        "crates/ctxmux-daemon/src/persistence/conversion.rs",
+        "crates/ctxmux-daemon/src/persistence/packed_replay.rs",
         "crates/ctxmux-daemon/src/persistence/reclaim.rs",
+        "crates/ctxmux-daemon/src/persistence/replay_append.rs",
+        "crates/ctxmux-daemon/src/persistence/replay_compact.rs",
+        "crates/ctxmux-daemon/src/persistence/replay_coordinates.rs",
+        "crates/ctxmux-daemon/src/persistence/replay_groups.rs",
+        "crates/ctxmux-daemon/src/persistence/replay_index.rs",
+        "crates/ctxmux-daemon/src/persistence/replay_write.rs",
         "crates/ctxmux-sqlite-status/src/lib.rs"
       ]
     },
