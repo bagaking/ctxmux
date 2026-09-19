@@ -504,9 +504,12 @@ classes. `IntegrationUnavailableError` carries the unavailable detection,
 `IntegrationProvenanceError.reason` is `missing` or `wrong_source`, and
 `IntegrationMaterializationError.reason` is `missing_planner` or
 `invalid_plan`. None of these paths invokes the raw fork operation: the binding
-checks that the materialized Level B plan carries a complete executable
-`RunSpec` before forwarding it. The public daemon protocol remains the runtime
-authority and also rejects an invalid raw fork without creating a Run.
+validates a private data copy of the Level B plan before the daemon
+handshake. The copy must carry a complete executable `RunSpec`. The
+binding captures the parent Run ID at the start of each fork and observer.
+Attachment evidence retains the attached Run ID for both replay and live output
+even if callers edit their public snapshots. The daemon also rejects an
+invalid raw fork without creating a Run.
 
 ## Attach to a Run
 

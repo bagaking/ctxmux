@@ -225,6 +225,7 @@ export function registerIntegration<
       );
     },
     async forkLevelB(parent, config, options) {
+      const { id: parentId, ...parentFields } = parent;
       const detection = await detect(options?.detection);
       if (detection.status === "unavailable") {
         throw new IntegrationUnavailableError(integration.id, detection);
@@ -241,7 +242,7 @@ export function registerIntegration<
       if (integration.levelBForkProvenance === undefined) {
         throw new IntegrationProvenanceError(
           integration.id,
-          parent.id,
+          parentId,
           "missing",
         );
       }
@@ -249,7 +250,7 @@ export function registerIntegration<
       if (typeof provenance !== "object" || provenance === null) {
         throw new IntegrationProvenanceError(
           integration.id,
-          parent.id,
+          parentId,
           "missing",
         );
       }
@@ -257,75 +258,74 @@ export function registerIntegration<
       if (provenanceSource === undefined) {
         throw new IntegrationProvenanceError(
           integration.id,
-          parent.id,
+          parentId,
           "missing",
         );
       }
-      if (provenanceSource !== parent.id) {
+      if (provenanceSource !== parentId) {
         throw new IntegrationProvenanceError(
           integration.id,
-          parent.id,
+          parentId,
           "wrong_source",
         );
       }
-      const plan: unknown = integration.planLevelBFork(
-        parent,
+      const planned = integration.planLevelBFork(
+        { ...parentFields, id: parentId },
         config,
         detection,
       );
-      if (
-        typeof plan !== "object" ||
-        plan === null ||
-        !("type" in plan) ||
-        plan.type !== "level_b" ||
-        !("spec" in plan) ||
-        typeof plan.spec !== "object" ||
-        plan.spec === null
-      ) {
-        throw new IntegrationMaterializationError(
-          integration.id,
-          "invalid_plan",
-        );
-      }
+      let submittedPlan: LevelBForkPlan;
       try {
-        validateRunSpec(plan.spec, "$levelBForkPlan.spec");
+        // Take a private data snapshot before Hello. Structured cloning rejects
+        // own function fields and strips inherited serialization hooks.
+        const plan: unknown = structuredClone(planned);
+        if (
+          typeof plan !== "object" ||
+          plan === null ||
+          !("type" in plan) ||
+          plan.type !== "level_b" ||
+          !("spec" in plan)
+        ) {
+          throw new TypeError("expected a Level B plan");
+        }
+        submittedPlan = {
+          type: "level_b",
+          spec: validateRunSpec(plan.spec, "$levelBForkPlan.spec"),
+        };
       } catch {
         throw new IntegrationMaterializationError(
           integration.id,
           "invalid_plan",
         );
       }
-      return client.fork(
-        parent.id,
-        plan as LevelBForkPlan,
-        options?.operationKey,
-      );
+      return client.fork(parentId, submittedPlan, options?.operationKey);
     },
     createObserver(parent) {
+      const parentId = parent?.id;
       const observer = integration.createObserver();
       return {
         observe(event) {
-          if (parent !== undefined) {
+          if (parentId !== undefined) {
             const source = runEventSource(event);
             if (source === undefined) {
               throw new IntegrationProvenanceError(
                 integration.id,
-                parent.id,
+                parentId,
                 "missing",
               );
             }
-            if (source !== parent.id) {
+            if (source !== parentId) {
               throw new IntegrationProvenanceError(
                 integration.id,
-                parent.id,
+                parentId,
                 "wrong_source",
               );
             }
           }
           const observed = observer.observe(event);
-          if (parent !== undefined) {
+          if (parentId !== undefined) {
             for (const semanticEvent of observed) {
-              observedProvenance.set(semanticEvent, parent.id);
+              observedProvenance.set(semanticEvent, parentId);
             }
           }
           return observed;

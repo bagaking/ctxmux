@@ -154,6 +154,7 @@ export class Attachment {
   readonly #requestedAfterByte: number;
   #continuityLost = false;
   readonly #attachmentId = randomUUID();
+  readonly #runId: RunId;
   readonly #runtime: Pick<
     RuntimeIdentity,
     "runtimeId" | "daemonInstanceId"
@@ -187,6 +188,7 @@ export class Attachment {
       32,
     );
     this.snapshot = snapshot;
+    this.#runId = snapshot.run.id;
     // Headers and synthetic terminal seeds advertise a position; only original
     // decoded replay chunks prove Output receipt and API delivery. An empty
     // retained window must not manufacture a receipt at the owner's head.
@@ -203,7 +205,7 @@ export class Attachment {
             daemonInstanceId: runtime.daemonInstanceId,
           });
     for (const chunk of snapshot.replay.chunks) {
-      runEventSources.set(chunk, snapshot.run.id);
+      runEventSources.set(chunk, this.#runId);
     }
     void this.#receivePump();
   }
@@ -431,7 +433,7 @@ export class Attachment {
   }
 
   #offerEvent(event: RunEvent): boolean {
-    rememberRunEventSource(event, this.snapshot.run.id);
+    rememberRunEventSource(event, this.#runId);
     const terminal = event.type === "exited" || event.type === "interrupted";
     if (this.#terminalSeen) {
       this.#protocolViolation(
@@ -554,7 +556,7 @@ export class Attachment {
       this.#loseObservation(dropped);
       return;
     }
-    rememberRunEventSource(event, this.snapshot.run.id);
+    rememberRunEventSource(event, this.#runId);
     this.#queuedEnvelopeBytes += additional;
     this.#envelopeHighWaterBytes = Math.max(
       this.#envelopeHighWaterBytes,
@@ -611,7 +613,7 @@ export class Attachment {
       observation: {
         attachmentId: this.#attachmentId,
         runtime: this.#runtime,
-        runId: this.snapshot.run.id,
+        runId: this.#runId,
         origins,
         firstObservedAtUnixMs: prior?.firstObservedAtUnixMs ?? now,
         lastObservedAtUnixMs: now,
@@ -663,7 +665,7 @@ export class Attachment {
         recoveryAfterByte: this.#recoveryAfterByte,
       },
     };
-    rememberRunEventSource(delivered, this.snapshot.run.id);
+    rememberRunEventSource(delivered, this.#runId);
     return delivered;
   }
   #loseObservation(
@@ -671,7 +673,7 @@ export class Attachment {
     resource: "envelope_bytes" | "payload_bytes" = "envelope_bytes",
   ): void {
     this.#viewError ??= new CtxmuxAttachmentObservationUnavailableError(
-      this.snapshot.run.id,
+      this.#runId,
       resource,
       this.#viewResources,
       this.#queuedEventBytes,
