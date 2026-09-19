@@ -666,45 +666,30 @@ async fn attach(client: &Client, mut args: Vec<OsString>) -> Result<(), String> 
         let followed = follow_output(&attachment, &mut stdout, &mut carry, &mut recovery).await;
         return followed.and(carry.finish(&mut stdout).map_err(|error| error.to_string()));
     }
+    let mut input = TerminalInput::default();
     let followed = follow_terminal(
         &attachment,
         &snapshot.run,
         &mut stdout,
         &mut carry,
         &mut recovery,
+        &mut input,
     )
     .await;
-    let finished = carry.finish(&mut stdout);
+    // Freeze input before any fallible presentation or detach work. Even an
+    // error ending the view must report what happened to the caller's bytes.
+    let unsettled = input.close();
+    let finished = carry.finish(&mut stdout).map_err(|error| error.to_string());
+    if let Some(unsettled) = unsettled {
+        attachment.close();
+        let reported = unsettled.report(&mut io::stderr().lock());
+        return followed.map(|_| ()).and(finished).and(reported);
+    }
     let exit = followed?;
-    finished.map_err(|error| error.to_string())?;
+    finished?;
     match exit {
         TerminalExit::Detach => attachment.detach().await.map_err(|error| error.to_string()),
         TerminalExit::Ended => Ok(()),
-        TerminalExit::InputUnsettled {
-            may_have_been_sent,
-            not_sent_bytes,
-            rejected_bytes,
-            failure,
-        } => {
-            attachment.close();
-            let mut stderr = io::stderr().lock();
-            if may_have_been_sent {
-                writeln!(stderr,
-                    "ctxmux: closed view with an unconfirmed input result; do not replay it automatically")
-                    .map_err(|error| format!("failed to report unconfirmed input: {error}"))?;
-            }
-            if not_sent_bytes > 0 {
-                writeln!(stderr,
-                    "ctxmux: {not_sent_bytes} locally buffered input bytes were not sent (not_applied)")
-                    .map_err(|error| format!("failed to report unsent input: {error}"))?;
-            }
-            if rejected_bytes > 0 {
-                writeln!(stderr,
-                    "ctxmux: {rejected_bytes} input bytes were rejected locally after the input buffer filled (not_applied)")
-                    .map_err(|error| format!("failed to report rejected input: {error}"))?;
-            }
-            failure.map_or(Ok(()), Err)
-        }
     }
 }
 
@@ -718,12 +703,42 @@ struct OutputRecovery {
 enum TerminalExit {
     Detach,
     Ended,
-    InputUnsettled {
-        may_have_been_sent: bool,
-        not_sent_bytes: usize,
-        rejected_bytes: u64,
-        failure: Option<String>,
-    },
+}
+
+#[derive(Default)]
+struct TerminalInput<'a> {
+    queue: Arc<TerminalInputQueue>,
+    pending: Option<PendingTerminalInput<'a>>,
+}
+
+struct UnsettledInput {
+    may_have_been_sent: bool,
+    not_sent_bytes: usize,
+    rejected_bytes: u64,
+}
+
+impl UnsettledInput {
+    fn report(self, stderr: &mut impl Write) -> Result<(), String> {
+        if self.may_have_been_sent {
+            writeln!(stderr,
+                "ctxmux: closed view with an unconfirmed input result; do not replay it automatically")
+                .map_err(|error| format!("failed to report unconfirmed input: {error}"))?;
+        }
+        if self.not_sent_bytes > 0 {
+            writeln!(
+                stderr,
+                "ctxmux: {} locally buffered input bytes were not sent (not_applied)",
+                self.not_sent_bytes
+            )
+            .map_err(|error| format!("failed to report unsent input: {error}"))?;
+        }
+        if self.rejected_bytes > 0 {
+            writeln!(stderr,
+                "ctxmux: {} input bytes were rejected locally after the input buffer filled (not_applied)", self.rejected_bytes)
+                .map_err(|error| format!("failed to report rejected input: {error}"))?;
+        }
+        Ok(())
+    }
 }
 
 type PendingInput<'a> = Pin<Box<dyn Future<Output = Result<(), ClientError>> + 'a>>;
@@ -734,42 +749,35 @@ struct PendingTerminalInput<'a> {
     attempted: bool,
 }
 
-fn finish_terminal_input(
-    pending: Option<&PendingTerminalInput<'_>>,
-    input_queue: &TerminalInputQueue,
-    empty: TerminalExit,
-) -> TerminalExit {
-    let (queued, rejected_bytes) = input_queue.close();
-    let may_have_been_sent = pending.is_some_and(|input| input.attempted);
-    let not_sent_bytes = queued
-        + pending
-            .filter(|input| !input.attempted)
-            .map_or(0, |input| input.bytes);
-    if may_have_been_sent || not_sent_bytes > 0 || rejected_bytes > 0 {
-        TerminalExit::InputUnsettled {
+impl TerminalInput<'_> {
+    fn close(self) -> Option<UnsettledInput> {
+        let (queued, rejected_bytes) = self.queue.close();
+        let may_have_been_sent = self.pending.as_ref().is_some_and(|input| input.attempted);
+        let not_sent_bytes = queued
+            + self
+                .pending
+                .filter(|input| !input.attempted)
+                .map_or(0, |input| input.bytes);
+        (may_have_been_sent || not_sent_bytes > 0 || rejected_bytes > 0).then_some(UnsettledInput {
             may_have_been_sent,
             not_sent_bytes,
             rejected_bytes,
-            failure: None,
-        }
-    } else {
-        empty
+        })
     }
 }
 
-async fn follow_terminal(
-    attachment: &ctxmux_client::Attachment,
+async fn follow_terminal<'a>(
+    attachment: &'a ctxmux_client::Attachment,
     run: &RunInfo,
     stdout: &mut io::StdoutLock<'_>,
     carry: &mut PendingCarry,
     recovery: &mut OutputRecovery,
+    input: &mut TerminalInput<'a>,
 ) -> Result<TerminalExit, String> {
     let input_enabled = run.capabilities.input;
     let mut applied_size = apply_initial_terminal_size(attachment, run).await?;
-    let input_queue = Arc::new(TerminalInputQueue::default());
-    let reader_queue = input_enabled.then(|| Arc::clone(&input_queue));
+    let reader_queue = input_enabled.then(|| Arc::clone(&input.queue));
     let (terminal_tx, mut terminal_rx) = oneshot::channel();
-    let mut pending_input: Option<PendingTerminalInput<'_>> = None;
     let mut saturation_reported = false;
     thread::Builder::new()
         .name("ctxmux-terminal-input".to_owned())
@@ -784,18 +792,14 @@ async fn follow_terminal(
         tokio::select! {
             event = attachment.next_event() => {
                 let Some(event) = event.map_err(|error| error.to_string())? else {
-                    return Ok(finish_terminal_input(
-                        pending_input.as_ref(), &input_queue, TerminalExit::Ended,
-                    ));
+                    return Ok(TerminalExit::Ended);
                 };
                 if !write_event(event, stdout, carry, recovery)? {
-                    return Ok(finish_terminal_input(
-                        pending_input.as_ref(), &input_queue, TerminalExit::Ended,
-                    ));
+                    return Ok(TerminalExit::Ended);
                 }
             }
             settled = async {
-                match &mut pending_input {
+                match &mut input.pending {
                     Some(input) => {
                         input.attempted = true;
                         input.future.as_mut().await
@@ -803,28 +807,22 @@ async fn follow_terminal(
                     None => std::future::pending().await,
                 }
             } => {
-                pending_input = None;
                 if let Err(error) = settled {
-                    let (not_sent_bytes, rejected_bytes) = input_queue.close();
-                    return Ok(TerminalExit::InputUnsettled {
-                        may_have_been_sent: error.control_disposition()
-                            != Some(CommandDisposition::NotApplied),
-                        not_sent_bytes,
-                        rejected_bytes,
-                        failure: Some(error.to_string()),
-                    });
+                    if error.control_disposition() == Some(CommandDisposition::NotApplied) {
+                        input.pending = None;
+                    }
+                    return Err(error.to_string());
                 }
+                input.pending = None;
             }
             terminal = &mut terminal_rx => {
                 if let Ok(TerminalInputEnd::Error(error)) = terminal {
                     return Err(error);
                 }
-                return Ok(finish_terminal_input(
-                    pending_input.as_ref(), &input_queue, TerminalExit::Detach,
-                ));
+                return Ok(TerminalExit::Detach);
             }
-            data = input_queue.next(), if input_enabled && pending_input.is_none() => {
-                pending_input = Some(PendingTerminalInput {
+            data = input.queue.next(), if input_enabled && input.pending.is_none() => {
+                input.pending = Some(PendingTerminalInput {
                     bytes: data.len(),
                     attempted: false,
                     future: Box::pin(async move {
@@ -832,7 +830,7 @@ async fn follow_terminal(
                     }),
                 });
             }
-            () = input_queue.saturated.notified(), if !saturation_reported => {
+            () = input.queue.saturated.notified(), if !saturation_reported => {
                 saturation_reported = true;
                 let _ = writeln!(io::stderr().lock(),
                     "ctxmux: local input buffer filled. Further input is rejected in this view. Press Ctrl-b d to detach.");
@@ -996,6 +994,9 @@ struct TerminalInputQueue {
 #[derive(Default)]
 struct TerminalInputBuffer {
     bytes: VecDeque<u8>,
+    // The single stdin reader can hold one routed block while it waits for
+    // credit. Closing the queue must account for it before waking that reader.
+    waiting_bytes: usize,
     rejected_bytes: u64,
     closed: bool,
 }
@@ -1004,6 +1005,7 @@ impl TerminalInputQueue {
     fn enqueue(&self, bytes: &[u8], wait_for_room: bool) -> bool {
         let mut state = self.state.lock().expect("terminal input buffer");
         if wait_for_room {
+            state.waiting_bytes = bytes.len();
             (state, _) = self
                 .room
                 .wait_timeout_while(state, TERMINAL_INPUT_ROOM_WAIT, |state| {
@@ -1012,6 +1014,7 @@ impl TerminalInputQueue {
                         && TERMINAL_INPUT_BUFFER_BYTES - state.bytes.len() < bytes.len()
                 })
                 .expect("terminal input buffer");
+            state.waiting_bytes = 0;
         }
         if state.closed {
             return false;
@@ -1057,7 +1060,7 @@ impl TerminalInputQueue {
     fn close(&self) -> (usize, u64) {
         let mut state = self.state.lock().expect("terminal input buffer");
         state.closed = true;
-        let unsent = state.bytes.len();
+        let unsent = state.bytes.len() + std::mem::take(&mut state.waiting_bytes);
         state.bytes.clear();
         let rejected = state.rejected_bytes;
         drop(state);
@@ -1303,6 +1306,30 @@ fn format_current_size(size: Option<TerminalSize>) -> String {
 #[cfg(test)]
 mod tests {
     use ctxmux_protocol::{RunEvent, TerminalSize};
+
+    #[test]
+    fn closing_input_counts_the_routed_read_waiting_for_room_exactly_once() {
+        let input = super::TerminalInput::default();
+        let queued = super::TERMINAL_INPUT_BUFFER_BYTES;
+        let waiting = b"already read";
+        assert!(input.queue.enqueue(&vec![b'a'; queued], false));
+        let queue = input.queue.clone();
+        let reader = std::thread::spawn(move || queue.enqueue(waiting, true));
+        // Observe the actual wait under the queue lock rather than assuming
+        // that writing to a PTY is evidence that the CLI has read its bytes.
+        while input.queue.state.lock().unwrap().waiting_bytes == 0 {
+            assert!(!reader.is_finished(), "reader never waited for room");
+            std::thread::yield_now();
+        }
+        let report = input.close().expect("unsent terminal input");
+        assert!(
+            !reader.join().unwrap(),
+            "the read cannot enter a closed queue"
+        );
+        assert!(!report.may_have_been_sent);
+        assert_eq!(report.not_sent_bytes, queued + waiting.len());
+        assert_eq!(report.rejected_bytes, 0);
+    }
 
     #[tokio::test]
     async fn terminal_input_rejects_a_suffix_even_after_buffer_space_returns() {
