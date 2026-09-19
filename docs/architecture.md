@@ -691,9 +691,17 @@ The important guarantees are behavioral, not implied by lock types.
   control owners and drains already-started creation threads within one shared
   deadline. Fencing closes launch admission and wakes queued unbound waiters;
   matching retained-key lookups remain resolvable. After creation flights
-  drain, shutdown also waits for transferred unpublished-child cleanup and
-  reports every exact-key fence owner and cleanup-owned failure reason without
-  echoing the caller-owned key. A
+  drain, shutdown also waits for transferred unpublished-child cleanup.
+  For an original Native creation that shutdown observes while its durable
+  publication is still private, success requires the original child to be reaped, its
+  Native entry and cleanup ownership to retire, and its terminal state and
+  final bytes to receive the original writer's commit confirmation. This
+  uses the same deadline. The Registry publication boundary controls new
+  cleanup requests. An already public child stays under ordinary Native
+  ownership. If that child has been reaped while its original publication
+  worker is still active, shutdown waits for its outstanding terminal
+  confirmation. Failure names the original Run and its remaining ownership
+  without echoing the caller-owned key. A
   creation thread has no hard-cancellation mechanism: if it exceeds the
   shutdown deadline, shutdown reports failure but cannot reap that detached
   thread independently. This does not turn shutdown into a general native
