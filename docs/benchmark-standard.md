@@ -163,6 +163,16 @@ findings do not add release gates by default. An existing required gate still
 controls qualification. A miss or missing evidence leaves that candidate
 unqualified regardless of the finding's severity.
 
+A deadline miss shared by the candidate and matched controls warrants checking
+the measurement path before assigning a product defect. Record the scheduled
+fault time, actual injection, healthy Run response, and recovery verification
+on the same monotonic clock. If the shared test driver delays observation,
+qualify the repair on the selected artifact with independent observation.
+Preserve the workload, deadline, fault conditions, and identity and byte
+checks. Keep the original result and the new result with their artifact and
+harness identities. Prior candidates' passes are evidence for the test design
+and baseline only.
+
 ### Frozen benchmark builds
 
 Use a semantic prerelease identifier for each frozen benchmark build. It
