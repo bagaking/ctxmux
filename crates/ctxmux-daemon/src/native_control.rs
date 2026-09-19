@@ -763,6 +763,20 @@ pub(crate) struct HandoffTerminalReplies {
     pub(crate) receipts: Vec<ctxmux_protocol::TerminalReplyReceipt>,
 }
 
+pub(crate) enum ClosedInput {
+    Ledger(NativeControlOwner),
+    Coverage { after: u64, through: u64 },
+}
+
+impl ClosedInput {
+    pub(crate) fn snapshot(&self) -> Result<HandoffInputState, String> {
+        match self {
+            Self::Ledger(input) => input.handoff_input_state(),
+            Self::Coverage { after, through } => Ok(HandoffInputState::coverage(*after, *through)),
+        }
+    }
+}
+
 impl HandoffTerminalReplies {
     fn validate(&self, max_entries: usize, applied_input_bytes: u64) -> Result<(), String> {
         use ctxmux_protocol::TerminalReplyOutcome;
@@ -855,6 +869,13 @@ fn validate_handoff_unknown_prefix(
 }
 
 impl HandoffInputState {
+    pub(crate) fn coverage(after: u64, through: u64) -> Self {
+        let mut state = Self::empty();
+        state.terminal_replies.covers_after_output_byte = after;
+        state.terminal_replies.through_output_byte = through;
+        state
+    }
+
     pub(crate) fn empty() -> Self {
         Self {
             applied_input_bytes: 0,
@@ -2273,13 +2294,27 @@ impl NativeControlOwner {
         self.inner.lock_state().applied_input_bytes
     }
 
-    pub(crate) fn has_closed_input_facts(&self) -> bool {
-        let state = self.inner.lock_state();
-        state.applied_input_bytes != 0
+    /// Keep classification progress even if no reply has entered the FIFO.
+    /// Only Runs with actual ledger entries or failures need a control owner.
+    pub(crate) fn archive_input(&self) -> ClosedInput {
+        let mut state = self.inner.lock_state();
+        if state.applied_input_bytes != 0
             || !state.input_operations.is_empty()
+            || !state.terminal_reply_receipts.is_empty()
             || state.input_failure.is_some()
             || state.owner_failure.is_some()
             || self.inner.owner_failure.get().is_some()
+        {
+            // Neither queue will grow again. Release the former live backlog.
+            state.input_queue.shrink_to_fit();
+            state.child_commands.shrink_to_fit();
+            ClosedInput::Ledger(self.clone())
+        } else {
+            ClosedInput::Coverage {
+                after: state.terminal_reply_covers_after,
+                through: state.terminal_reply_through,
+            }
+        }
     }
 
     /// Snapshot the complete bounded recoverable-Input contract after the

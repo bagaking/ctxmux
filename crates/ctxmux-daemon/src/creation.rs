@@ -22,7 +22,7 @@ use super::{
     control_not_applied, control_unknown, read_lock, write_lock,
 };
 use crate::ResourceLimits;
-use crate::native_control::ControlResult;
+use crate::native_control::{ClosedInput, ControlResult, HandoffInputState, NativeControlOwner};
 use crate::qualification_stats::{Gauge as QualificationGauge, QualificationStats};
 
 const CREATION_STRIPES: usize = 64;
@@ -1624,8 +1624,7 @@ pub(crate) const fn registry_owner_bytes() -> usize {
 #[derive(Default)]
 struct ClosedRunReceipts {
     resize_revision: u64,
-    had_input_owner: bool,
-    input: Option<crate::native_control::NativeControlOwner>,
+    input: Option<ClosedInput>,
     service: Option<crate::native_service::NativeService>,
     stop: Option<Box<StopOperationRecord>>,
 }
@@ -2004,7 +2003,7 @@ impl RunRegistry {
     pub(crate) fn recovered_with_handoff_and_stats(
         runs: Vec<(CreateOperationKey, Arc<Run>, Arc<AtomicU64>)>,
         stop_operations: Vec<HandoffStopOperation>,
-        closed_inputs: HashMap<RunId, (crate::native_control::HandoffInputState, u64)>,
+        closed_inputs: HashMap<RunId, (HandoffInputState, u64)>,
         qualification_stats: QualificationStats,
         resources: ResourceLimits,
         input_drains: &crate::native_control::InputDrainGate,
@@ -2015,27 +2014,27 @@ impl RunRegistry {
             let mut state = write_lock(&registry.state);
             state.control_budget = input_drains.control_budget();
             for (id, (input_state, resize_revision)) in closed_inputs {
-                let input = (input_state != crate::native_control::HandoffInputState::empty())
-                    .then(|| {
-                        crate::native_control::NativeControlOwner::closed_with_input_state(
-                            id,
-                            input_state,
-                            input_drains.clone(),
-                            owner_wake.clone(),
-                        )
-                    });
                 let service = crate::native_service::NativeService::new(true);
-                if let Some(input) = &input {
-                    input.bind_service(service.clone());
-                } else {
+                let after = input_state.terminal_replies.covers_after_output_byte;
+                let through = input_state.terminal_replies.through_output_byte;
+                let input = if input_state == HandoffInputState::coverage(after, through) {
                     service.confirm_empty_closed_input();
-                }
+                    ClosedInput::Coverage { after, through }
+                } else {
+                    let owner = NativeControlOwner::closed_with_input_state(
+                        id,
+                        input_state,
+                        input_drains.clone(),
+                        owner_wake.clone(),
+                    );
+                    owner.bind_service(service.clone());
+                    ClosedInput::Ledger(owner)
+                };
                 state.closed.insert(
                     id,
                     ClosedRunReceipts {
                         resize_revision,
-                        had_input_owner: true,
-                        input,
+                        input: Some(input),
                         service: Some(service),
                         stop: None,
                     },
@@ -2734,13 +2733,9 @@ impl RunRegistry {
         state
             .closed
             .iter()
-            .filter(|(_, entry)| entry.had_input_owner)
-            .map(|(id, entry)| {
-                let input_state = if let Some(input) = &entry.input {
-                    input.handoff_input_state()?
-                } else {
-                    crate::native_control::HandoffInputState::empty()
-                };
+            .filter_map(|(id, entry)| Some((id, entry, entry.input.as_ref()?)))
+            .map(|(id, entry, input)| {
+                let input_state = input.snapshot()?;
                 Ok(crate::handoff::HandoffClosedInput {
                     run_id: *id,
                     resize_revision: entry.resize_revision,
@@ -2755,18 +2750,20 @@ impl RunRegistry {
         id: RunId,
         input_drains: &crate::native_control::InputDrainGate,
         owner_wake: &crate::native_runtime::OwnerWake,
-    ) -> Option<crate::native_control::NativeControlOwner> {
+    ) -> Option<NativeControlOwner> {
         let state = read_lock(&self.state);
         let entry = state.closed.get(&id)?;
-        entry.input.clone().or_else(|| {
-            entry.had_input_owner.then(|| {
-                crate::native_control::NativeControlOwner::closed_with_input_state(
+        let input = entry.input.as_ref()?;
+        Some(match input {
+            ClosedInput::Ledger(owner) => owner.clone(),
+            ClosedInput::Coverage { after, through } => {
+                NativeControlOwner::closed_with_input_state(
                     id,
-                    crate::native_control::HandoffInputState::empty(),
+                    HandoffInputState::coverage(*after, *through),
                     input_drains.clone(),
                     owner_wake.clone(),
                 )
-            })
+            }
         })
     }
 
@@ -3172,7 +3169,7 @@ impl RunRegistry {
             state
                 .closed
                 .values()
-                .filter(|entry| entry.input.is_some())
+                .filter(|entry| matches!(entry.input, Some(ClosedInput::Ledger(_))))
                 .count(),
         )
     }
@@ -3367,14 +3364,12 @@ fn discard_idle_archive(state: &mut RegistryState, id: RunId) -> Option<Registry
     }
     let resize_revision = entry.run.handoff_resize_revision().ok()?;
     let _detached = entry.run.detach_collection_resources().ok()?;
-    let (had_input_owner, input) = match &entry.run.incarnation_control {
-        Some(RunControl::Native(input)) => {
-            (true, input.has_closed_input_facts().then(|| input.clone()))
-        }
-        _ => (false, None),
+    let input = match &entry.run.incarnation_control {
+        Some(RunControl::Native(input)) => Some(input.archive_input()),
+        _ => None,
     };
     let stop = entry.stop_operation.take().map(Box::new);
-    if had_input_owner || stop.is_some() {
+    if input.is_some() || stop.is_some() {
         let service = entry.run.native_service.clone();
         if let Some(service) = &service {
             service.release_binding();
@@ -3383,7 +3378,6 @@ fn discard_idle_archive(state: &mut RegistryState, id: RunId) -> Option<Registry
             id,
             ClosedRunReceipts {
                 resize_revision,
-                had_input_owner,
                 input,
                 service,
                 stop,
