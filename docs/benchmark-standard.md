@@ -98,12 +98,13 @@ Runtime using the full ordered cleanup workload and cold recovery.
 ## Routine comparison report
 
 Lead each benchmark progress report with the result and link the full
-comparison view by default. A short summary travels with that view. Order
-measurement columns as tmux, the last public integration, the frozen benchmark
-builds, and the current candidate. The formal comparison also identifies the
-last stable build and the last iteration. Use one column with both role labels
-when an artifact serves both roles. Identify the exact artifact and the
-workload, fault, retention policy and environment for each scenario.
+comparison view by default. A short summary travels with that view. In the
+full release matrix, order measurement columns as tmux, the last public
+integration, the last stable build, each frozen benchmark build in version
+order, the last iteration, and the current candidate. Use one column with
+both role labels when an artifact serves both roles. Identify the exact
+artifact and the workload, fault, retention policy and environment for each
+scenario.
 
 Give every row its metric and unit. Say whether higher or lower is better,
 the outcome must pass, the value must match an expectation, or the row is
