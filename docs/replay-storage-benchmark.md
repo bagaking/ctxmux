@@ -78,6 +78,13 @@ working generations and cache accounting rather than treating these as free.
 Do not infer fsync counts from file size or process write bytes. Instrument the
 owner or use qualified syscall evidence, and report observer overhead.
 
+For sparse writes, retain the original output schedule and report commit
+counts, physical bytes per commit, physical bytes over the window, and
+accepted-to-committed delay. With small commits, the filesystem can charge a
+full block for a few bytes. Keep the sustained-write ratio and the measured
+sparse cost visible in their respective workloads, including any failing
+historical comparisons.
+
 For stores with detached replay owners, report pending reclamation as its own
 owner count, extent count, and indexed payload bytes. Compare retained extents
 with retained Run counters. Inspect the physical references of both groups.
