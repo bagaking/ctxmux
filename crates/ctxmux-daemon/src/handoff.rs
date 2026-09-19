@@ -32,24 +32,13 @@ use ctxmux_protocol::{DaemonInstanceId, RunId};
 
 use crate::{ResourceLimits, creation::HandoffStopOperation, native_control::HandoffInputState};
 
-/// The manifest's **structural** contract, and nothing else.
+/// The incoming daemon's takeover contract for live Runs and their durable store.
 ///
-/// Bump this when — and only when — a serialized field is added, removed,
-/// renamed, or retyped, so that a manifest written by the running daemon can no
-/// longer be read by the incoming image. Do **not** bump it for a byte budget, a
-/// shedding policy, or any other behaviour that leaves the JSON shape alone.
-///
-/// The distinction is load-bearing because [`read_manifest`] compares this for
-/// exact equality on the far side of an `execve` that cannot be undone. A bump
-/// is therefore not a label: the outgoing image must refuse an incompatible
-/// target before extracting any owner. History shows the two kinds of change were being
-/// conflated — v1→v2 and v2→v3 each added a required field (real breaks), while
-/// v3→v4 changed only byte budgets and moved no field at all, spending a fatal
-/// bump on an upgrade that would have been safe. `the_schema_string_is_pinned_to_the_manifest_shape`
-/// is the lock: it moves with the shape, so it fails on the first kind of change
-/// and stays quiet through the second. Durable format changes also require a
-/// distinct token so the outgoing image fences them before ownership extraction.
-pub const HANDOFF_SCHEMA: &str = "ctxmux.daemon-handoff.v18";
+/// Change this when a target cannot read the current manifest or persistent
+/// format. Resource policy values do not change that compatibility.
+/// The outgoing daemon verifies this token before extracting any owner;
+/// the incoming daemon verifies it again when it reads the manifest.
+pub const HANDOFF_SCHEMA: &str = "ctxmux.daemon-handoff.v19";
 
 /// How this binary declares its handoff schema in `--version` output.
 ///
@@ -667,19 +656,11 @@ mod tests {
         clippy::too_many_lines,
         reason = "one exact schema-shape oracle lists every field; splitting the list obscures drift review"
     )]
-    fn the_schema_string_is_pinned_to_the_manifest_shape() {
-        assert_eq!(HANDOFF_SCHEMA, "ctxmux.daemon-handoff.v18");
-        // The manifest shape is pinned independently of the durable owner format.
-        //
-        // This fixture is every field name the manifest serializes. Adding,
-        // removing, renaming, or retyping one moves the shape, so the manifest
-        // this image writes stops being readable by an image built before the
-        // change — and reaching that discovery costs every live Run, because it
-        // is only reachable past an execve that cannot be undone. The test fails
-        // on exactly that kind of change and stays silent through budget or
-        // policy edits, which is the distinction v3→v4 spent a fatal bump on.
-        //
-        // If this fails: bump HANDOFF_SCHEMA and update the fixture together.
+    fn takeover_contract_pins_the_token_and_manifest_shape() {
+        assert_eq!(HANDOFF_SCHEMA, "ctxmux.daemon-handoff.v19");
+        // Pin the serialized shape separately from the durable format that the
+        // same token also protects. An incompatible change is fenced by the
+        // outgoing daemon before extraction and checked again by the reader.
         let manifest = HandoffManifest::new_with_stop_operations(
             DaemonInstanceId::new().to_string(),
             100,

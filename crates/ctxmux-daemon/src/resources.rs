@@ -8,10 +8,10 @@
 // Historical aggregate byte defaults; operator policy documented in ADR 019.
 const DEFAULT_HOT_REPLAY_BYTES: usize = 1024 * 1024 * 1024;
 
-// SQLite file-format constants: 4096-byte pages in this store, 32-byte WAL
+// SQLite file-format constants: 512-byte pages in this store, 32-byte WAL
 // header and 24-byte frame header. wal.c uses 32 KiB index blocks, with 4062
 // frame slots in the first and 4096 thereafter (136-byte index header).
-pub(crate) const SQLITE_PAGE_BYTES: u64 = 4096;
+pub(crate) const SQLITE_PAGE_BYTES: u64 = 512;
 pub(crate) const WAL_HEADER_BYTES: u64 = 32;
 pub(crate) const WAL_FRAME_BYTES: u64 = SQLITE_PAGE_BYTES + 24;
 const SHM_BLOCK_BYTES: u64 = 32768;

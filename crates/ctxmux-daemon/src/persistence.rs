@@ -41,7 +41,7 @@ mod replay_groups;
 mod replay_index;
 mod replay_write;
 
-const SCHEMA_VERSION: i64 = 11;
+const SCHEMA_VERSION: i64 = 12;
 const DELETE_EXACT_TERMINAL_RUN: &str =
     "DELETE FROM runs WHERE id=?1 AND creation_key=?2 COLLATE BINARY
      AND metadata_bytes=?3 AND state_kind!='running'
@@ -10850,7 +10850,8 @@ fn controlled_capacity_funding(
             // A 4096-byte record can need both a leaf and an overflow page.
             // Finish with a sub-page record so FULL is observed at the actual
             // fixed page ceiling, rather than one unusable page short of it.
-            for payload_bytes in [4096, 1024] {
+            let sub_page_payload = i64::try_from(SQLITE_PAGE_BYTES / 2).unwrap();
+            for payload_bytes in [4096, sub_page_payload] {
                 loop {
                     match store.connection.execute(
                         "INSERT INTO capacity_test_ballast(payload) VALUES(zeroblob(?1))",
@@ -11278,14 +11279,14 @@ mod tests {
 
     #[test]
     fn default_policy_budgets_have_consistent_format_arithmetic() {
-        assert_eq!(SQLITE_PAGE_BYTES, 4 * 1024);
+        assert_eq!(SQLITE_PAGE_BYTES, 512);
         assert_eq!(PER_RUN_REPLAY_BYTES, 4 * 1024 * 1024);
         assert_eq!(GLOBAL_REPLAY_BYTES, 256 * 1024 * 1024);
         assert_eq!(METADATA_BYTES, 64 * 1024 * 1024);
         assert_eq!(PERSISTENCE_QUEUE_CAPACITY, 16);
         assert_eq!(DATABASE_MAX_BYTES, 384 * 1024 * 1024);
         assert_eq!(WAL_MAX_BYTES, 16 * 1024 * 1024);
-        assert_eq!(SHM_MAX_BYTES, 64 * 1024);
+        assert_eq!(SHM_MAX_BYTES, 256 * 1024);
         const {
             assert!(
                 DATABASE_MAX_BYTES + WAL_MAX_BYTES + SHM_MAX_BYTES + GLOBAL_REPLAY_BYTES
