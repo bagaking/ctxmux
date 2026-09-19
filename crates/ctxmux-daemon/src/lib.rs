@@ -3564,8 +3564,8 @@ impl RunManager {
     ) {
         for (&id, original) in &mut *originals {
             let Some(run) = original.run.upgrade() else {
-                // A published original can leave only after exact durable
-                // removal proves its terminal row.
+                // A published original leaves after its durable terminal
+                // outcome and quiescence are confirmed.
                 original.cleanup_pending = false;
                 original.terminal_pending = false;
                 continue;
@@ -5710,6 +5710,12 @@ impl Run {
             matches!(&recovered.info.backend, RunBackend::Native)
                 .then(|| native_service::NativeService::new(true))
         });
+        let durable_terminal = if recovered.info.state.is_running() {
+            OnceLock::new()
+        } else {
+            // Recovery read the terminal outcome from the committed store.
+            OnceLock::from(Ok(()))
+        };
         let run = Arc::new(Self {
             id: recovered.info.id,
             spec: recovered.info.spec,
@@ -5747,7 +5753,7 @@ impl Run {
             qualification_stats,
             terminal_publications,
             terminal_ordinal,
-            durable_terminal: OnceLock::new(),
+            durable_terminal,
             live_permit: Mutex::new(None),
             terminal_visible: Notify::new(),
             events: LiveEventOwner::with_budget(retention_budget.event_budget()),
@@ -6710,8 +6716,7 @@ impl Run {
     }
 
     fn durable_terminal_confirmed(&self) -> bool {
-        self.durable_output()
-            .is_some_and(persistence::OutputBinding::terminal_committed)
+        matches!(self.durable_terminal.get(), Some(Ok(())))
     }
 
     fn collection_ordinal(&self) -> Option<TerminalOrdinal> {

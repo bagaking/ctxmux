@@ -1498,7 +1498,6 @@ impl Drop for PersistenceInner {
 pub(crate) struct PersistentRun {
     persistence: Persistence,
     archived: bool,
-    terminal_committed: Arc<AtomicBool>,
     durable_head: Arc<AtomicU64>,
     metadata_bytes: Arc<AtomicU64>,
     /// The highest byte this Run has successfully handed to the actor — the
@@ -1525,14 +1524,9 @@ pub(crate) struct OutputBinding {
     persistence: Persistence,
     committed: Arc<AtomicU64>,
     offered: Arc<AtomicU64>,
-    terminal_committed: Arc<AtomicBool>,
 }
 
 impl OutputBinding {
-    pub(crate) fn terminal_committed(&self) -> bool {
-        self.terminal_committed.load(Ordering::Acquire)
-    }
-
     pub(crate) fn committed(&self) -> u64 {
         self.committed.load(Ordering::Acquire)
     }
@@ -1576,7 +1570,6 @@ impl PersistentRun {
             persistence: self.persistence.clone(),
             committed: Arc::clone(&self.durable_head),
             offered: Arc::clone(&self.offered_head),
-            terminal_committed: Arc::clone(&self.terminal_committed),
         }
     }
 
@@ -1999,9 +1992,7 @@ impl PersistentRun {
         }
         reply_rx
             .recv()
-            .unwrap_or(Err(PersistenceError::ActorStopped))?;
-        self.terminal_committed.store(true, Ordering::Release);
-        Ok(())
+            .unwrap_or(Err(PersistenceError::ActorStopped))
     }
 }
 
@@ -2528,7 +2519,6 @@ impl Persistence {
                 durable: Some(PersistentRun {
                     persistence: self.clone(),
                     archived: false,
-                    terminal_committed: Arc::new(AtomicBool::new(false)),
                     durable_head: Arc::new(AtomicU64::new(0)),
                     metadata_bytes: Arc::new(AtomicU64::new(metadata_bytes)),
                     // A fresh Run starts at byte 0 with an empty log, so its
@@ -2897,9 +2887,6 @@ impl Persistence {
             .durable_output_bytes
             .unwrap_or(recovered.info.latest_output_bytes);
         let mut binding = self.recovered_run(head, recovered.metadata_bytes);
-        binding
-            .terminal_committed
-            .store(!recovered.info.state.is_running(), Ordering::Relaxed);
         if let Some(output) =
             mutex_lock(&self.inner.recovered_output_heads).remove(&recovered.info.id)
         {
@@ -2920,7 +2907,6 @@ impl Persistence {
         PersistentRun {
             persistence: self.clone(),
             archived: false,
-            terminal_committed: Arc::new(AtomicBool::new(true)),
             durable_head: Arc::new(AtomicU64::new(durable_head)),
             metadata_bytes: Arc::new(AtomicU64::new(metadata_bytes)),
             // A recovered Run has offered the actor nothing, so its watermark
