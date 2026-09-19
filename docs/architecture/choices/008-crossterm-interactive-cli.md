@@ -16,12 +16,21 @@ declared source and restore geometry. Otherwise it opens a raw view with an
 explicit warning that prior terminal state is unverified. The CLI enables raw
 mode with a drop guard, reads input on one blocking thread, observes `SIGWINCH`,
 and selects between input, resize, and live Run events. `Ctrl-b d` detaches.
-Other `Ctrl-b` combinations are forwarded byte-for-byte. Live output after the
+Other `Ctrl-b` combinations count as ordinary input. Live output after the
 initial paint remains raw passthrough.
 
 Attach writes original bytes when stdout is piped or redirected. With a
 terminal on stdout it presents retained terminal state, even for an exited
 Run. Raw input mode requires terminal stdin, terminal stdout, and a live Run.
+
+The CLI keeps one request in flight. Its local queue has room for sixteen
+1,024-byte terminal reads plus one held prefix byte per read (16,400 bytes).
+A short read consumes only the space it uses. When the next read cannot fit,
+the reader waits up to 250 ms for space. This limits the delay before the
+reader can check for a local detach while a Run is stalled. If the queue
+still cannot fit the read, the CLI reports saturation and rejects the excess
+and all subsequent data in that view. This keeps later input from overtaking
+missing bytes. Detach and reattach to resume input.
 
 ## Quality attributes and invariants
 
@@ -29,7 +38,10 @@ Run. Raw input mode requires terminal stdin, terminal stdout, and a live Run.
 - The detach prefix is not forwarded to the child.
 - A split prefix sequence across reads has the same meaning as one read.
 - Zero-sized terminal reports retain the Run's previous valid size.
-- Detach waits for the Rust client's daemon acknowledgement.
+- With no unsettled input, detach waits for the daemon acknowledgement.
+  Otherwise the local view closes and separately reports any unconfirmed
+  request, queued bytes that were never sent, and bytes rejected locally.
+  An unconfirmed request must never be replayed automatically.
 
 ## Alternatives
 

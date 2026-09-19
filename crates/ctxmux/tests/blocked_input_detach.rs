@@ -37,20 +37,19 @@ fn cli_pty() -> (PtyPair, Observed, thread::JoinHandle<()>) {
 }
 
 fn paused_raw_spec() -> RunSpec {
+    python_spec(concat!(
+        "import os,termios,signal\n",
+        "a=termios.tcgetattr(0);a[3]&=~(termios.ICANON|termios.ECHO)\n",
+        "termios.tcsetattr(0,termios.TCSANOW,a)\n",
+        "os.write(1,b'WAIT')\n",
+        "while True: signal.pause()\n",
+    ))
+}
+
+fn python_spec(script: &str) -> RunSpec {
     RunSpec {
         program: "/usr/bin/python3".to_owned(),
-        args: vec![
-            "-u".to_owned(),
-            "-c".to_owned(),
-            concat!(
-                "import os,termios,signal\n",
-                "a=termios.tcgetattr(0);a[3]&=~(termios.ICANON|termios.ECHO)\n",
-                "termios.tcsetattr(0,termios.TCSANOW,a)\n",
-                "os.write(1,b'WAIT')\n",
-                "while True: signal.pause()\n",
-            )
-            .to_owned(),
-        ],
+        args: vec!["-u".to_owned(), "-c".to_owned(), script.to_owned()],
         cwd: None,
         env: BTreeMap::new(),
         initial_size: TerminalSize { rows: 24, cols: 80 },
@@ -79,20 +78,20 @@ async fn wait_input(client: &Client, id: RunId, commands: usize) {
 
 async fn wait_ready(client: &Client, id: RunId) {
     tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let (view, snapshot) = client.attach(id, 0).await.unwrap();
-            let bytes: Vec<u8> = snapshot
-                .replay
-                .chunks
-                .iter()
-                .flat_map(|chunk| chunk.data.iter().copied())
-                .collect();
-            view.detach().await.unwrap();
-            if bytes == b"WAIT" {
-                return;
+        let (view, snapshot) = client.attach(id, 0).await.unwrap();
+        let mut bytes = ctxmux_client::replay_bytes(&snapshot.replay.chunks);
+        while bytes.len() < b"WAIT".len() {
+            match view.next_event().await.unwrap().unwrap() {
+                ctxmux_protocol::RunEvent::Output { chunk } => {
+                    bytes.extend_from_slice(&chunk.data);
+                }
+                ctxmux_protocol::RunEvent::ServiceChanged { .. }
+                | ctxmux_protocol::RunEvent::Resized { .. } => {}
+                event => panic!("child output ended before WAIT: {event:?}"),
             }
-            tokio::task::yield_now().await;
         }
+        assert_eq!(bytes, b"WAIT");
+        view.detach().await.unwrap();
     })
     .await
     .expect("real child has disabled canonical input and echo before the workload");
@@ -113,6 +112,50 @@ fn wait_cli(child: &mut dyn Child) -> Option<portable_pty::ExitStatus> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn controlling_pty_detach_exposes_unconfirmed_input_without_waiting_for_blocked_run() {
+    check_blocked_detach(BlockedInputWorkload::Single).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn controlling_pty_detach_reports_all_seventeen_paced_input_bytes() {
+    check_blocked_detach(BlockedInputWorkload::Paced).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn controlling_pty_detach_preserves_input_disposition_at_local_saturation() {
+    check_blocked_detach(BlockedInputWorkload::Saturated).await;
+}
+
+enum BlockedInputWorkload {
+    Single,
+    Paced,
+    Saturated,
+}
+
+async fn write_blocked_workload(
+    workload: BlockedInputWorkload,
+    writer: &mut dyn Write,
+) -> (usize, usize) {
+    match workload {
+        BlockedInputWorkload::Single => (0, 0),
+        BlockedInputWorkload::Paced => {
+            for _ in 0..17 {
+                writer.write_all(b"p").unwrap();
+                writer.flush().unwrap();
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+            (17, 0)
+        }
+        BlockedInputWorkload::Saturated => {
+            let buffered = 16 * 1025;
+            let rejected = 257;
+            writer.write_all(&vec![b'p'; buffered + rejected]).unwrap();
+            writer.flush().unwrap();
+            (buffered, rejected)
+        }
+    }
+}
+
+async fn check_blocked_detach(workload: BlockedInputWorkload) {
     let directory = tempfile::tempdir().unwrap();
     let socket = directory.path().join("ctxmux.sock");
     let server = tokio::spawn(ctxmux_daemon::serve(socket.clone()));
@@ -142,7 +185,7 @@ async fn controlling_pty_detach_exposes_unconfirmed_input_without_waiting_for_bl
     let mut cli = pair.slave.spawn_command(command).unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
         while pair.master.get_termios().unwrap() == baseline {
-            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
     .await
@@ -150,7 +193,11 @@ async fn controlling_pty_detach_exposes_unconfirmed_input_without_waiting_for_bl
     writer.write_all(b"x").unwrap();
     writer.flush().unwrap();
     wait_input(&client, run.id, 2).await;
-    writer.write_all(&[2, b'd']).unwrap();
+    let (buffered, rejected) = write_blocked_workload(workload, writer.as_mut()).await;
+    writer.write_all(&[2]).unwrap();
+    writer.flush().unwrap();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    writer.write_all(b"d").unwrap();
     writer.flush().unwrap();
     let detached = wait_cli(&mut *cli);
     let alive = client.status(run.id).await.unwrap();
@@ -180,14 +227,129 @@ async fn controlling_pty_detach_exposes_unconfirmed_input_without_waiting_for_bl
     drop(pair.slave);
     drop(pair.master);
     reader.join().unwrap();
-    {
-        let output = observed.lock().unwrap();
+    let output = String::from_utf8_lossy(&observed.lock().unwrap()).into_owned();
+    assert_detach_report(&output, buffered, rejected);
+    server.abort();
+    let _ = server.await;
+}
+
+fn assert_detach_report(output: &str, buffered: usize, rejected: usize) {
+    assert!(output.contains("unconfirmed input result"), "{output:?}");
+    assert_eq!(
+        output.contains("locally buffered input bytes were not sent"),
+        buffered != 0,
+        "{output:?}",
+    );
+    if buffered != 0 {
         assert!(
-            output
-                .windows(b"unconfirmed input result".len())
-                .any(|part| part == b"unconfirmed input result")
+            output.contains(&format!(
+                "{buffered} locally buffered input bytes were not sent (not_applied)"
+            )),
+            "{output:?}",
         );
     }
+    assert_eq!(
+        output.contains("input bytes were rejected locally"),
+        rejected != 0,
+        "{output:?}",
+    );
+    if rejected != 0 {
+        assert!(
+            output.contains(&format!("{rejected} input bytes were rejected locally after the input buffer filled (not_applied)")),
+            "{output:?}",
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn controlling_pty_large_healthy_paste_waits_for_room_without_losing_bytes() {
+    let directory = tempfile::tempdir().unwrap();
+    let socket = directory.path().join("ctxmux.sock");
+    let server = tokio::spawn(ctxmux_daemon::serve(socket.clone()));
+    let client = Client::new(&socket);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while client.ping().await.is_err() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    // The workload crosses the entire local queue repeatedly while the
+    // original PTY drains. Check every byte at the child rather than counting
+    // CLI writes that may still be held in either terminal.
+    let paste_bytes = 256 * 1024;
+    let script = format!(
+        concat!(
+            "import os,time,tty\n",
+            "tty.setraw(0)\n",
+            "os.write(1,b'WAIT')\n",
+            "remaining={}\n",
+            "while remaining:\n",
+            " data=os.read(0,min(1024,remaining))\n",
+            " assert data and data == b'p'*len(data)\n",
+            " remaining-=len(data)\n",
+            " time.sleep(.005)\n",
+            "os.write(1,b'PASTED')\n",
+        ),
+        paste_bytes
+    );
+    let run = client.start(python_spec(&script)).await.unwrap();
+    wait_ready(&client, run.id).await;
+    let (pair, observed, reader) = cli_pty();
+    let baseline = pair.master.get_termios().unwrap();
+    let mut writer = pair.master.take_writer().unwrap();
+    let mut command = CommandBuilder::new(env!("CARGO_BIN_EXE_ctxmux"));
+    command.args([
+        "--socket",
+        socket.to_str().unwrap(),
+        "attach",
+        &run.id.to_string(),
+    ]);
+    let mut cli = pair.slave.spawn_command(command).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while pair.master.get_termios().unwrap() == baseline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let mut paste = tokio::task::spawn_blocking(move || {
+        let written = writer.write_all(&vec![b'p'; paste_bytes]);
+        (writer, written)
+    });
+    let written = tokio::time::timeout(Duration::from_secs(10), &mut paste).await;
+    let finished = wait_cli(&mut *cli);
+    if finished.is_none() {
+        cli.kill().unwrap();
+        cli.wait().unwrap();
+    }
+    let restored = pair.master.get_termios().unwrap();
+    drop(pair.slave);
+    drop(pair.master);
+    reader.join().unwrap();
+    // The controlling PTY writer's Drop sends newline and VEOF. Keep that
+    // fixture input out of the measured paste and let the real reader exit.
+    let (writer, written) = written
+        .expect("healthy paste releases queue credit")
+        .unwrap();
+    written.unwrap();
+    drop(writer);
+    assert!(
+        finished
+            .expect("the original reader receives the full paste")
+            .success()
+    );
+    assert_eq!(restored, baseline);
+    let output = String::from_utf8_lossy(&observed.lock().unwrap()).into_owned();
+    assert!(output.contains("PASTED"), "{output:?}");
+    assert!(!output.contains("local input buffer filled"), "{output:?}");
+    assert!(
+        !output.contains("input bytes were rejected locally"),
+        "{output:?}"
+    );
+    let state = client.status(run.id).await.unwrap();
+    assert_eq!(state.applied_input_bytes, Some(paste_bytes as u64));
+    assert!(matches!(state.state, RunState::Exited { code: 0, .. }));
     server.abort();
     let _ = server.await;
 }
@@ -230,7 +392,7 @@ async fn atomic_data_and_detach_never_silently_discard_locally_queued_input() {
         let mut cli = pair.slave.spawn_command(command).unwrap();
         tokio::time::timeout(Duration::from_secs(5), async {
             while pair.master.get_termios().unwrap() == baseline {
-                tokio::task::yield_now().await;
+                tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
         .await
