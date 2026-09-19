@@ -253,6 +253,34 @@ event separately, such as injector scheduling or physical key actuation. Mark
 the desktop result unmeasured when the evidence covers a protocol probe, PTY
 trace or renderer replay.
 
+### Desktop responsiveness under background load
+
+Use the production desktop with a private profile and the selected Runtime.
+Compare the same focused Terminal and scripted input in three conditions:
+idle, concurrent background terminal output and conversation streaming, and
+concurrent history paging through the public product entry points. Verify that
+the background producers make progress during the sample. Include scrolling
+and switching back to the same Terminal under load. Check the displayed
+history anchor, Run identity and ordered bytes. Record ready and cold views
+separately.
+
+| Reported sample | Evidence |
+| --- | --- |
+| Input to PTY echo | Focused key event to the matching ordered PTY reply. Verify the input application receipt and reply bytes. |
+| Input to visible echo | The same key event to the first compositor frame showing the matching marker in the foreground Terminal. |
+| History scroll and switch | Wheel or switch to the first frame with the expected history position or original Terminal. |
+| Render pressure | Renderer busy fraction over the measurement window and counts of frame intervals longer than 50 ms, with the sample count and frame observation source. |
+| Background history | Offered and completed pages, bytes, queue wait and service time where observable. Count refused, failed and unfinished reads separately. |
+
+Report p50, p95 and p99 for measured latency intervals, with attempted and
+successful sample counts. Attribute an echo to the same input, Run and output
+range. Join input dispatch, applied bytes, PTY reply, application delivery,
+renderer parsing and frame presentation only with an explicit correlation and
+a common or calibrated monotonic clock. Report missing stages as unmeasured.
+Separate recorder, Runtime, application main process and Renderer resource
+use where the platform supplies it. A first run establishes a baseline.
+Use repeated, matched controls to assess regression or to justify a budget.
+
 ### Terminal reattachment in each consumer
 
 Run each supported renderer with the version and patches selected by the
