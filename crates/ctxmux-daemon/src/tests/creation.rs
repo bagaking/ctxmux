@@ -2097,17 +2097,7 @@ async fn persistent_capacity_requires_explicit_removal_of_the_exact_run_and_key(
         manager.public_info(first.id).await.unwrap_err().code,
         ErrorCode::RunNotFound
     );
-    assert_eq!(
-        manager
-            .list_public(None, None)
-            .await
-            .unwrap()
-            .0
-            .iter()
-            .map(|run| run.id)
-            .collect::<Vec<_>>(),
-        vec![replacement.id]
-    );
+    assert_only_listed_run(&manager, replacement.id).await;
     assert_persistent_run_key_absent(&state_dir, first.id, &operation_key);
     assert_persistent_run_key_present(&state_dir, replacement.id, &replacement_key);
 
@@ -2137,17 +2127,7 @@ async fn persistent_capacity_requires_explicit_removal_of_the_exact_run_and_key(
         manager.public_info(replacement.id).await.unwrap_err().code,
         ErrorCode::RunNotFound
     );
-    assert_eq!(
-        manager
-            .list_public(None, None)
-            .await
-            .unwrap()
-            .0
-            .iter()
-            .map(|run| run.id)
-            .collect::<Vec<_>>(),
-        vec![recreated.id]
-    );
+    assert_only_listed_run(&manager, recreated.id).await;
     assert_persistent_run_key_absent(&state_dir, replacement.id, &replacement_key);
     assert_persistent_run_key_present(&state_dir, recreated.id, &operation_key);
     drop(manager);
@@ -2194,17 +2174,16 @@ async fn assert_persistent_replacement_restart(
         .expect("restart retry resolves the exact recovered Run/key");
     assert_eq!(recovered_retry.id, retained);
     assert_eq!(wait_for_marker_pids(marker, 2).await, pids);
+    assert_only_listed_run(&restarted, retained).await;
+}
+
+async fn assert_only_listed_run(manager: &RunManager, expected: RunId) {
+    let (runs, next) = manager.list_public(None, None).await.unwrap();
     assert_eq!(
-        restarted
-            .list_public(None, None)
-            .await
-            .unwrap()
-            .0
-            .iter()
-            .map(|run| run.id)
-            .collect::<Vec<_>>(),
-        vec![retained]
+        runs.iter().map(|run| run.id).collect::<Vec<_>>(),
+        [expected]
     );
+    assert!(next.is_none());
 }
 
 const TURNOVER_RECORDS: usize = 4;

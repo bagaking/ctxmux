@@ -2824,28 +2824,20 @@ impl RunManager {
             }
         }
         let (parent_info, authority) = match &request {
-            CreationRequest::Fork {
-                parent,
-                plan: ForkPlan::LevelA,
-            } => {
-                let info = match self.registry.pin(*parent)? {
+            CreationRequest::Fork { parent, plan } => {
+                let owner = self.registry.pin(*parent)?;
+                let info = match &owner {
                     Some(run) => run.info(),
                     None => self.public_info(*parent).await?,
                 };
-                (Some(info), None)
-            }
-            CreationRequest::Fork {
-                parent,
-                plan: ForkPlan::LevelB { .. },
-            } => {
-                if let Some(run) = self.registry.pin(*parent)? {
-                    (
-                        Some(run.info()),
-                        Some(run.has_continuation_authority_async().await?),
-                    )
-                } else {
-                    (Some(self.public_info(*parent).await?), Some(false))
-                }
+                let authority = match (plan, owner) {
+                    (ForkPlan::LevelA, _) => None,
+                    (ForkPlan::LevelB { .. }, Some(run)) => {
+                        Some(run.has_continuation_authority_async().await?)
+                    }
+                    (ForkPlan::LevelB { .. }, None) => Some(false),
+                };
+                (Some(info), authority)
             }
             CreationRequest::Start { .. } => (None, None),
         };
