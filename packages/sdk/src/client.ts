@@ -331,13 +331,24 @@ export class CtxmuxClient {
     spec: RunSpec,
     operationKey: CreateOperationKey = createOperationKey(),
   ): Promise<RunInfo> {
+    const submitted = { ...spec };
     const response = await this.#request({
       type: "start",
       operation_key: createOperationKey(operationKey),
-      spec,
+      spec: submitted,
     });
     if (response.type !== "started") {
       throw unexpected("started response", response.type);
+    }
+    if (
+      response.run.lineage !== null ||
+      response.run.spec === null ||
+      response.run.spec.terminal_replies !== submitted.terminal_replies
+    ) {
+      throw new CtxmuxInvalidFrameError(
+        "$frame.response.run",
+        "a new Run with the requested terminal reply ownership",
+      );
     }
     return response.run;
   }
@@ -382,14 +393,31 @@ export class CtxmuxClient {
     plan: ForkPlan,
     operationKey: CreateOperationKey = createOperationKey(),
   ): Promise<RunInfo> {
+    const submitted: ForkPlan =
+      plan.type === "level_b"
+        ? { type: "level_b", spec: { ...plan.spec } }
+        : { ...plan };
     const response = await this.#request({
       type: "fork",
       operation_key: createOperationKey(operationKey),
       parent,
-      plan,
+      plan: submitted,
     });
     if (response.type !== "forked") {
       throw unexpected("forked response", response.type);
+    }
+    if (
+      response.run.id === parent ||
+      response.run.lineage?.parent !== parent ||
+      response.run.lineage.fidelity !== submitted.type ||
+      response.run.spec === null ||
+      (submitted.type === "level_b" &&
+        response.run.spec.terminal_replies !== submitted.spec.terminal_replies)
+    ) {
+      throw new CtxmuxInvalidFrameError(
+        "$frame.response.run",
+        "a child with the requested parent, fidelity and terminal reply ownership",
+      );
     }
     return response.run;
   }
@@ -486,6 +514,12 @@ export class CtxmuxClient {
     if (response.type !== "status") {
       throw unexpected("status response", response.type);
     }
+    if (response.run.id !== id) {
+      throw new CtxmuxInvalidFrameError(
+        "$frame.response.run",
+        "the requested Run",
+      );
+    }
     return response.run;
   }
 
@@ -500,15 +534,7 @@ export class CtxmuxClient {
     const key = createOperationKey(operationKey);
     const { wire, runtime } = await this.#connectForDispatch(options.signal);
     try {
-      const advertised =
-        runtime.capabilities[RUNTIME_CAPABILITY_CREATION_OBSERVATION];
-      if ((advertised ?? 0) < 1) {
-        throw new CtxmuxUnsupportedCapabilityError(
-          RUNTIME_CAPABILITY_CREATION_OBSERVATION,
-          1,
-          advertised,
-        );
-      }
+      requireCapability(runtime, RUNTIME_CAPABILITY_CREATION_OBSERVATION);
       await wire.send({
         type: "request",
         request: { type: "observe_creation", operation_key: key },
@@ -539,14 +565,7 @@ export class CtxmuxClient {
     const key = createOperationKey(operationKey);
     const { wire, runtime } = await this.#connectForDispatch(options.signal);
     try {
-      const advertised =
-        runtime.capabilities[RUNTIME_CAPABILITY_CREATION_RETIREMENT];
-      if ((advertised ?? 0) < 1)
-        throw new CtxmuxUnsupportedCapabilityError(
-          RUNTIME_CAPABILITY_CREATION_RETIREMENT,
-          1,
-          advertised,
-        );
+      requireCapability(runtime, RUNTIME_CAPABILITY_CREATION_RETIREMENT);
       await wire.send({
         type: "request",
         request: { type: "retire_creation", operation_key: key },
@@ -577,14 +596,7 @@ export class CtxmuxClient {
     const key = createOperationKey(operationKey);
     const { wire, runtime } = await this.#connectForDispatch(options.signal);
     try {
-      const advertised =
-        runtime.capabilities[RUNTIME_CAPABILITY_CREATION_RETIREMENT];
-      if ((advertised ?? 0) < 1)
-        throw new CtxmuxUnsupportedCapabilityError(
-          RUNTIME_CAPABILITY_CREATION_RETIREMENT,
-          1,
-          advertised,
-        );
+      requireCapability(runtime, RUNTIME_CAPABILITY_CREATION_RETIREMENT);
       await wire.send({
         type: "request",
         request: { type: "observe_creation_retirement", operation_key: key },
@@ -614,15 +626,7 @@ export class CtxmuxClient {
   }> {
     const { wire, runtime } = await this.#connectForDispatch(options.signal);
     try {
-      const advertised =
-        runtime.capabilities[RUNTIME_CAPABILITY_STORAGE_OBSERVATION];
-      if ((advertised ?? 0) < 1) {
-        throw new CtxmuxUnsupportedCapabilityError(
-          RUNTIME_CAPABILITY_STORAGE_OBSERVATION,
-          1,
-          advertised,
-        );
-      }
+      requireCapability(runtime, RUNTIME_CAPABILITY_STORAGE_OBSERVATION);
       await wire.send({
         type: "request",
         request: { type: "observe_storage", id: runId },
@@ -654,14 +658,11 @@ export class CtxmuxClient {
     validateCursor(afterOutputByte, "afterOutputByte");
     const { wire, runtime } = await this.#connectForDispatch(options.signal);
     try {
-      const capability = RUNTIME_CAPABILITY_NATIVE_TERMINAL_REPLIES;
-      const advertised = runtime.capabilities[capability];
-      if (advertised !== NATIVE_TERMINAL_REPLY_VERSION)
-        throw new CtxmuxUnsupportedCapabilityError(
-          capability,
-          NATIVE_TERMINAL_REPLY_VERSION,
-          advertised,
-        );
+      requireCapability(
+        runtime,
+        RUNTIME_CAPABILITY_NATIVE_TERMINAL_REPLIES,
+        NATIVE_TERMINAL_REPLY_VERSION,
+      );
       await wire.send({
         type: "request",
         request: {
@@ -762,17 +763,9 @@ export class CtxmuxClient {
       id,
       data: payload,
     });
-    const accepted = decodeShortControl(response, (receipt) =>
+    return decodeShortControl(id, response, (receipt) =>
       decodeInputReceipt(receipt, payload.length),
     );
-    if (accepted.run.id !== id) {
-      throw new CtxmuxCommandError(
-        "internal",
-        "input response named a different Run",
-        "unknown",
-      );
-    }
-    return accepted;
   }
 
   /** Read one original Native Input receipt without submitting input. */
@@ -789,10 +782,7 @@ export class CtxmuxClient {
     };
     const { wire, runtime } = await this.#connectForDispatch(options.signal);
     try {
-      const capability = RUNTIME_CAPABILITY_NATIVE_INPUT_RECEIPT;
-      const advertised = runtime.capabilities[capability];
-      if (advertised !== 1)
-        throw new CtxmuxUnsupportedCapabilityError(capability, 1, advertised);
+      requireCapability(runtime, RUNTIME_CAPABILITY_NATIVE_INPUT_RECEIPT);
       await wire.send({
         type: "request",
         request: { type: "observe_input_receipt", key },
@@ -819,7 +809,13 @@ export class CtxmuxClient {
   public async recoverableInput(
     operation: RecoverableInputOperation,
   ): Promise<ControlAccepted<AppliedInputRange>> {
-    validateCursor(operation.expectedByte, "expectedByte");
+    const { runId, expectedByte, cursorPolicy } = operation;
+    if (cursorPolicy !== "exact" && cursorPolicy !== "allow_terminal_replies") {
+      throw new TypeError(
+        "cursorPolicy must be exact or allow_terminal_replies",
+      );
+    }
+    validateCursor(expectedByte, "expectedByte");
     const payload = bytes(operation.data);
     if (payload.length === 0) {
       throw new TypeError("recoverable native Input must not be empty");
@@ -829,9 +825,9 @@ export class CtxmuxClient {
       operation: {
         daemon_instance: operation.daemonInstance,
         operation_key: inputOperationKey(operation.operationKey),
-        id: operation.runId,
-        expected_byte: operation.expectedByte,
-        cursor_policy: operation.cursorPolicy,
+        id: runId,
+        expected_byte: expectedByte,
+        cursor_policy: cursorPolicy,
         data: payload,
       },
     });
@@ -847,10 +843,9 @@ export class CtxmuxClient {
     }
     const { start_byte: start, end_byte: end } = response.range;
     if (
-      response.run.id !== operation.runId ||
-      start < operation.expectedByte ||
-      (operation.cursorPolicy === "exact" &&
-        start !== operation.expectedByte) ||
+      response.run.id !== runId ||
+      start < expectedByte ||
+      (cursorPolicy === "exact" && start !== expectedByte) ||
       end - start !== payload.length ||
       response.run.applied_input_bytes === null ||
       response.run.applied_input_bytes < end
@@ -869,6 +864,7 @@ export class CtxmuxClient {
     size: TerminalSize,
   ): Promise<ControlAccepted<ResizeReceipt>> {
     return decodeShortControl(
+      id,
       await this.#controlRequest({ type: "resize", id, size }),
       decodeResizeReceipt,
     );
@@ -880,19 +876,7 @@ export class CtxmuxClient {
     operationKey = stopOperationKey(),
   ): Promise<RecoverableStopOperation> {
     const runtime = await this.runtimeInfo();
-    const advertisedVersion = Object.hasOwn(
-      runtime.capabilities,
-      RUNTIME_CAPABILITY_NATIVE_RECOVERABLE_STOP,
-    )
-      ? runtime.capabilities[RUNTIME_CAPABILITY_NATIVE_RECOVERABLE_STOP]
-      : undefined;
-    if (advertisedVersion === undefined || advertisedVersion < 1) {
-      throw new CtxmuxUnsupportedCapabilityError(
-        RUNTIME_CAPABILITY_NATIVE_RECOVERABLE_STOP,
-        1,
-        advertisedVersion,
-      );
-    }
+    requireCapability(runtime, RUNTIME_CAPABILITY_NATIVE_RECOVERABLE_STOP);
     return {
       daemonInstance: runtime.daemonInstanceId,
       operationKey: stopOperationKey(operationKey),
@@ -904,25 +888,20 @@ export class CtxmuxClient {
   public async stop(
     operation: RecoverableStopOperation,
   ): Promise<ControlAccepted<StopReceipt>> {
-    const response = decodeShortControl(
+    const submitted = encodeRecoverableStop(operation);
+    return decodeShortControl(
+      submitted.id,
       await this.#controlRequest({
         type: "stop",
-        operation: encodeRecoverableStop(operation),
+        operation: submitted,
       }),
       decodeStopReceipt,
     );
-    if (response.run.id !== operation.runId) {
-      throw new CtxmuxCommandError(
-        "internal",
-        "recoverable Stop response names another Run",
-        "unknown",
-      );
-    }
-    return response;
   }
 
   public async interrupt(id: RunId): Promise<ControlAccepted<SignalReceipt>> {
     return decodeShortControl(
+      id,
       await this.#controlRequest({
         type: "signal",
         id,
@@ -985,11 +964,10 @@ export class CtxmuxClient {
       const terminalRead =
         typeof view === "object" ? view.terminal_read : undefined;
       if (terminalRead !== undefined) {
-        const capability = RUNTIME_CAPABILITY_NATIVE_TERMINAL_READ_POSITION;
-        const advertised = runtime.capabilities[capability];
-        if (advertised === undefined || advertised < 1) {
-          throw new CtxmuxUnsupportedCapabilityError(capability, 1, advertised);
-        }
+        requireCapability(
+          runtime,
+          RUNTIME_CAPABILITY_NATIVE_TERMINAL_READ_POSITION,
+        );
       }
       await wire.send({
         type: "request",
@@ -1061,6 +1039,7 @@ export class CtxmuxClient {
     afterByte = 0,
   ): Promise<RecoverableStopAttachment> {
     validateCursor(afterByte, "afterByte");
+    const submitted = { ...operation };
     let wire: JsonLinesConnection;
     let runtime: RuntimeIdentity;
     try {
@@ -1082,7 +1061,7 @@ export class CtxmuxClient {
         type: "request",
         request: {
           type: "attach_recoverable_stop",
-          operation: encodeRecoverableStop(operation),
+          operation: encodeRecoverableStop(submitted),
           after_byte: afterByte,
         },
       } satisfies ClientFrame);
@@ -1099,7 +1078,7 @@ export class CtxmuxClient {
       await wire.sendEncoded(encodedFrame);
       const first = serverFrame(await wire.receive());
       if (first.type === "response") {
-        decodeShortControl(first.response, decodeStopReceipt);
+        decodeShortControl(submitted.runId, first.response, decodeStopReceipt);
         throw new CtxmuxCommandError(
           "internal",
           "recoverable Stop was accepted without an attachment snapshot",
@@ -1156,11 +1135,12 @@ export class CtxmuxClient {
           "unknown",
         );
       }
-      const stop = decodeShortControl(result.response, decodeStopReceipt);
-      if (
-        stop.run.id !== operation.runId ||
-        snapshot.run.id !== operation.runId
-      ) {
+      const stop = decodeShortControl(
+        submitted.runId,
+        result.response,
+        decodeStopReceipt,
+      );
+      if (snapshot.run.id !== submitted.runId) {
         throw new CtxmuxCommandError(
           "internal",
           "recoverable Stop attachment names another Run",
@@ -1194,11 +1174,20 @@ export class CtxmuxClient {
     const { wire, runtime } = await this.#connectForDispatch(signal);
     try {
       if (request.type === "list_live") {
-        const capability = RUNTIME_CAPABILITY_NATIVE_LIST_LIVE;
-        const advertised = runtime.capabilities[capability];
-        if ((advertised ?? 0) < 1) {
-          throw new CtxmuxUnsupportedCapabilityError(capability, 1, advertised);
-        }
+        requireCapability(runtime, RUNTIME_CAPABILITY_NATIVE_LIST_LIVE);
+      }
+      if (
+        (request.type === "start" &&
+          request.spec.terminal_replies !== undefined) ||
+        (request.type === "fork" &&
+          request.plan.type === "level_b" &&
+          request.plan.spec.terminal_replies !== undefined)
+      ) {
+        requireCapability(
+          runtime,
+          RUNTIME_CAPABILITY_NATIVE_TERMINAL_REPLIES,
+          NATIVE_TERMINAL_REPLY_VERSION,
+        );
       }
       signal?.throwIfAborted();
       await wire.send({ type: "request", request } satisfies ClientFrame);
@@ -1334,28 +1323,30 @@ export class CtxmuxClient {
         );
       }
       for (const [capability, requiredVersion] of this.#requiredCapabilities) {
-        const advertisedVersion = Object.hasOwn(
-          connection.runtime.capabilities,
-          capability,
-        )
-          ? connection.runtime.capabilities[capability]
-          : undefined;
-        if (
-          advertisedVersion === undefined ||
-          advertisedVersion < requiredVersion
-        ) {
-          throw new CtxmuxUnsupportedCapabilityError(
-            capability,
-            requiredVersion,
-            advertisedVersion,
-          );
-        }
+        requireCapability(connection.runtime, capability, requiredVersion);
       }
       return connection;
     } catch (error) {
       connection.wire.close();
       throw error;
     }
+  }
+}
+
+function requireCapability(
+  runtime: RuntimeIdentity,
+  capability: string,
+  requiredVersion = 1,
+): void {
+  const advertisedVersion = Object.hasOwn(runtime.capabilities, capability)
+    ? runtime.capabilities[capability]
+    : undefined;
+  if (advertisedVersion === undefined || advertisedVersion < requiredVersion) {
+    throw new CtxmuxUnsupportedCapabilityError(
+      capability,
+      requiredVersion,
+      advertisedVersion,
+    );
   }
 }
 

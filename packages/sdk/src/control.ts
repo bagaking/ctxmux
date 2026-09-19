@@ -8,6 +8,7 @@ import type { CreationFailure } from "./generated/CreationFailure.js";
 import type { StorageFailure } from "./generated/StorageFailure.js";
 import { MAX_FRAME_BYTES } from "./generated/constants.js";
 import type { Response } from "./generated/Response.js";
+import type { RunId } from "./generated/RunId.js";
 import type { RunInfo } from "./generated/RunInfo.js";
 import { CtxmuxInvalidFrameError } from "./validation.js";
 
@@ -95,6 +96,7 @@ export function bytes(input: ByteInput): number[] {
 }
 
 export function decodeShortControl<R extends ControlReceipt>(
+  expectedRun: RunId,
   response: Response,
   decode: (receipt: ControlReceipt) => R,
 ): ControlAccepted<R> {
@@ -105,6 +107,13 @@ export function decodeShortControl<R extends ControlReceipt>(
     throw new CtxmuxCommandError(
       "internal",
       `expected correlated control response, received ${response.type}`,
+      "unknown",
+    );
+  }
+  if (response.run.id !== expectedRun) {
+    throw new CtxmuxCommandError(
+      "internal",
+      "control response named a different Run",
       "unknown",
     );
   }
