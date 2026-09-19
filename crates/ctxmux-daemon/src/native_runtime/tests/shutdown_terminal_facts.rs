@@ -479,6 +479,7 @@ async fn start_marked_private(
         cwd: None,
         initial_size: ctxmux_protocol::TerminalSize::default(),
         declared_inputs: Vec::new(),
+        terminal_replies: None,
     };
     client.start_with_operation_key(spec, key).await
 }
