@@ -4756,6 +4756,17 @@ async fn a_silent_natural_exit_is_detected_by_the_signal_relay() {
     );
 }
 
+fn copy_fixture_image(source: impl AsRef<Path>, destination: &Path) {
+    // The copy process owns the write descriptor. A concurrent test's fork
+    // cannot inherit the writer and make the following exec fail with ETXTBSY.
+    let status = Command::new("/bin/cp")
+        .arg(source.as_ref())
+        .arg(destination)
+        .status()
+        .expect("copy executable into this fixture");
+    assert!(status.success(), "fixture image copy failed: {status}");
+}
+
 #[cfg(target_os = "linux")]
 #[allow(
     clippy::too_many_lines,
@@ -4768,14 +4779,14 @@ async fn qualify_replaced_upgrade_route(route: &str) {
     let current = root.join("current");
     std::fs::create_dir(&current).unwrap();
     let image = current.join("ctxmuxd");
-    std::fs::copy(env!("CARGO_BIN_EXE_ctxmuxd"), &image).unwrap();
+    copy_fixture_image(env!("CARGO_BIN_EXE_ctxmuxd"), &image);
     let socket = root.join("ctxmux.sock");
     let mut command = match route {
         "absolute" | "unlink_during_probe" | "missing_image" => Command::new(&image),
         "spoof_absolute" | "spoof_relative" => {
             use std::os::unix::process::CommandExt as _;
             let spoof = root.join("spoof");
-            std::fs::copy(&image, &spoof).unwrap();
+            copy_fixture_image(&image, &spoof);
             let mut command = Command::new(&image);
             command.arg0(if route == "spoof_absolute" {
                 spoof
@@ -4842,7 +4853,7 @@ async fn qualify_replaced_upgrade_route(route: &str) {
     let incoming = root.join("incoming");
     std::fs::create_dir(&incoming).unwrap();
     let replacement = incoming.join("ctxmuxd");
-    std::fs::copy(env!("CARGO_BIN_EXE_ctxmuxd"), &replacement).unwrap();
+    copy_fixture_image(env!("CARGO_BIN_EXE_ctxmuxd"), &replacement);
     match route {
         "absolute" | "unlink_during_probe" | "spoof_absolute" | "spoof_relative" => {
             std::fs::rename(&replacement, &image).unwrap();
@@ -5244,7 +5255,7 @@ async fn socket_publication_original_v9_refuses_selected_format_before_extract_w
         std::env::var_os("CTXMUX_PUBLICATION_V9_NATIVE").expect("gate supplies original v9 Native");
     let directory = Arc::new(tempfile::tempdir().unwrap());
     let route = directory.path().join("native-route");
-    std::fs::copy(baseline, &route).unwrap();
+    copy_fixture_image(baseline, &route);
     let socket = directory.path().join("ctxmux.sock");
     let mut child = Command::new(&route)
         .arg("--socket")
@@ -5278,7 +5289,7 @@ async fn socket_publication_original_v9_refuses_selected_format_before_extract_w
         runs.push(run);
     }
     let replacement = directory.path().join("next-image");
-    std::fs::copy(ctxmux_test_support::fixture_executable(), &replacement).unwrap();
+    copy_fixture_image(ctxmux_test_support::fixture_executable(), &replacement);
     std::fs::rename(replacement, &route).unwrap();
     daemon.sighup();
     let refusal = daemon
@@ -5322,7 +5333,7 @@ async fn qualify_socket_publication(remove_parent: bool, exec_missing: bool) {
     let state_dir = directory.path().join("state");
     let native = Path::new(env!("CARGO_BIN_EXE_ctxmuxd"));
     let route = directory.path().join("native-route");
-    std::fs::copy(native, &route).unwrap();
+    copy_fixture_image(native, &route);
     let mut command = Command::new(&route);
     command.args([
         "--socket",
@@ -5424,7 +5435,7 @@ async fn qualify_socket_publication(remove_parent: bool, exec_missing: bool) {
         // delegates the actual candidate --version and deletes only this
         // publication after extraction, immediately before the real exec.
         let replacement = directory.path().join("route-next");
-        std::fs::copy(ctxmux_test_support::fixture_executable(), &replacement).unwrap();
+        copy_fixture_image(ctxmux_test_support::fixture_executable(), &replacement);
         std::fs::rename(replacement, &route).unwrap();
         daemon.sighup();
         let adopted = timeout(scaled(Duration::from_secs(10)), async {
