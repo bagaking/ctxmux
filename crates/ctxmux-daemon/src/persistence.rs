@@ -233,6 +233,11 @@ pub enum PersistenceError {
         #[source]
         error: Box<Self>,
     },
+    #[error("ctxmux durable writer is temporarily held by another connection: {error}")]
+    WriterContention {
+        #[source]
+        error: Box<Self>,
+    },
     #[error("{context}{error}")]
     Operation {
         context: &'static str,
@@ -358,7 +363,9 @@ impl PersistenceError {
                 value.stage = Some(*stage);
                 value.transaction_outcome = *outcome;
             }
-            Self::StorageUnavailable { error, .. } => return error.storage_failure(),
+            Self::StorageUnavailable { error, .. } | Self::WriterContention { error } => {
+                return error.storage_failure();
+            }
             Self::RetainedFailure { detail, .. } => return detail.clone(),
             Self::Uncertain { error, .. } => {
                 value = error.storage_failure().unwrap_or(value);
@@ -459,6 +466,7 @@ impl PersistenceError {
                 | Self::FilesystemCapacity { .. }
                 | Self::PendingPressure(_)
                 | Self::StorageUnavailable { .. }
+                | Self::WriterContention { .. }
         )
     }
 
@@ -488,7 +496,7 @@ impl PersistenceError {
 
     fn requires_owner_recheck(&self) -> bool {
         match self {
-            Self::WalCheckpointBusy { .. } => true,
+            Self::WalCheckpointBusy { .. } | Self::WriterContention { .. } => true,
             Self::StorageUnavailable { error, .. } => error.requires_owner_recheck(),
             Self::Operation { outcome, error, .. } => {
                 matches!(
@@ -3552,8 +3560,8 @@ fn actor_main(
                     pending.push_back(queued);
                 }
             }
-            // Removable syscall failures have no capacity delta to observe (a
-            // directory can be restored or permissions corrected). Recheck at
+            // Writer contention and removable syscall failures have no capacity
+            // delta to observe. Recheck the original owner at
             // a bounded owner deadline, never once per client read, and never
             // reopen/create a replacement store. Unknown transactions use
             // their separate exact-witness continuation above.
@@ -8790,7 +8798,19 @@ impl StateStore {
             .map_err(|error| PersistenceError::database_at(&self.connection, error))?;
         self.connection
             .execute_batch("BEGIN IMMEDIATE")
-            .map_err(|error| PersistenceError::database_at(&self.connection, error))?;
+            .map_err(|error| {
+                let error = PersistenceError::database_at(&self.connection, error);
+                // Only this failed BEGIN with an inactive connection proves
+                // no SQL mutation began. COMMIT/active-transaction BUSY still
+                // belongs to its original rollback or witness reconciliation.
+                if error.is_database_busy() && self.connection.is_autocommit() {
+                    PersistenceError::WriterContention {
+                        error: Box::new(error),
+                    }
+                } else {
+                    error
+                }
+            })?;
         let mut observed_old = None;
         let proof = (|| {
             let old = witness.read(&self.connection)?;
