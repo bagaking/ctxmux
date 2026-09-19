@@ -6570,10 +6570,26 @@ impl StateStore {
             ));
         }
         self.observe_storage_funding(0)?;
+        let metadata_limit = self.admission_limits.metadata_bytes;
         let committed = self.commit_maintenance_batch_with_admission(
             MaintenanceWitness::CreationRetirement(key.clone()),
             true,
             |connection| {
+                if metadata_limit != u64::MAX {
+                    let retained: i64 = connection
+                        .query_row(
+                            "SELECT metadata_bytes FROM temp.persistence_accounting WHERE singleton=1",
+                            [],
+                            |row| row.get(0),
+                        )
+                        .map_err(|error| PersistenceError::database_at(connection, error))?;
+                    let retained = nonnegative_u64(retained, "retained metadata")?;
+                    if retained.saturating_add(key.as_str().len() as u64) > metadata_limit {
+                        return Err(PersistenceError::ResourcePressure(
+                            "creation retirement exceeds the original metadata byte budget".to_owned(),
+                        ));
+                    }
+                }
                 if !validate_creation_retirement_domain(connection)? {
                     create_retirement_domain(connection)?;
                     initialize_creation_retirement_accounting(connection)?;
@@ -7248,11 +7264,14 @@ impl StateStore {
             .checked_sub(candidate_metadata)
             .and_then(|metadata| metadata.checked_add(prepared.metadata_bytes))
             .ok_or_else(|| fatal_stage_failure("projected metadata is inconsistent"))?;
-        if projected_records > self.admission_limits.run_records
-            || projected_metadata > self.admission_limits.metadata_bytes
-        {
+        if projected_records > self.admission_limits.run_records {
             return Err(admission_failure(
                 "exact persistent candidates do not fund the retained Run capacity",
+            ));
+        }
+        if projected_metadata > self.admission_limits.metadata_bytes {
+            return Err(admission_failure(
+                "exact persistent candidates do not fund the retained metadata capacity",
             ));
         }
         Ok(())
