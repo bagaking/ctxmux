@@ -1350,7 +1350,7 @@ impl NativeControlOwner {
             resources.input_result_entries,
             resources.input_result_bytes,
             HandoffInputState::empty(),
-            false,
+            None,
         )
     }
 
@@ -1572,7 +1572,7 @@ impl NativeControlOwner {
             limits.input_result_entries,
             limits.input_result_bytes,
             HandoffInputState::empty(),
-            false,
+            None,
         )
     }
 
@@ -1602,7 +1602,7 @@ impl NativeControlOwner {
             limits.input_result_entries,
             limits.input_result_bytes,
             input_state,
-            false,
+            None,
         )
     }
 
@@ -1750,13 +1750,14 @@ impl NativeControlOwner {
             input_result_max_entries,
             input_result_max_request_bytes,
             input_state,
-            false,
+            None,
         )
     }
 
     pub(crate) fn closed_with_input_state(
         run_id: RunId,
         input_state: HandoffInputState,
+        current_size: Option<TerminalSize>,
         input_drains: InputDrainGate,
         owner_wake: OwnerWake,
     ) -> Self {
@@ -1770,7 +1771,7 @@ impl NativeControlOwner {
             limits.input_result_entries,
             limits.input_result_bytes,
             input_state,
-            true,
+            current_size,
         )
     }
 
@@ -1788,8 +1789,9 @@ impl NativeControlOwner {
         input_result_max_entries: usize,
         input_result_max_request_bytes: usize,
         input_state: HandoffInputState,
-        closed: bool,
+        closed_size: Option<TerminalSize>,
     ) -> Self {
+        let closed = writer.is_none();
         debug_assert!(input_result_max_entries > 0);
         debug_assert!(input_result_max_request_bytes > 0);
         // Read the master before it moves into the mutex. A failure here is not
@@ -1881,7 +1883,7 @@ impl NativeControlOwner {
                     // clamp, and the requested value already lives in the
                     // Run's `spec` -- a `current_size` that merely repeated it
                     // would report an unconfirmed number as confirmed truth.
-                    confirmed_size: confirmed_size(pty_size),
+                    confirmed_size: confirmed_size(pty_size).or(closed_size),
                     input_failure: input_state.input_failure,
                     input_queue: VecDeque::new(),
                     input_commands: 0,
@@ -3857,6 +3859,7 @@ mod tests {
             NativeControlOwner::closed_with_input_state(
                 RunId::new(),
                 input.clone(),
+                None,
                 gate.clone(),
                 runtime.owner_wake(),
             )
@@ -3911,6 +3914,7 @@ mod tests {
         let owner = NativeControlOwner::closed_with_input_state(
             RunId::new(),
             restored,
+            None,
             gate,
             runtime.owner_wake(),
         );
@@ -4038,6 +4042,7 @@ mod tests {
         let owner = NativeControlOwner::closed_with_input_state(
             RunId::new(),
             restored,
+            None,
             gate,
             runtime.owner_wake(),
         );
@@ -5275,7 +5280,7 @@ mod tests {
             limits.input_result_entries,
             limits.input_result_bytes,
             super::HandoffInputState::empty(),
-            false,
+            None,
         );
         let first = control.begin_input(b"a".to_vec()).unwrap();
         let mismatched_input = control

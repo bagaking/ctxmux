@@ -6,8 +6,7 @@
 //!
 //! Writer contract for the outgoing image: write compact JSON followed by
 //! `\n`, rewind the inherited unlinked regular file, then exec. The incoming
-//! image consumes only the first line, so pretty-printed multi-line JSON parses
-//! just its opening brace and fails closed rather than adopting anything.
+//! image reads one bounded JSON object and rejects trailing non-whitespace.
 //!
 //! Only the pty master fd is carried per Run. The reader and writer fds of a
 //! native Run both refer to the same open file description as the master, so
@@ -15,30 +14,37 @@
 //! cloexec reader, write input directly to the master) exactly as the spawn
 //! path does.
 
-#![allow(dead_code)]
-
 use std::{
     collections::HashSet,
     os::fd::{AsRawFd, OwnedFd, RawFd},
     path::Path,
-    process::{Child, Command, Stdio},
-    thread,
+    process::Command,
     time::{Duration, Instant},
 };
 
 use serde::{Deserialize, Serialize};
 
-use ctxmux_protocol::{DaemonInstanceId, PROTOCOL_VERSION, RunId};
+use ctxmux_protocol::{DaemonInstanceId, MAX_FRAME_BYTES, PROTOCOL_VERSION, RunId};
 
 use crate::{
-    ResourceLimits, creation::HandoffStopOperation, native_control::HandoffInputState,
+    ResourceLimits,
+    creation::HandoffStopOperation,
+    native_control::HandoffInputState,
+    short_command::{self, CaptureLimits},
     terminal_checkpoint::HandoffTerminal,
 };
 
 /// The format emitted by this image. The old public token describes only
 /// what a qualified generation-25 owner can transfer into this image.
-pub const HANDOFF_SCHEMA: &str = "ctxmux.daemon-handoff.v22";
+pub const HANDOFF_SCHEMA: &str = "ctxmux.daemon-handoff.v23";
+const ORIGINAL_PROTOCOL: u16 = 25;
 const ORIGINAL_SCHEMA: &str = "ctxmux.daemon-handoff.v20";
+// Both the public declaration and the inherited manifest reader use this set.
+// Generation 31 reused v22 for incompatible cursor and reply semantics.
+const READERS: &[(u16, &str)] = &[
+    (ORIGINAL_PROTOCOL, ORIGINAL_SCHEMA),
+    (PROTOCOL_VERSION, HANDOFF_SCHEMA),
+];
 const CONTRACT_SCHEMA: &str = "ctxmux.handoff-contract.v1";
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,17 +71,26 @@ impl Contract {
             protocol: PROTOCOL_VERSION,
             state_schema: crate::persistence::SCHEMA_VERSION,
             writes: HANDOFF_SCHEMA.into(),
-            accepts: vec![
-                Source {
-                    protocol: 25,
-                    handoff: ORIGINAL_SCHEMA.into(),
-                },
-                Source {
-                    protocol: PROTOCOL_VERSION,
-                    handoff: HANDOFF_SCHEMA.into(),
-                },
-            ],
+            accepts: READERS
+                .iter()
+                .map(|&(protocol, handoff)| Source {
+                    protocol,
+                    handoff: handoff.into(),
+                })
+                .collect(),
         }
+    }
+
+    fn reader(&self, protocol: u16) -> Option<&str> {
+        self.accepts
+            .iter()
+            .find(|source| source.protocol == protocol)
+            .map(|source| source.handoff.as_str())
+    }
+
+    fn header_suffix(&self) -> String {
+        let legacy = self.reader(ORIGINAL_PROTOCOL).unwrap_or(&self.writes);
+        format!(" (protocol {}, handoff {legacy})", self.protocol)
     }
 }
 
@@ -86,89 +101,51 @@ pub fn version_token() -> String {
 pub fn version_output() -> String {
     let contract = Contract::current();
     format!(
-        "ctxmuxd {} (protocol {}, {})\n{}",
+        "ctxmuxd {}{}\n{}",
         env!("CARGO_PKG_VERSION"),
-        contract.protocol,
-        version_token(),
+        contract.header_suffix(),
         serde_json::to_string(&contract).expect("fixed handoff declaration")
     )
 }
 
-// An old token alone cannot identify a writer. Two incompatible store formats
+// A legacy token alone cannot identify a writer. Two incompatible store formats
 // have used the same token. Qualify the protocol, store and manifest together.
-fn accepts_current(text: &str) -> bool {
-    let Some((header, record)) = text.trim_end().split_once('\n') else {
-        return false;
+fn validate_target(text: &str) -> Result<(), String> {
+    let mut lines = text.lines();
+    let header = lines.next().unwrap_or_default();
+    let Some(record) = lines.next() else {
+        return Err("declares no directional handoff contract".into());
     };
-    let Some((product, suffix)) = header.split_once(" (protocol ") else {
-        return false;
-    };
-    let Ok(target) = serde_json::from_str::<Contract>(record) else {
-        return false;
-    };
-    product
-        .strip_prefix("ctxmuxd ")
-        .is_some_and(|v| !v.is_empty() && !v.contains(char::is_whitespace))
-        && target.schema == CONTRACT_SCHEMA
-        && target.state_schema == crate::persistence::SCHEMA_VERSION
-        && target.protocol > 0
-        && target
-            .accepts
-            .iter()
-            .any(|source| suffix == format!("{}, handoff {})", target.protocol, source.handoff))
-        && target
-            .accepts
-            .iter()
-            .any(|source| source.protocol == target.protocol && source.handoff == target.writes)
-        && target
-            .accepts
-            .iter()
-            .any(|source| source.protocol == PROTOCOL_VERSION && source.handoff == HANDOFF_SCHEMA)
-}
-
-/// Recover the handoff schema from a `ctxmuxd --version` line, if it declares one.
-///
-/// `None` means the binary named no schema — an older image that predates
-/// [`version_token`]. That is deliberately indistinguishable from "incompatible"
-/// to the caller: a binary that cannot state what it accepts cannot be verified,
-/// and the only safe reading of an unverifiable exec target is to refuse it.
-pub fn schema_of_version_output(text: &str) -> Option<&str> {
-    let rest = text.split_once("handoff ")?.1;
-    let end = rest.find([')', '\n'])?;
-    Some(rest[..end].trim())
-}
-
-/// How long the upgrade target gets to answer `--version` before we give up.
-const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
-const VERSION_PROBE_POLL: Duration = Duration::from_millis(10);
-
-/// Run a command to completion under [`VERSION_PROBE_TIMEOUT`], killing it if it
-/// overruns. Separated from [`verify_exec_target`] so the bounded-wait mechanics
-/// stay out of the way of the compatibility decision the caller is making.
-fn run_bounded(exe: &Path, mut child: Child) -> Result<Vec<u8>, String> {
-    let deadline = Instant::now() + VERSION_PROBE_TIMEOUT;
-    loop {
-        let overrun = match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if Instant::now() < deadline => {
-                thread::sleep(VERSION_PROBE_POLL);
-                continue;
-            }
-            Ok(None) => format!(
-                "{} --version did not answer within {VERSION_PROBE_TIMEOUT:?}",
-                exe.display()
-            ),
-            Err(error) => format!("cannot await {} --version: {error}", exe.display()),
-        };
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(overrun);
+    let target = serde_json::from_str::<Contract>(record)
+        .map_err(|error| format!("declares an invalid handoff contract: {error}"))?;
+    let mut protocols = HashSet::new();
+    if lines.next().is_some()
+        || target.schema != CONTRACT_SCHEMA
+        || !header
+            .strip_prefix("ctxmuxd ")
+            .and_then(|line| line.strip_suffix(&target.header_suffix()))
+            .is_some_and(|version| !version.is_empty() && !version.contains(char::is_whitespace))
+        || target.accepts.iter().any(|source| {
+            source.protocol == 0 || source.handoff.is_empty() || !protocols.insert(source.protocol)
+        })
+        || target.reader(target.protocol) != Some(&target.writes)
+    {
+        return Err("declares an inconsistent handoff contract".into());
     }
-    child
-        .wait_with_output()
-        .map(|output| output.stdout)
-        .map_err(|error| format!("cannot read {} --version: {error}", exe.display()))
+    if target.state_schema != crate::persistence::SCHEMA_VERSION
+        || target.reader(PROTOCOL_VERSION) != Some(HANDOFF_SCHEMA)
+    {
+        return Err(format!(
+            "protocol {} writes {} with state schema {} and does not accept this source",
+            target.protocol, target.writes, target.state_schema
+        ));
+    }
+    Ok(())
 }
+
+/// The existing upgrade worker permits two seconds for the complete probe,
+/// including exit status and EOF on pipes inherited by any helper descendants.
+const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Ask an upgrade target whether it can read the manifest we are about to write.
 ///
@@ -185,27 +162,34 @@ fn run_bounded(exe: &Path, mut child: Child) -> Result<Vec<u8>, String> {
 /// answer within [`VERSION_PROBE_TIMEOUT`], declares no schema, or declares one
 /// this image would reject.
 pub fn verify_exec_target(exe: &Path) -> Result<(), String> {
-    let child = Command::new(exe)
-        .arg("--version")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|error| format!("cannot run {} --version: {error}", exe.display()))?;
-    let stdout = run_bounded(exe, child)?;
-    let text = String::from_utf8_lossy(&stdout);
-    match schema_of_version_output(&text) {
-        Some(_) if accepts_current(&text) => Ok(()),
-        Some(other) => Err(format!(
-            "{} accepts handoff schema {other}, this image writes {HANDOFF_SCHEMA} and needs a matching protocol and durable format declaration",
-            exe.display()
-        )),
-        None => Err(format!(
-            "{} declares no handoff schema, so it cannot be verified to accept {HANDOFF_SCHEMA}",
-            exe.display()
-        )),
+    // The probe returns a control declaration, independent of Run population
+    // and output. Fund one protocol frame per stream, and never accept a
+    // truncated declaration. The shared helper owns the process group until
+    // both pipes close, including when the executable exits before a writer.
+    let output = short_command::run(
+        Command::new(exe).arg("--version"),
+        Instant::now() + VERSION_PROBE_TIMEOUT,
+        CaptureLimits {
+            stdout_bytes: MAX_FRAME_BYTES,
+            stderr_bytes: MAX_FRAME_BYTES,
+        },
+    )
+    .map_err(|error| format!("{} --version: {error}", exe.display()))?;
+    if !output.status.success() {
+        return Err(format!(
+            "{} --version failed with {}",
+            exe.display(),
+            output.status
+        ));
     }
+    let text = std::str::from_utf8(&output.stdout)
+        .map_err(|error| format!("{} --version is not UTF-8: {error}", exe.display()))?;
+    validate_target(text).map_err(|reason| format!(
+        "{} {reason}, this image writes {HANDOFF_SCHEMA} with protocol {PROTOCOL_VERSION} and state schema {}",
+        exe.display(), crate::persistence::SCHEMA_VERSION,
+    ))
 }
+
 // Upgrade budgets belong to the runtime policy. Complete settled receipts cross
 // the same-incarnation boundary; exceeding a budget must abort before extraction.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -233,6 +217,8 @@ pub struct HandoffSocketIdentity {
 pub struct HandoffClosedInput {
     pub run_id: RunId,
     pub resize_revision: u64,
+    // The v20 writer had no last confirmed geometry for an exited PTY.
+    pub current_size: Option<ctxmux_protocol::TerminalSize>,
     pub input_state: HandoffInputState,
 }
 
@@ -246,6 +232,7 @@ pub struct HandoffRun<T = HandoffTerminal> {
     pub terminal: Option<T>,
 }
 
+#[cfg(test)]
 impl HandoffManifest {
     pub fn new(
         epoch: String,
@@ -390,6 +377,15 @@ impl<T> HandoffManifest<T> {
                 .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
         }
         for run in &self.closed_inputs {
+            if run
+                .current_size
+                .is_some_and(|size| size.rows == 0 || size.cols == 0)
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "handoff closed PTY dimensions must be nonzero",
+                ));
+            }
             if !run_ids.insert(run.run_id) {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
@@ -445,8 +441,8 @@ impl<T> HandoffManifest<T> {
 ///
 /// # Errors
 ///
-/// Returns an error if the descriptor cannot be read or the content is not a
-/// current-schema manifest.
+/// Returns an error for unreadable descriptors, unqualified formats or
+/// malformed or unfunded state.
 pub(crate) fn read_manifest(fd: OwnedFd, limit: u64) -> std::io::Result<HandoffManifest> {
     use std::io::Read;
     let manifest_fd = fd.as_raw_fd();
@@ -463,7 +459,7 @@ pub(crate) fn read_manifest(fd: OwnedFd, limit: u64) -> std::io::Result<HandoffM
     }
     let manifest: HandoffManifest = serde_json::from_slice(&buf)
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
-    if !matches!(manifest.schema.as_str(), HANDOFF_SCHEMA | ORIGINAL_SCHEMA) {
+    if !READERS.iter().any(|&(_, schema)| schema == manifest.schema) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "unknown handoff manifest schema",
@@ -754,7 +750,7 @@ mod tests {
         reason = "one exact schema-shape oracle lists every field; splitting the list obscures drift review"
     )]
     fn takeover_contract_pins_the_token_and_manifest_shape() {
-        assert_eq!(HANDOFF_SCHEMA, "ctxmux.daemon-handoff.v22");
+        assert_eq!(HANDOFF_SCHEMA, "ctxmux.daemon-handoff.v23");
         // Pin the serialized shape separately from the durable format that the
         // same token also protects. An incompatible change is fenced by the
         // outgoing daemon before extraction and checked again by the reader.
@@ -921,20 +917,29 @@ mod tests {
         );
     }
 
+    fn accepts_current(text: &str) -> bool {
+        validate_target(text).is_ok()
+    }
+
     #[test]
     fn a_version_line_round_trips_through_its_own_parser() {
-        // Printer and parser must not drift: if --version stops declaring what
-        // schema_of_version_output looks for, every upgrade target reads as
-        // unverifiable and no upgrade can ever proceed.
         let line = version_output();
-        assert_eq!(schema_of_version_output(&line), Some(ORIGINAL_SCHEMA));
+        assert!(
+            line.lines()
+                .next()
+                .unwrap()
+                .ends_with(", handoff ctxmux.daemon-handoff.v20)")
+        );
         assert!(accepts_current(&line));
         assert!(accepts_current(&format!("{line}\n")));
+        assert!(!accepts_current(&format!("{line}\nextra\n")));
+        assert!(!accepts_current(&format!("{line}\n\n")));
         let (header, record) = line.split_once('\n').unwrap();
         assert!(!accepts_current(header));
-        assert!(!accepts_current(
-            &line.replace("protocol 31", "protocol 30")
-        ));
+        assert!(!accepts_current(&line.replace(
+            &format!("protocol {PROTOCOL_VERSION}"),
+            "protocol 30"
+        )));
         assert!(!accepts_current(&line.replace(
             "handoff ctxmux.daemon-handoff.v20",
             "handoff unqualified"
@@ -956,17 +961,14 @@ mod tests {
         // A binary predating the token declares nothing — which must not read as
         // a match, or the probe would wave through exactly the image it exists
         // to catch.
-        assert_eq!(
-            schema_of_version_output("ctxmuxd 0.1.0 (protocol 16)"),
-            None
-        );
+        assert!(!accepts_current("ctxmuxd 0.1.0 (protocol 16)"));
     }
 
     #[test]
     fn target_can_add_readers_without_qualifying_the_reverse_direction() {
         let mut target = Contract::current();
         target.protocol += 1;
-        target.writes = "ctxmux.daemon-handoff.v23".into();
+        target.writes = "ctxmux.daemon-handoff.v24".into();
         target.accepts.reverse();
         target.accepts.push(Source {
             protocol: target.protocol,
@@ -974,9 +976,8 @@ mod tests {
         });
         let declare = |target: &Contract| {
             format!(
-                "ctxmuxd 0.2.0 (protocol {}, {})\n{}",
-                target.protocol,
-                version_token(),
+                "ctxmuxd 0.2.0{}\n{}",
+                target.header_suffix(),
                 serde_json::to_string(target).unwrap()
             )
         };
@@ -998,7 +999,7 @@ mod tests {
         // be trusted with every live Run.
         let error = verify_exec_target(Path::new("/bin/echo")).unwrap_err();
         assert!(
-            error.contains("declares no handoff schema"),
+            error.contains("declares no directional handoff contract"),
             "unexpected refusal: {error}"
         );
         // A target that cannot even be run is likewise a refusal, not a panic.

@@ -1477,6 +1477,7 @@ fn perform_exec_upgrade(
                     closed_inputs.push(crate::handoff::HandoffClosedInput {
                         run_id: run.id,
                         resize_revision: run.handoff_resize_revision()?,
+                        current_size: control.confirmed_size(),
                         input_state: control.handoff_input_state()?,
                     });
                 }
@@ -2736,7 +2737,7 @@ impl RunManager {
         }
         let mut closed_inputs: HashMap<_, _> = closed_inputs
             .into_iter()
-            .map(|run| (run.run_id, (run.input_state, run.resize_revision)))
+            .map(|run| (run.run_id, run))
             .collect();
         let mut runs = Vec::with_capacity(recovered.len());
         let mut registrations = Vec::with_capacity(adopt.len());
@@ -2764,15 +2765,16 @@ impl RunManager {
             } else {
                 let (control, resize_revision) = closed_inputs
                     .remove(&recovered.info.id)
-                    .map(|(input_state, revision)| {
+                    .map(|closed| {
                         (
                             RunControl::Native(NativeControlOwner::closed_with_input_state(
-                                recovered.info.id,
-                                input_state,
+                                closed.run_id,
+                                closed.input_state,
+                                closed.current_size,
                                 native_input_drains.clone(),
                                 native_runs.owner_wake(),
                             )),
-                            revision,
+                            closed.resize_revision,
                         )
                     })
                     .unzip();

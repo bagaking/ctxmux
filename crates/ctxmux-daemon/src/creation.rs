@@ -2003,7 +2003,7 @@ impl RunRegistry {
     pub(crate) fn recovered_with_handoff_and_stats(
         runs: Vec<(CreateOperationKey, Arc<Run>, Arc<AtomicU64>)>,
         stop_operations: Vec<HandoffStopOperation>,
-        closed_inputs: HashMap<RunId, (HandoffInputState, u64)>,
+        closed_inputs: HashMap<RunId, crate::handoff::HandoffClosedInput>,
         qualification_stats: QualificationStats,
         resources: ResourceLimits,
         input_drains: &crate::native_control::InputDrainGate,
@@ -2013,17 +2013,24 @@ impl RunRegistry {
         {
             let mut state = write_lock(&registry.state);
             state.control_budget = input_drains.control_budget();
-            for (id, (input_state, resize_revision)) in closed_inputs {
+            for closed in closed_inputs.into_values() {
+                let crate::handoff::HandoffClosedInput {
+                    run_id: id,
+                    resize_revision,
+                    current_size,
+                    input_state,
+                } = closed;
                 let service = crate::native_service::NativeService::new(true);
                 let after = input_state.terminal_replies.covers_after_output_byte;
                 let through = input_state.terminal_replies.through_output_byte;
                 let input = if input_state == HandoffInputState::coverage(after, through) {
-                    service.confirm_empty_closed_input();
+                    service.confirm_empty_closed_input(current_size);
                     ClosedInput::Coverage { after, through }
                 } else {
                     let owner = NativeControlOwner::closed_with_input_state(
                         id,
                         input_state,
+                        current_size,
                         input_drains.clone(),
                         owner_wake.clone(),
                     );
@@ -2739,6 +2746,10 @@ impl RunRegistry {
                 Ok(crate::handoff::HandoffClosedInput {
                     run_id: *id,
                     resize_revision: entry.resize_revision,
+                    current_size: entry
+                        .service
+                        .as_ref()
+                        .and_then(crate::native_service::NativeService::current_size),
                     input_state,
                 })
             })
@@ -2760,6 +2771,10 @@ impl RunRegistry {
                 NativeControlOwner::closed_with_input_state(
                     id,
                     HandoffInputState::coverage(*after, *through),
+                    entry
+                        .service
+                        .as_ref()
+                        .and_then(crate::native_service::NativeService::current_size),
                     input_drains.clone(),
                     owner_wake.clone(),
                 )

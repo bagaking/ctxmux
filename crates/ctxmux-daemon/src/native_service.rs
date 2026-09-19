@@ -77,8 +77,15 @@ impl NativeService {
         mutex_lock(&self.0.snapshot).clone()
     }
 
-    pub(crate) fn confirm_empty_closed_input(&self) {
-        self.update(|snapshot| snapshot.input.completed_input_bytes = Some(0));
+    pub(crate) fn confirm_empty_closed_input(&self, size: Option<ctxmux_protocol::TerminalSize>) {
+        self.update(|snapshot| {
+            snapshot.input.completed_input_bytes = Some(0);
+            snapshot.input.current_size = size;
+        });
+    }
+
+    pub(crate) fn current_size(&self) -> Option<ctxmux_protocol::TerminalSize> {
+        mutex_lock(&self.0.snapshot).input.current_size
     }
 
     pub(crate) fn update_input(&self, input: NativeInputStatus) {

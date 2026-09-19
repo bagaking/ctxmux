@@ -273,7 +273,7 @@ async fn terminal_reply_using_the_last_queue_slot_preserves_a_completed_user_rec
         limits.input_result_entries,
         limits.input_result_bytes,
         HandoffInputState::empty(),
-        false,
+        None,
     );
     let key = InputOperationKey::new("A").unwrap();
     let first = owner

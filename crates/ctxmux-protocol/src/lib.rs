@@ -17,7 +17,7 @@ pub use terminal_replay::{
 };
 
 /// Current protocol generation developed in this repository.
-pub const PROTOCOL_VERSION: u16 = 31;
+pub const PROTOCOL_VERSION: u16 = 32;
 
 /// Enumerate only currently owned live Runs with the standard List cursor.
 pub const RUNTIME_CAPABILITY_NATIVE_LIST_LIVE: &str = "native.list_live";
@@ -2997,7 +2997,7 @@ mod tests {
     fn generation_20_service_facts_preserve_lifecycle_and_nullable_authority() {
         use super::{NativeInputPhase, NativeOwnerStatus, NativeServiceFailure};
 
-        assert_eq!(PROTOCOL_VERSION, 31);
+        assert_eq!(PROTOCOL_VERSION, 32);
         let mut run = sample_run_info();
         let service = run.native_service.as_mut().unwrap();
         service.revision = 7;

@@ -88,8 +88,7 @@ async fn actual_old_target_is_refused_before_extract_and_private_runs_keep_ackno
         }
     };
     assert!(
-        reason.contains("accepts handoff schema")
-            && reason.contains(crate::handoff::HANDOFF_SCHEMA)
+        reason.contains("this image writes") && reason.contains(crate::handoff::HANDOFF_SCHEMA)
     );
     assert_eq!(observations.len(), 2);
     for (before, after, bytes, expected) in observations {
