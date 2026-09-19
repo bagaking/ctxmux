@@ -30,6 +30,7 @@ use crate::{
     CHILD_CONTROL_POLL, NativeWaitFailure, PendingChild, Run, STOP_FORCED_TIMEOUT,
     STOP_GRACEFUL_TIMEOUT, exit_state, mutex_lock,
     native_control::{ChildCommand, HandoffInputState, NativeControlOwner, StopOwnerResult},
+    native_output::{NativeOutputTurn, OutputTurnWait},
     native_session::NativeSession,
     qualification_stats::GaugeGuard,
 };
@@ -319,7 +320,7 @@ impl NativeRunRegistration {
             control: control.clone(),
             _child_authority: child.clone(),
             output: Some(OutputOwner {
-                paused: false,
+                pause: None,
                 pending_offer: false,
                 shared_output_retry: None,
                 reader: self
@@ -738,11 +739,26 @@ struct NativeEntry {
 
 struct OutputOwner {
     reader: File,
-    paused: bool,
+    pause: Option<OutputPause>,
     pending_offer: bool,
     shared_output_retry: Option<Instant>,
     _control: NativeControlOwner,
     _guard: GaugeGuard,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum OutputPause {
+    Pressure,
+    ReadableJournal,
+}
+
+impl OutputOwner {
+    fn needs_recheck(&self) -> bool {
+        (self.pause.is_some() || self.pending_offer)
+            && self
+                .shared_output_retry
+                .is_none_or(|retry| retry <= Instant::now())
+    }
 }
 
 enum Lifecycle {
@@ -1016,7 +1032,7 @@ fn owner_main(
                 diagnostics,
                 resources,
                 &mut descriptors,
-                std::mem::take(&mut readiness.entries),
+                (std::mem::take(&mut readiness.entries), fair_start),
             ) {
                 Ok(readiness) => readiness,
                 Err(reason) => return reason,
@@ -1791,46 +1807,40 @@ fn poll_outputs(
     diagnostics: &OwnerDiagnostics,
     resources: crate::ResourceLimits,
     descriptors: &mut PollFdBuffer,
-    mut ready: Vec<(bool, bool)>,
+    (mut ready, fair_start): (Vec<(bool, bool)>, usize),
 ) -> Result<PollReadiness, NativeServiceFailure> {
     let mut input_files = Vec::new();
-    for (index, entry) in entries.iter_mut().enumerate() {
+    let mut retry = None;
+    let count = entries.len();
+    let start = fair_start % count.max(1);
+    let (earlier, later) = entries.split_at_mut(start);
+    for (index, entry) in (start..).zip(later).chain((0..).zip(earlier)) {
         entry
             .control
             .progress_empty_input(resources.input_turn_commands);
         if let Some(file) = entry.control.input_poll_file() {
             input_files.push((index, file));
         }
-        if let Some(output) = &mut entry.output
-            && let Some(run) = entry.run.upgrade()
+        if retry.is_none()
+            && entry.output.as_ref().is_some_and(|output| {
+                output.pause == Some(OutputPause::ReadableJournal) && output.needs_recheck()
+            })
         {
-            let pressure = if (output.paused || output.pending_offer)
-                && output
-                    .shared_output_retry
-                    .is_none_or(|retry| retry <= Instant::now())
-            {
-                output.shared_output_retry = None;
-                match run.try_output_turn() {
-                    Ok((turn, capacity)) => {
-                        output.paused = capacity == 0;
-                        output.pending_offer = turn.has_unoffered();
-                        if turn.journal_unavailable() {
-                            output.shared_output_retry =
-                                Some(Instant::now() + SHARED_OUTPUT_RECHECK_INTERVAL);
-                        }
-                        Some(output.paused)
-                    }
-                    Err(wait) => {
-                        output.paused = true;
-                        wait.pressure()
-                    }
-                }
-            } else {
-                Some(output.paused)
-            };
-            // A disk-pressure transition wakes this existing owner even when
-            // the child is quiet. No additional output-turn lock is acquired.
-            run.native_output_pressure(pressure);
+            retry = Some(index);
+        } else {
+            recheck_output(entry, false);
+        }
+    }
+    let mut observed_wake = false;
+    let mut read_before_poll = None;
+    if let Some(index) = retry {
+        // Only one previously ready reader can use its regained turn early.
+        // A pending control edge still runs before any new PTY work.
+        observed_wake = consume_owner_wake(wake_reader)?;
+        let lifecycle_due = poll_deadline(entries, signal_driven)
+            .is_some_and(|deadline| deadline <= Instant::now());
+        if recheck_output(&mut entries[index], !observed_wake && !lifecycle_due) {
+            read_before_poll = Some(index);
         }
     }
     let deadline = poll_deadline(entries, signal_driven);
@@ -1840,7 +1850,7 @@ fn poll_outputs(
         entry
             .output
             .as_ref()
-            .filter(|output| !output.paused)
+            .filter(|output| output.pause.is_none())
             .map(|output| (index, &output.reader))
     });
     let mut poll_fds = descriptors.take();
@@ -1857,10 +1867,16 @@ fn poll_outputs(
             .iter()
             .map(|(_, file)| PollFd::new(&**file, PollFlags::OUT)),
     );
-    let timeout = deadline.map(|deadline| {
-        Timespec::try_from(deadline.saturating_duration_since(Instant::now()))
-            .expect("native poll duration fits Timespec")
-    });
+    // The early turn may have closed the only reader. Return to the owner to
+    // process that closure even if there is no remaining pollable output.
+    let timeout = if observed_wake || read_before_poll.is_some() {
+        Some(Timespec::default())
+    } else {
+        deadline.map(|deadline| {
+            Timespec::try_from(deadline.saturating_duration_since(Instant::now()))
+                .expect("native poll duration fits Timespec")
+        })
+    };
     // Poll errno injection is test-only; the shipped syscall has no override.
     #[cfg(test)]
     let injected = mutex_lock(&diagnostics.poll_error).take();
@@ -1873,21 +1889,25 @@ fn poll_outputs(
     ready.resize(entries.len(), (false, false));
     let owner_woken = match poll_result {
         Ok(count) => {
-            let woken = count == 0
+            let woken = observed_wake
+                || (count == 0 && read_before_poll.is_none())
                 || poll_fds[0]
                     .revents()
                     .intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL);
             let terminal = PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL;
             let (output_fds, input_fds) = poll_fds[1..].split_at(output_count);
             for ((index, _), fd) in outputs.zip(output_fds) {
-                ready[index].0 = fd.revents().intersects(PollFlags::IN | terminal);
+                // Keep observing this FD for later bytes, but its early
+                // attempt already used the current batch's output turn.
+                ready[index].0 = read_before_poll != Some(index)
+                    && fd.revents().intersects(PollFlags::IN | terminal);
             }
             for ((index, _), fd) in input_files.iter().zip(input_fds) {
                 ready[*index].1 = fd.revents().intersects(PollFlags::OUT | terminal);
             }
             woken
         }
-        Err(Errno::INTR) => false,
+        Err(Errno::INTR) => observed_wake,
         Err(error) => {
             let _ = crate::diagnostics::record(format_args!(
                 "ctxmuxd daemon-wide native poll failed: {error}"
@@ -1909,6 +1929,50 @@ fn poll_outputs(
         owner_woken,
         deadline,
     })
+}
+
+fn recheck_output(entry: &mut NativeEntry, read_on_admission: bool) -> bool {
+    let Some(output) = &mut entry.output else {
+        return false;
+    };
+    let Some(run) = entry.run.upgrade() else {
+        return false;
+    };
+    if !output.needs_recheck() {
+        run.native_output_pressure(Some(output.pause.is_some()));
+        return false;
+    }
+    output.shared_output_retry = None;
+    match run.try_output_turn() {
+        Ok((turn, capacity)) => {
+            output.pending_offer = turn.has_unoffered();
+            if capacity == 0 {
+                output.pause.get_or_insert(OutputPause::Pressure);
+                if turn.journal_unavailable() {
+                    output.shared_output_retry =
+                        Some(Instant::now() + SHARED_OUTPUT_RECHECK_INTERVAL);
+                }
+                drop(turn);
+                run.native_output_pressure(Some(true));
+                return false;
+            }
+            output.pause = None;
+            if read_on_admission {
+                run.native_output_pressure(Some(false));
+                if !read_admitted_output(&run, output, &mut entry.terminal, turn, capacity) {
+                    entry.output = None;
+                }
+                return true;
+            }
+            drop(turn);
+            run.native_output_pressure(Some(false));
+        }
+        Err(wait) => {
+            output.pause.get_or_insert(OutputPause::Pressure);
+            run.native_output_pressure(wait.pressure());
+        }
+    }
+    false
 }
 
 fn consume_owner_wake(wake_reader: &mut UnixStream) -> Result<bool, NativeServiceFailure> {
@@ -1987,55 +2051,70 @@ fn read_ready_outputs(
         let (turn, capacity) = match run.try_output_turn() {
             Ok(admitted) => admitted,
             Err(wait) => {
-                output.paused = true;
+                output.pause = Some(match wait {
+                    OutputTurnWait::SharedJournal => OutputPause::ReadableJournal,
+                    OutputTurnWait::RunOwner => OutputPause::Pressure,
+                });
                 run.native_output_pressure(wait.pressure());
                 continue;
             }
         };
-        let capacity = capacity.min(OUTPUT_READ_BUFFER_BYTES);
         run.native_output_pressure(Some(capacity == 0));
         if capacity == 0 {
-            output.paused = true;
+            output.pause = Some(OutputPause::Pressure);
             if turn.journal_unavailable() {
                 output.shared_output_retry = Some(Instant::now() + SHARED_OUTPUT_RECHECK_INTERVAL);
             }
             continue;
         }
-        let mut buffer = [0_u8; OUTPUT_READ_BUFFER_BYTES];
-        match output.reader.read(&mut buffer[..capacity]) {
-            Ok(0) => {
-                run.native_output_closed(None);
-                entry.output = None;
-            }
-            Ok(read) => {
-                output.pending_offer = turn.record(&buffer[..read]);
-                if let Some(terminal) = entry.terminal.as_mut() {
-                    terminal.deadline = Instant::now() + OUTPUT_DRAIN_TIMEOUT;
-                }
-            }
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
-                ) => {}
-            Err(error) if error.raw_os_error() == Some(Errno::IO.raw_os_error()) => {
-                run.native_output_closed(None);
-                entry.output = None;
-            }
-            Err(error) => {
-                run.native_output_closed(Some(&error.to_string()));
-                let _ = crate::diagnostics::record(format_args!(
-                    "ctxmuxd PTY read failed for {}: {error}",
-                    run.id
-                ));
-                entry.output = None;
-            }
+        if !read_admitted_output(&run, output, &mut entry.terminal, turn, capacity) {
+            entry.output = None;
         }
     }
     readiness.next_entry = count;
     readiness.owner_woken = owner_work_pending()?;
     *fair_start = (start + 1) % count;
     Ok(())
+}
+
+fn read_admitted_output(
+    run: &Run,
+    output: &mut OutputOwner,
+    terminal: &mut Option<PendingTerminal>,
+    turn: NativeOutputTurn<'_>,
+    capacity: usize,
+) -> bool {
+    let mut buffer = [0_u8; OUTPUT_READ_BUFFER_BYTES];
+    let capacity = capacity.min(buffer.len());
+    match output.reader.read(&mut buffer[..capacity]) {
+        Ok(0) => run.native_output_closed(None),
+        Ok(read) => {
+            output.pending_offer = turn.record(&buffer[..read]);
+            if let Some(terminal) = terminal {
+                terminal.deadline = Instant::now() + OUTPUT_DRAIN_TIMEOUT;
+            }
+            return true;
+        }
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+            ) =>
+        {
+            return true;
+        }
+        Err(error) if error.raw_os_error() == Some(Errno::IO.raw_os_error()) => {
+            run.native_output_closed(None);
+        }
+        Err(error) => {
+            run.native_output_closed(Some(&error.to_string()));
+            let _ = crate::diagnostics::record(format_args!(
+                "ctxmuxd PTY read failed for {}: {error}",
+                run.id
+            ));
+        }
+    }
+    false
 }
 
 fn preserve_shutdown_authority(entries: &mut Vec<NativeEntry>, queued: &mut VecDeque<WorkerJob>) {
@@ -4674,7 +4753,7 @@ mod tests {
                 &super::OwnerDiagnostics::default(),
                 resources,
                 &mut descriptors,
-                Vec::new(),
+                (Vec::new(), 0),
             )
             .unwrap();
             super::read_ready_outputs(&mut entries, &mut readiness, resources, &mut 0, || {
@@ -4771,7 +4850,7 @@ mod tests {
             &super::OwnerDiagnostics::default(),
             resources,
             &mut super::PollFdBuffer::default(),
-            ready_storage,
+            (ready_storage, 0),
         )
         .unwrap();
         assert!(!ready.lifecycle_due());
@@ -4850,7 +4929,7 @@ mod tests {
             &super::OwnerDiagnostics::default(),
             crate::ResourceLimits::DEFAULT,
             &mut super::PollFdBuffer::default(),
-            Vec::new(),
+            (Vec::new(), 0),
         )
         .unwrap();
         assert!(
@@ -4951,7 +5030,7 @@ mod tests {
             &super::OwnerDiagnostics::default(),
             crate::ResourceLimits::DEFAULT,
             &mut super::PollFdBuffer::default(),
-            Vec::new(),
+            (Vec::new(), 0),
         )
         .unwrap();
         super::read_ready_outputs(

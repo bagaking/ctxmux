@@ -102,7 +102,7 @@ fn unrelated_unlock_preserves_transition_deferral() {
 )]
 fn shared_journal_wait_keeps_service_and_original_pty_bytes() {
     use super::super::{
-        OwnerDiagnostics, OwnerWake, PollFdBuffer, consume_owner_wake, poll_outputs,
+        OutputPause, OwnerDiagnostics, OwnerWake, PollFdBuffer, consume_owner_wake, poll_outputs,
         read_ready_outputs,
     };
 
@@ -155,7 +155,7 @@ fn shared_journal_wait_keeps_service_and_original_pty_bytes() {
             &diagnostics,
             resources,
             &mut descriptors,
-            Vec::new(),
+            (Vec::new(), 0),
         )
         .unwrap();
         if ready.owner_woken {
@@ -171,7 +171,7 @@ fn shared_journal_wait_keeps_service_and_original_pty_bytes() {
     let journal = run.durable_output.get().unwrap().published();
     let held = crate::mutex_lock(journal);
     read_turn(&mut entries, &mut ready);
-    assert!(entries[0].output.as_ref().unwrap().paused);
+    assert!(entries[0].output.as_ref().unwrap().pause == Some(OutputPause::ReadableJournal));
     assert_eq!(run.info().latest_output_bytes, 0);
     assert!(matches!(
         run.info().native_service.unwrap().output,
@@ -196,21 +196,46 @@ fn shared_journal_wait_keeps_service_and_original_pty_bytes() {
     ));
 
     drop(held);
-    let deadline = Instant::now() + Duration::from_secs(2);
-    let mut ready = loop {
-        let ready = poll_turn(&mut entries);
-        if ready.entries[0].0 {
-            break ready;
-        }
-        assert!(Instant::now() < deadline, "original PTY became ready");
+    wake.wake();
+    let ready_after_wake = poll_turn(&mut entries);
+    assert!(ready_after_wake.owner_woken && ready_after_wake.entries[0].0);
+    assert_eq!(
+        run.info().latest_output_bytes,
+        0,
+        "control still goes first"
+    );
+    entries[0].output.as_mut().unwrap().pause = Some(OutputPause::ReadableJournal);
+    // The persistence wake is independent of the read qualification. With no
+    // control wake pending, use the already readable PTY under the fresh turn.
+    let (_quiet, mut quiet_reader) = OwnerWake::pair().unwrap();
+    let mut retry = |entries: &mut [_]| {
+        poll_outputs(
+            entries,
+            &mut quiet_reader,
+            &signal_driven,
+            &diagnostics,
+            resources,
+            &mut PollFdBuffer::default(),
+            (Vec::new(), 0),
+        )
+        .unwrap()
     };
-    read_turn(&mut entries, &mut ready);
+    assert!(
+        !retry(&mut entries).entries[0].0,
+        "one output turn was already used"
+    );
     assert_eq!(
         ctxmux_client::replay_bytes(&run.lock_owner(&run.output).replay(0).chunks),
         b"ORIGINAL"
     );
     persistence.barrier().unwrap();
     assert_eq!(run.info().durable_output_bytes, Some(8));
+    // A stale readable hint on a live but drained PTY is consumed on the
+    // first nonblocking attempt. It cannot keep polling an empty read.
+    entries[0].output.as_mut().unwrap().pause = Some(OutputPause::ReadableJournal);
+    assert!(!retry(&mut entries).entries[0].0);
+    assert!(entries[0].output.as_ref().unwrap().pause.is_none());
+    assert_eq!(run.info().latest_output_bytes, 8);
     assert!(matches!(
         run.info().native_service.unwrap().output,
         NativeOutputStatus::Serving {}
