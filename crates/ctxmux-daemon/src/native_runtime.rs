@@ -2297,6 +2297,15 @@ mod tests {
         script: &str,
         failure: NativeWaitFailure,
     ) -> Arc<Run> {
+        spawn_actual_run(owner, script, failure, crate::PersistenceMode::MemoryOnly)
+    }
+
+    fn spawn_actual_run(
+        owner: &NativeRunOwner,
+        script: &str,
+        failure: NativeWaitFailure,
+        persistence_mode: crate::PersistenceMode,
+    ) -> Arc<Run> {
         Run::spawn_with_hooks(
             crate::NativeSpawnConfig {
                 id: RunId::new(),
@@ -2309,7 +2318,7 @@ mod tests {
                     declared_inputs: Vec::new(),
                 },
                 lineage: None,
-                persistence_mode: crate::PersistenceMode::MemoryOnly,
+                persistence_mode,
                 input_drains: crate::native_control::InputDrainGate::default(),
                 native_runs: owner.clone(),
                 terminal_publications: crate::TerminalPublicationOwner::default(),
@@ -4452,6 +4461,16 @@ mod tests {
         commands: &mpsc::SyncSender<super::OwnerCommand>,
         script: &str,
     ) -> (Arc<Run>, super::NativeRunRegistration) {
+        capture_registration(owner, commands, || {
+            spawn_actual_service_run(owner, script, NativeWaitFailure::default())
+        })
+    }
+
+    fn capture_registration(
+        owner: &NativeRunOwner,
+        commands: &mpsc::SyncSender<super::OwnerCommand>,
+        spawn: impl FnOnce() -> Arc<Run>,
+    ) -> (Arc<Run>, super::NativeRunRegistration) {
         // Capture an actual spawn registration at the producer's accepted-send
         // boundary, while its real owner thread and channel remain alive.
         let (capture, registrations) =
@@ -4463,7 +4482,7 @@ mod tests {
             };
             *commands = capture;
         }
-        let late = spawn_actual_service_run(owner, script, NativeWaitFailure::default());
+        let late = spawn();
         let super::OwnerCommand::Register(registration) = registrations.recv().unwrap() else {
             panic!("real registration")
         };

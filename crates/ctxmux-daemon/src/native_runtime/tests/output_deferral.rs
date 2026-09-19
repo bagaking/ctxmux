@@ -95,6 +95,121 @@ fn unrelated_unlock_preserves_transition_deferral() {
     assert_target_wakes(&mut reader);
 }
 
+#[test]
+fn shared_journal_wait_keeps_service_and_original_pty_bytes() {
+    use super::super::{
+        OwnerDiagnostics, OwnerWake, consume_owner_wake, poll_outputs, read_ready_outputs,
+    };
+
+    let owner = NativeRunOwner::default();
+    let commands = super::borrow_owner_commands(&owner);
+    let (run, mut registration) = super::capture_registration(&owner, &commands, || {
+        super::spawn_actual_run(
+            &owner,
+            "stty raw -echo; printf ORIGINAL; exec /bin/cat",
+            NativeWaitFailure::default(),
+            crate::PersistenceMode::PersistentCapable,
+        )
+    });
+    let state = tempfile::tempdir().unwrap();
+    let (persistence, _) = crate::Persistence::open(state.path().join("state")).unwrap();
+    let committed = persistence
+        .insert_start(
+            &ctxmux_protocol::CreateOperationKey::new("journal-wait").unwrap(),
+            &run.persistence_start_info(),
+        )
+        .unwrap();
+    let (wake, mut wake_reader) = OwnerWake::pair().unwrap();
+    run.install_committed_persistence(committed.durable.clone());
+    committed.durable.register_output_wake(wake.clone());
+    run.activate_persistence_after_publication();
+    persistence.barrier().unwrap();
+    run.native_owner_ready();
+
+    let child = registration
+        .child
+        .replace(crate::PendingChild::new(Box::new(super::WatchingChild)))
+        .unwrap();
+    let mut entries = [registration.into_entry()];
+    let reader = &entries[0].output.as_ref().unwrap().reader;
+    let mut fds = [super::super::PollFd::new(
+        reader,
+        super::super::PollFlags::IN,
+    )];
+    let timeout = super::super::Timespec::try_from(Duration::from_secs(2)).unwrap();
+    assert_eq!(super::super::poll(&mut fds, Some(&timeout)).unwrap(), 1);
+    let signal_driven = std::sync::atomic::AtomicBool::new(false);
+    let diagnostics = OwnerDiagnostics::default();
+    let resources = crate::ResourceLimits::DEFAULT;
+    let mut poll_turn = |entries: &mut [_]| {
+        let ready = poll_outputs(
+            entries,
+            &mut wake_reader,
+            &signal_driven,
+            &diagnostics,
+            resources,
+        )
+        .unwrap();
+        if ready.owner_woken {
+            consume_owner_wake(&mut wake_reader).unwrap();
+        }
+        ready
+    };
+    let mut ready = poll_turn(&mut entries);
+    let mut fair_start = 0;
+    let mut read_turn = |entries: &mut [_], ready: &mut _| {
+        read_ready_outputs(entries, ready, resources, &mut fair_start, || Ok(false)).unwrap();
+    };
+    let journal = run.durable_output.get().unwrap().published();
+    let held = crate::mutex_lock(journal);
+    read_turn(&mut entries, &mut ready);
+    assert!(entries[0].output.as_ref().unwrap().paused);
+    assert_eq!(run.info().latest_output_bytes, 0);
+    assert!(matches!(
+        run.info().native_service.unwrap().output,
+        NativeOutputStatus::Serving {}
+    ));
+
+    wake.wake();
+    let retry = poll_turn(&mut entries);
+    assert!(!retry.entries[0].0);
+    assert!(matches!(
+        run.info().native_service.unwrap().output,
+        NativeOutputStatus::Serving {}
+    ));
+
+    run.native_output_pressure(Some(true));
+    wake.wake();
+    let retry = poll_turn(&mut entries);
+    assert!(!retry.entries[0].0);
+    assert!(matches!(
+        run.info().native_service.unwrap().output,
+        NativeOutputStatus::Backpressured {}
+    ));
+
+    drop(held);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut ready = loop {
+        let ready = poll_turn(&mut entries);
+        if ready.entries[0].0 {
+            break ready;
+        }
+        assert!(Instant::now() < deadline, "original PTY became ready");
+    };
+    read_turn(&mut entries, &mut ready);
+    assert_eq!(
+        ctxmux_client::replay_bytes(&run.lock_owner(&run.output).replay(0).chunks),
+        b"ORIGINAL"
+    );
+    persistence.barrier().unwrap();
+    assert_eq!(run.info().durable_output_bytes, Some(8));
+    assert!(matches!(
+        run.info().native_service.unwrap().output,
+        NativeOutputStatus::Serving {}
+    ));
+    drop(child);
+}
+
 async fn expect_live_bytes(view: &ctxmux_client::Attachment, start: u64, expected: &[u8]) {
     tokio::time::timeout(Duration::from_secs(5), async {
         let mut received = Vec::new();
