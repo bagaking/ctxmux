@@ -447,13 +447,12 @@ impl NativeControlTurn<'_> {
                 .send(input_status(&self.state).active_confirmed_bytes)
                 .expect("Stop fixture still receives the actual fenced prefix");
         }
-        let rejected = reject_queued_inputs(
-            &mut self.state,
-            &ProtocolError::new(
+        let rejected = reject_queued_inputs(&mut self.state, || {
+            ProtocolError::new(
                 ErrorCode::InvalidRunState,
                 format!("cannot write to stopping Run {run_id}"),
-            ),
-        );
+            )
+        });
         self.state.inner.publish_input(&self.state);
         send_rejections(rejected);
         Ok(())
@@ -464,8 +463,11 @@ impl NativeControlTurn<'_> {
         }
         self.state.child_open = false;
         self.state.stop_pending = false;
-        let error = invalid_phase_error(self.state.inner.run_id, self.state.phase, "write to");
-        let rejected = reject_queued_inputs(&mut self.state, &error);
+        let run_id = self.state.inner.run_id;
+        let phase = self.state.phase;
+        let rejected = reject_queued_inputs(&mut self.state, || {
+            invalid_phase_error(run_id, phase, "write to")
+        });
         self.state.inner.publish_input(&self.state);
         send_rejections(rejected);
         std::mem::take(&mut self.state.child_commands)
@@ -1162,7 +1164,7 @@ impl NativeControlOwner {
                     let mut failure = unknown(error.clone());
                     failure.confirmed_input_bytes = Some(command.confirmed);
                     retain_unknown_input_operation(&mut state, &command.reply, &failure);
-                    let rejected = reject_queued_inputs(&mut state, &error);
+                    let rejected = reject_queued_inputs(&mut state, || &error);
                     self.inner.publish_input(&state);
                     drop(state);
                     resolve_input_reply(command.reply, Err(failure));
@@ -2106,13 +2108,12 @@ impl NativeControlOwner {
                 self.record_cleanup_error(error.clone());
                 return Err(error);
             }
-            let rejected = reject_queued_inputs(
-                &mut state,
-                &ProtocolError::new(
+            let rejected = reject_queued_inputs(&mut state, || {
+                ProtocolError::new(
                     ErrorCode::InvalidRunState,
                     format!("cannot write to stopping Run {}", self.inner.run_id),
-                ),
-            );
+                )
+            });
             state
                 .child_commands
                 .push_back(ChildCommand::CleanupUnpublished);
@@ -2209,10 +2210,9 @@ impl NativeControlOwner {
             state.child_open = false;
             state.stop_pending = false;
             let phase = state.phase;
-            let rejected = reject_queued_inputs(
-                &mut state,
-                &invalid_phase_error(self.inner.run_id, phase, "write to"),
-            );
+            let rejected = reject_queued_inputs(&mut state, || {
+                invalid_phase_error(self.inner.run_id, phase, "write to")
+            });
             self.inner.publish_input(&state);
             (rejected, std::mem::take(&mut state.child_commands))
         };
@@ -2274,10 +2274,9 @@ impl NativeControlOwner {
             state.phase = ControlPhase::Failed;
             state.child_open = false;
             state.stop_pending = false;
-            let rejected = reject_queued_inputs(
-                &mut state,
-                &ProtocolError::new(ErrorCode::BackendUnavailable, error),
-            );
+            let rejected = reject_queued_inputs(&mut state, || {
+                ProtocolError::new(ErrorCode::BackendUnavailable, error)
+            });
             self.inner.publish_input(&state);
             (rejected, std::mem::take(&mut state.child_commands))
         };
@@ -2720,13 +2719,12 @@ impl NativeControlInner {
         }
         state.owner_failure = Some(reason);
         state.stop_pending = false;
-        let rejected = reject_queued_inputs(
-            state,
-            &ProtocolError::new(
+        let rejected = reject_queued_inputs(state, || {
+            ProtocolError::new(
                 ErrorCode::BackendUnavailable,
                 "daemon-wide Native input owner stopped",
-            ),
-        );
+            )
+        });
         self.publish_input(state);
         (rejected, std::mem::take(&mut state.child_commands))
     }
@@ -2999,10 +2997,9 @@ impl NativeControlInner {
         let rejected = {
             let mut state = self.lock_state();
             state.input_scheduled = false;
-            reject_queued_inputs(
-                &mut state,
-                &ProtocolError::new(ErrorCode::Internal, message),
-            )
+            reject_queued_inputs(&mut state, || {
+                ProtocolError::new(ErrorCode::Internal, message)
+            })
         };
         send_rejections(rejected);
     }
@@ -3042,18 +3039,23 @@ fn finish_failed_input(
         .input_failure
         .clone()
         .expect("input failure was just recorded");
-    let rejected = reject_queued_inputs(state, &queued_error);
+    let rejected = reject_queued_inputs(state, || &queued_error);
     let failure = unknown(protocol_error);
     retain_unknown_input_operation(state, reply, &failure);
     (Err(failure), rejected, true)
 }
 
-fn reject_queued_inputs(
+fn reject_queued_inputs<E: std::borrow::Borrow<ProtocolError>>(
     state: &mut NativeControlState,
-    error: &ProtocolError,
+    make_error: impl FnOnce() -> E,
 ) -> Vec<(InputReply, ControlFailure)> {
     state.input_scheduled = false;
     state.input_blocked = false;
+    if state.input_queue.is_empty() {
+        return Vec::new();
+    }
+    let error = make_error();
+    let error = std::borrow::Borrow::borrow(&error);
     let mut rejected = Vec::with_capacity(state.input_queue.len());
     while let Some(command) = state.input_queue.pop_front() {
         release_input_capacity(state, command.data.len());
