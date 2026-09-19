@@ -36,8 +36,55 @@ async fn wait_durable(client: &Client, id: RunId, through: u64) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn public_unknown_append_preserves_two_live_runs_and_cold_bytes() {
+    const WRITER_STATE: &str = "CTXMUX_RECONCILIATION_WRITER_STATE";
+    if let Some(state) = std::env::var_os(WRITER_STATE) {
+        exercise_unknown_append_online(std::path::Path::new(&state)).await;
+        return;
+    }
+
     let state = tempfile::tempdir().unwrap();
-    let state_dir = state.path().join("state");
+    let test_binary = std::env::current_exe().unwrap();
+    let writer = std::process::Command::new(&test_binary)
+        .args([
+            "tests::persistence_reconciliation::public_unknown_append_preserves_two_live_runs_and_cold_bytes",
+            "--exact",
+            "--nocapture",
+        ])
+        .env(WRITER_STATE, state.path())
+        .output()
+        .unwrap();
+    assert!(
+        writer.status.success(),
+        "online writer process failed: {}",
+        String::from_utf8_lossy(&writer.stderr)
+    );
+    assert!(String::from_utf8_lossy(&writer.stdout).contains("1 passed"));
+
+    // A listener abort can leave connection and persistence owners alive.
+    // Waiting for the writer process also releases its state-directory lock.
+    let result = std::process::Command::new(test_binary)
+        .args([
+            "tests::persistence_reconciliation::unknown_output_cold_reader",
+            "--exact",
+            "--nocapture",
+        ])
+        .env("CTXMUX_RECONCILIATION_STATE", state.path().join("state"))
+        .env(
+            "CTXMUX_RECONCILIATION_EXPECTED",
+            state.path().join("expected.json"),
+        )
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "actual cold process failed: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
+}
+
+async fn exercise_unknown_append_online(state: &std::path::Path) {
+    let state_dir = state.join("state");
     let (persistence, recovered) = Persistence::open(&state_dir).unwrap();
     let server = InProcessServer::start(Arc::new(RunManager::persistent(
         persistence.clone(),
@@ -105,9 +152,8 @@ async fn public_unknown_append_preserves_two_live_runs_and_cold_bytes() {
     }
     server.abort_and_wait().await;
     drop(persistence);
-    let expected = state.path().join("expected.json");
     std::fs::write(
-        &expected,
+        state.join("expected.json"),
         serde_json::to_vec(&serde_json::json!({
             "runtime": runtime.runtime_id,
             "runs": [[first.id.to_string(), first_bytes], [second.id.to_string(), second_bytes]],
@@ -115,22 +161,6 @@ async fn public_unknown_append_preserves_two_live_runs_and_cold_bytes() {
         .unwrap(),
     )
     .unwrap();
-    let result = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "tests::persistence_reconciliation::unknown_output_cold_reader",
-            "--exact",
-            "--nocapture",
-        ])
-        .env("CTXMUX_RECONCILIATION_STATE", &state_dir)
-        .env("CTXMUX_RECONCILIATION_EXPECTED", &expected)
-        .output()
-        .unwrap();
-    assert!(
-        result.status.success(),
-        "actual cold process failed: {}",
-        String::from_utf8_lossy(&result.stderr)
-    );
-    assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
 }
 
 #[test]
