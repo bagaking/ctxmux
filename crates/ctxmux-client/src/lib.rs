@@ -20,8 +20,9 @@ use std::{
 use ctxmux_protocol::{
     AppliedInputRange, AttachedSnapshot, AttachmentCommandId, ClientFrame, ClientHello,
     CommandDisposition, ControlFailure, ControlReceipt, CreateOperationKey, DaemonInstanceId,
-    ForkPlan, FrameError, InputReceiptKey, InputReceiptObservation, MAX_FRAME_BYTES, OutputChunk,
-    OutputReplay, PROTOCOL_VERSION, ProtocolError, RUNTIME_CAPABILITY_NATIVE_RECOVERABLE_STOP,
+    ForkFidelity, ForkPlan, FrameError, InputReceiptKey, InputReceiptObservation, MAX_FRAME_BYTES,
+    NATIVE_TERMINAL_REPLY_VERSION, OutputChunk, OutputReplay, PROTOCOL_VERSION, ProtocolError,
+    RUNTIME_CAPABILITY_NATIVE_RECOVERABLE_STOP, RUNTIME_CAPABILITY_NATIVE_TERMINAL_REPLIES,
     RecoverableInput, RecoverableStop, Request, Response, RunEvent, RunId, RunInfo, RunSignal,
     RunSpec, RunSummary, RuntimeCapabilityVersionError, RuntimeIdentity, ServerFrame,
     StopDisposition, StopOperationKey, TerminalSize, TmuxPaneInfo, decode_frame, encode_frame,
@@ -478,10 +479,7 @@ impl Client {
     ) -> Result<(RuntimeIdentity, ctxmux_protocol::RunStorageObservation), ClientError> {
         let (mut wire, runtime) = self.connect_for_dispatch().await?;
         let capability = ctxmux_protocol::RUNTIME_CAPABILITY_STORAGE_OBSERVATION;
-        validate_runtime_capability_requirements(
-            &runtime,
-            &BTreeMap::from([(capability.to_owned(), 1)]),
-        )?;
+        require_capability(&runtime, capability, 1)?;
         send(
             &mut wire,
             &ClientFrame::Request {
@@ -509,12 +507,10 @@ impl Client {
         key: InputReceiptKey,
     ) -> Result<InputReceiptObservation, ClientError> {
         let (mut wire, runtime) = self.connect_for_dispatch().await?;
-        validate_runtime_capability_requirements(
+        require_capability(
             &runtime,
-            &BTreeMap::from([(
-                ctxmux_protocol::RUNTIME_CAPABILITY_NATIVE_INPUT_RECEIPT.to_owned(),
-                1,
-            )]),
+            ctxmux_protocol::RUNTIME_CAPABILITY_NATIVE_INPUT_RECEIPT,
+            1,
         )?;
         send(
             &mut wire,
@@ -557,12 +553,10 @@ impl Client {
         after_output_byte: u64,
     ) -> Result<(RuntimeIdentity, ctxmux_protocol::TerminalReplyObservation), ClientError> {
         let (mut wire, runtime) = self.connect_for_dispatch().await?;
-        validate_runtime_capability_requirements(
+        require_capability(
             &runtime,
-            &BTreeMap::from([(
-                ctxmux_protocol::RUNTIME_CAPABILITY_NATIVE_TERMINAL_REPLIES.to_owned(),
-                ctxmux_protocol::NATIVE_TERMINAL_REPLY_VERSION,
-            )]),
+            RUNTIME_CAPABILITY_NATIVE_TERMINAL_REPLIES,
+            NATIVE_TERMINAL_REPLY_VERSION,
         )?;
         send(
             &mut wire,
@@ -597,10 +591,7 @@ impl Client {
     ) -> Result<(RuntimeIdentity, ctxmux_protocol::CreationObservation), ClientError> {
         let (mut wire, runtime) = self.connect_for_dispatch().await?;
         let capability = ctxmux_protocol::RUNTIME_CAPABILITY_CREATION_OBSERVATION;
-        validate_runtime_capability_requirements(
-            &runtime,
-            &BTreeMap::from([(capability.to_owned(), 1)]),
-        )?;
+        require_capability(&runtime, capability, 1)?;
         send(
             &mut wire,
             &ClientFrame::Request {
@@ -629,12 +620,10 @@ impl Client {
         operation_key: CreateOperationKey,
     ) -> Result<(RuntimeIdentity, ctxmux_protocol::CreationRetirement), ClientError> {
         let (mut wire, runtime) = self.connect_for_dispatch().await?;
-        validate_runtime_capability_requirements(
+        require_capability(
             &runtime,
-            &BTreeMap::from([(
-                ctxmux_protocol::RUNTIME_CAPABILITY_CREATION_RETIREMENT.to_owned(),
-                1,
-            )]),
+            ctxmux_protocol::RUNTIME_CAPABILITY_CREATION_RETIREMENT,
+            1,
         )?;
         send(
             &mut wire,
@@ -670,12 +659,10 @@ impl Client {
         ClientError,
     > {
         let (mut wire, runtime) = self.connect_for_dispatch().await?;
-        validate_runtime_capability_requirements(
+        require_capability(
             &runtime,
-            &BTreeMap::from([(
-                ctxmux_protocol::RUNTIME_CAPABILITY_CREATION_RETIREMENT.to_owned(),
-                1,
-            )]),
+            ctxmux_protocol::RUNTIME_CAPABILITY_CREATION_RETIREMENT,
+            1,
         )?;
         send(
             &mut wire,
@@ -734,6 +721,7 @@ impl Client {
         spec: RunSpec,
         operation_key: CreateOperationKey,
     ) -> Result<RunInfo, ClientError> {
+        let profile = spec.terminal_replies;
         match self
             .request(Request::Start {
                 operation_key,
@@ -741,7 +729,18 @@ impl Client {
             })
             .await?
         {
-            Response::Started { run } => Ok(run),
+            Response::Started { run }
+                if run.lineage.is_none()
+                    && run
+                        .spec
+                        .as_ref()
+                        .is_some_and(|spec| spec.terminal_replies == profile) =>
+            {
+                Ok(run)
+            }
+            Response::Started { .. } => Err(ClientError::ProtocolContractViolation(
+                "Start response changed lineage or terminal reply ownership",
+            )),
             _ => Err(ClientError::UnexpectedFrame("expected started response")),
         }
     }
@@ -816,6 +815,10 @@ impl Client {
         plan: ForkPlan,
         operation_key: CreateOperationKey,
     ) -> Result<RunInfo, ClientError> {
+        let (fidelity, profile) = match &plan {
+            ForkPlan::LevelA => (ForkFidelity::LevelA, None),
+            ForkPlan::LevelB { spec } => (ForkFidelity::LevelB, spec.terminal_replies),
+        };
         match self
             .request(Request::Fork {
                 operation_key,
@@ -824,7 +827,18 @@ impl Client {
             })
             .await?
         {
-            Response::Forked { run } => Ok(run),
+            Response::Forked { run }
+                if run.id != parent
+                    && run.lineage == Some(ctxmux_protocol::RunLineage { parent, fidelity })
+                    && run.spec.as_ref().is_some_and(|spec| {
+                        fidelity == ForkFidelity::LevelA || spec.terminal_replies == profile
+                    }) =>
+            {
+                Ok(run)
+            }
+            Response::Forked { .. } => Err(ClientError::ProtocolContractViolation(
+                "Fork response changed lineage or terminal reply ownership",
+            )),
             _ => Err(ClientError::UnexpectedFrame("expected forked response")),
         }
     }
@@ -909,7 +923,10 @@ impl Client {
     /// cannot complete.
     pub async fn status(&self, id: RunId) -> Result<RunInfo, ClientError> {
         match self.request(Request::Status { id }).await? {
-            Response::Status { run } => Ok(run),
+            Response::Status { run } if run.id == id => Ok(run),
+            Response::Status { .. } => Err(ClientError::ProtocolContractViolation(
+                "status response named a different Run",
+            )),
             _ => Err(ClientError::UnexpectedFrame("expected status response")),
         }
     }
@@ -1008,16 +1025,11 @@ impl Client {
         data: Vec<u8>,
     ) -> Result<ControlAccepted<InputReceipt>, ClientError> {
         let expected_bytes = data.len();
-        let accepted = decode_short_control(
+        decode_short_control(
+            id,
             self.control_request(Request::Input { id, data }).await?,
             |receipt| decode_input_receipt(receipt, expected_bytes),
-        )?;
-        if accepted.run.id != id {
-            return Err(control_request_unknown(
-                ClientError::ProtocolContractViolation("input response named a different Run"),
-            ));
-        }
-        Ok(accepted)
+        )
     }
 
     /// Execute or recover one caller-retained native Input operation.
@@ -1090,6 +1102,7 @@ impl Client {
         size: TerminalSize,
     ) -> Result<ControlAccepted<ResizeReceipt>, ClientError> {
         decode_short_control(
+            id,
             self.control_request(Request::Resize { id, size }).await?,
             decode_resize_receipt,
         )
@@ -1106,6 +1119,7 @@ impl Client {
         id: RunId,
     ) -> Result<ControlAccepted<SignalReceipt>, ClientError> {
         decode_short_control(
+            id,
             self.control_request(Request::Signal {
                 id,
                 signal: RunSignal::Interrupt,
@@ -1132,7 +1146,8 @@ impl Client {
             .connect_for_dispatch()
             .await
             .map_err(control_not_applied)?;
-        require_recoverable_stop(&runtime).map_err(control_not_applied)?;
+        require_capability(&runtime, RUNTIME_CAPABILITY_NATIVE_RECOVERABLE_STOP, 1)
+            .map_err(control_not_applied)?;
         let request = Request::Stop {
             operation: RecoverableStop {
                 daemon_instance: runtime.daemon_instance_id,
@@ -1157,15 +1172,7 @@ impl Client {
                 )));
             }
         };
-        let accepted = decode_short_control(response, decode_stop_receipt)?;
-        if accepted.run.id != id {
-            return Err(control_request_unknown(
-                ClientError::ProtocolContractViolation(
-                    "recoverable Stop response names another Run",
-                ),
-            ));
-        }
-        Ok(accepted)
+        decode_short_control(id, response, decode_stop_receipt)
     }
 
     /// Apply or recover one caller-retained complete-session Stop operation.
@@ -1182,19 +1189,11 @@ impl Client {
         &self,
         operation: RecoverableStop,
     ) -> Result<ControlAccepted<StopReceipt>, ClientError> {
-        let expected_run = operation.id;
-        let accepted = decode_short_control(
+        decode_short_control(
+            operation.id,
             self.control_request(Request::Stop { operation }).await?,
             decode_stop_receipt,
-        )?;
-        if accepted.run.id != expected_run {
-            return Err(control_request_unknown(
-                ClientError::ProtocolContractViolation(
-                    "recoverable Stop response names another Run",
-                ),
-            ));
-        }
-        Ok(accepted)
+        )
     }
 
     /// Prepare one fresh caller-owned Stop operation without applying it.
@@ -1207,7 +1206,7 @@ impl Client {
     /// Returns [`ClientError`] when the Runtime identity cannot be obtained.
     pub async fn prepare_stop(&self, id: RunId) -> Result<RecoverableStop, ClientError> {
         let runtime = self.runtime_info().await?;
-        require_recoverable_stop(&runtime)?;
+        require_capability(&runtime, RUNTIME_CAPABILITY_NATIVE_RECOVERABLE_STOP, 1)?;
         Ok(RecoverableStop {
             daemon_instance: runtime.daemon_instance_id,
             operation_key: StopOperationKey::random(),
@@ -1363,7 +1362,8 @@ impl Client {
         let first = receive(&mut wire).await.map_err(control_request_unknown)?;
         match first {
             ServerFrame::Response { response } => {
-                let error = match decode_short_control(response, decode_stop_receipt) {
+                let error = match decode_short_control(expected_run, response, decode_stop_receipt)
+                {
                     Err(error) => error,
                     Ok(_) => control_request_unknown(ClientError::UnexpectedFrame(
                         "attach recoverable Stop accepted without an attachment snapshot",
@@ -1411,8 +1411,8 @@ impl Client {
                         )));
                     }
                 };
-                let stop = decode_recoverable_stop_attachment_response(response)?;
-                if stop.run.id != expected_run || snapshot.run.id != expected_run {
+                let stop = decode_recoverable_stop_attachment_response(expected_run, response)?;
+                if snapshot.run.id != expected_run {
                     return Err(control_request_unknown(
                         ClientError::ProtocolContractViolation(
                             "recoverable Stop attachment names another Run",
@@ -1436,7 +1436,21 @@ impl Client {
     }
 
     async fn request(&self, request: Request) -> Result<Response, ClientError> {
-        let (mut wire, _) = self.connect_for_dispatch().await?;
+        let (mut wire, runtime) = self.connect_for_dispatch().await?;
+        // Only Start and materialized forks choose a new terminal owner.
+        if let Request::Start { spec, .. }
+        | Request::Fork {
+            plan: ForkPlan::LevelB { spec },
+            ..
+        } = &request
+            && spec.terminal_replies.is_some()
+        {
+            require_capability(
+                &runtime,
+                RUNTIME_CAPABILITY_NATIVE_TERMINAL_REPLIES,
+                NATIVE_TERMINAL_REPLY_VERSION,
+            )?;
+        }
         let creation_key = match &request {
             Request::Start { operation_key, .. } | Request::Fork { operation_key, .. } => {
                 Some(operation_key.clone())
@@ -1520,7 +1534,9 @@ impl Client {
                 actual: Box::new(runtime),
             });
         }
-        validate_runtime_capability_requirements(&runtime, &self.required_capabilities)?;
+        for (capability, version) in &self.required_capabilities {
+            require_capability(&runtime, capability, *version)?;
+        }
         Ok((wire, runtime))
     }
 }
@@ -1547,28 +1563,33 @@ fn validate_required_capabilities(
     Ok(())
 }
 
-fn validate_runtime_capability_requirements(
+fn require_capability(
     runtime: &RuntimeIdentity,
-    requirements: &RuntimeCapabilityRequirements,
+    capability: &str,
+    required_version: u64,
 ) -> Result<(), ClientError> {
-    for (capability, required_version) in requirements {
-        let advertised_version = runtime.capabilities.get(capability).copied();
-        if advertised_version.is_none_or(|version| version < *required_version) {
-            return Err(ClientError::UnsupportedCapability {
-                capability: capability.clone(),
-                required_version: *required_version,
-                advertised_version,
-            });
-        }
+    let advertised_version = runtime.capabilities.get(capability).copied();
+    if advertised_version.is_none_or(|version| version < required_version) {
+        return Err(ClientError::UnsupportedCapability {
+            capability: capability.to_owned(),
+            required_version,
+            advertised_version,
+        });
     }
     Ok(())
 }
 
 fn decode_short_control<R>(
+    expected_run: RunId,
     response: Response,
     decode_receipt: impl FnOnce(&ControlReceipt) -> Result<R, ClientError>,
 ) -> Result<ControlAccepted<R>, ClientError> {
     match response {
+        Response::ControlAccepted { run, .. } if run.id != expected_run => {
+            Err(control_request_unknown(
+                ClientError::ProtocolContractViolation("control response named a different Run"),
+            ))
+        }
         Response::ControlAccepted { run, receipt } => decode_receipt(&receipt)
             .map(|receipt| ControlAccepted { run, receipt })
             .map_err(control_request_unknown),
@@ -1585,11 +1606,12 @@ fn decode_short_control<R>(
 }
 
 fn decode_recoverable_stop_attachment_response(
+    expected_run: RunId,
     response: Response,
 ) -> Result<ControlAccepted<StopReceipt>, ClientError> {
     match response {
         accepted @ Response::ControlAccepted { .. } => {
-            decode_short_control(accepted, decode_stop_receipt)
+            decode_short_control(expected_run, accepted, decode_stop_receipt)
         }
         Response::ControlRejected { .. } => Err(control_request_unknown(
             ClientError::ProtocolContractViolation(
@@ -1600,21 +1622,6 @@ fn decode_recoverable_stop_attachment_response(
             "expected recoverable Stop result after attached snapshot",
         ))),
     }
-}
-
-fn require_recoverable_stop(runtime: &RuntimeIdentity) -> Result<(), ClientError> {
-    let advertised_version = runtime
-        .capabilities
-        .get(RUNTIME_CAPABILITY_NATIVE_RECOVERABLE_STOP)
-        .copied();
-    if advertised_version.is_none_or(|version| version < 1) {
-        return Err(ClientError::UnsupportedCapability {
-            capability: RUNTIME_CAPABILITY_NATIVE_RECOVERABLE_STOP.to_owned(),
-            required_version: 1,
-            advertised_version,
-        });
-    }
-    Ok(())
 }
 
 fn control_request_unknown(source: ClientError) -> ClientError {
@@ -2255,13 +2262,16 @@ mod runtime_tests {
 
     #[test]
     fn recoverable_stop_attachment_rejects_a_late_control_rejection_as_unknown() {
-        let error = super::decode_recoverable_stop_attachment_response(Response::ControlRejected {
-            failure: ControlFailure {
-                confirmed_input_bytes: None,
-                error: ProtocolError::new(ErrorCode::InvalidRunState, "already terminal"),
-                disposition: CommandDisposition::NotApplied,
+        let error = super::decode_recoverable_stop_attachment_response(
+            ctxmux_protocol::RunId::new(),
+            Response::ControlRejected {
+                failure: ControlFailure {
+                    confirmed_input_bytes: None,
+                    error: ProtocolError::new(ErrorCode::InvalidRunState, "already terminal"),
+                    disposition: CommandDisposition::NotApplied,
+                },
             },
-        })
+        )
         .expect_err("Attached followed by ControlRejected must violate the composite contract");
         assert!(matches!(
             error,
