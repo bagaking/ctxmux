@@ -38,7 +38,7 @@ use crate::{ResourceLimits, creation::HandoffStopOperation, native_control::Hand
 /// format. Resource policy values do not change that compatibility.
 /// The outgoing daemon verifies this token before extracting any owner;
 /// the incoming daemon verifies it again when it reads the manifest.
-pub const HANDOFF_SCHEMA: &str = "ctxmux.daemon-handoff.v19";
+pub const HANDOFF_SCHEMA: &str = "ctxmux.daemon-handoff.v20";
 
 /// How this binary declares its handoff schema in `--version` output.
 ///
@@ -161,12 +161,14 @@ pub struct HandoffSocketIdentity {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HandoffClosedInput {
     pub run_id: RunId,
+    pub resize_revision: u64,
     pub input_state: HandoffInputState,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HandoffRun {
     pub run_id: RunId,
+    pub resize_revision: u64,
     pub child_pid: u32,
     pub master_fd: RawFd,
     pub input_state: HandoffInputState,
@@ -452,12 +454,14 @@ mod tests {
             4,
             vec![
                 HandoffRun {
+                    resize_revision: 0,
                     run_id: RunId::new(),
                     child_pid: 4321,
                     master_fd: 7,
                     input_state: HandoffInputState::empty(),
                 },
                 HandoffRun {
+                    resize_revision: 0,
                     run_id: RunId::new(),
                     child_pid: 8765,
                     master_fd: 9,
@@ -505,6 +509,7 @@ mod tests {
             100,
             101,
             vec![HandoffRun {
+                resize_revision: 0,
                 run_id: RunId::new(),
                 child_pid: 4321,
                 master_fd: 102,
@@ -527,6 +532,7 @@ mod tests {
             100,
             101,
             vec![HandoffRun {
+                resize_revision: 0,
                 run_id: RunId::new(),
                 child_pid: 4321,
                 master_fd: 102,
@@ -587,6 +593,7 @@ mod tests {
             100,
             101,
             vec![HandoffRun {
+                resize_revision: 0,
                 run_id: RunId::new(),
                 child_pid: 4321,
                 master_fd: 102,
@@ -657,7 +664,7 @@ mod tests {
         reason = "one exact schema-shape oracle lists every field; splitting the list obscures drift review"
     )]
     fn takeover_contract_pins_the_token_and_manifest_shape() {
-        assert_eq!(HANDOFF_SCHEMA, "ctxmux.daemon-handoff.v19");
+        assert_eq!(HANDOFF_SCHEMA, "ctxmux.daemon-handoff.v20");
         // Pin the serialized shape separately from the durable format that the
         // same token also protects. An incompatible change is fenced by the
         // outgoing daemon before extraction and checked again by the reader.
@@ -666,6 +673,7 @@ mod tests {
             100,
             101,
             vec![HandoffRun {
+                resize_revision: 0,
                 run_id: RunId::new(),
                 child_pid: 4321,
                 master_fd: 102,
@@ -737,6 +745,7 @@ mod tests {
             ".state_lock_fd:number",
             ".runs:array",
             ".runs[].run_id:string",
+            ".runs[].resize_revision:number",
             ".runs[].child_pid:number",
             ".runs[].master_fd:number",
             ".runs[].input_state:object",
@@ -814,6 +823,7 @@ mod tests {
             3,
             4,
             vec![HandoffRun {
+                resize_revision: 0,
                 run_id: RunId::new(),
                 child_pid: 4321,
                 master_fd: 7,
@@ -851,6 +861,7 @@ mod tests {
         let runs = [(run_a, 4321, 102), (run_b, 4322, 103)]
             .into_iter()
             .map(|(run_id, child_pid, master_fd)| HandoffRun {
+                resize_revision: 0,
                 run_id,
                 child_pid,
                 master_fd,
@@ -954,12 +965,14 @@ mod tests {
             101,
             vec![
                 HandoffRun {
+                    resize_revision: 0,
                     run_id,
                     child_pid: 1,
                     master_fd: 102,
                     input_state: HandoffInputState::empty(),
                 },
                 HandoffRun {
+                    resize_revision: 0,
                     run_id,
                     child_pid: 2,
                     master_fd: 103,
@@ -978,6 +991,7 @@ mod tests {
             100,
             101,
             vec![HandoffRun {
+                resize_revision: 0,
                 run_id: RunId::new(),
                 child_pid: 1,
                 master_fd: 102,
@@ -1020,6 +1034,7 @@ mod tests {
             100,
             101,
             vec![HandoffRun {
+                resize_revision: 0,
                 run_id: RunId::new(),
                 child_pid: 1,
                 master_fd: 102,
@@ -1063,6 +1078,7 @@ mod tests {
             cursor = end;
         }
         HandoffRun {
+            resize_revision: 0,
             run_id: RunId::new(),
             child_pid: 1,
             master_fd,

@@ -15,7 +15,7 @@ pub(crate) fn derive_terminal<T>(derive: impl FnOnce() -> T) -> Option<T> {
 
 pub(crate) use ctxmux_protocol::NATIVE_BASIC_VT_HISTORY_ROWS as HISTORY_ROWS;
 pub(crate) const MAX_RESTORE_BYTES: usize = 32 * 1024 * 1024;
-const MAX_RESIZE_TAIL: usize = 1024;
+pub(super) const MAX_RESIZE_TAIL: usize = 1024;
 
 /// A Run-keyed derived seed; original output remains solely in OutputLog/SQLite.
 #[derive(Clone, Serialize, Deserialize)]
@@ -101,7 +101,14 @@ impl TerminalModel {
         {
             return true;
         }
-        let Some(seed) = self.parser.basic_restore_geometry_checkpoint() else {
+        let seed = if through_byte == 0 {
+            // Resizes can precede the first PTY byte. Only the confirmed
+            // geometry and its revision can distinguish these empty screens.
+            let (rows, cols) = self.parser.screen().size();
+            vt100::BasicRestoreGeometryCheckpoint::empty(rows, cols)
+        } else if let Some(seed) = self.parser.basic_restore_geometry_checkpoint() {
+            seed
+        } else {
             return false;
         };
         let prefix_bytes = seed.restore.restore_bytes.len();
@@ -150,7 +157,6 @@ impl TerminalModel {
     pub(crate) fn checkpoint_for_replay(
         &mut self,
         id: RunId,
-        first: u64,
         latest: u64,
     ) -> Result<&StoredCheckpoint, Reason> {
         self.cut(id, latest);
@@ -158,19 +164,15 @@ impl TerminalModel {
         if !self.geometry_valid {
             return Err(Reason::InvalidCheckpoint);
         }
-        if saved.checkpoint.through_byte < first {
-            return Err(Reason::TailEvicted);
-        }
         Ok(saved)
     }
 
     pub(crate) fn continuation(
         &mut self,
         id: RunId,
-        first: u64,
         latest: u64,
     ) -> (TerminalContinuation, Vec<u8>) {
-        match self.checkpoint_for_replay(id, first, latest) {
+        match self.checkpoint_for_replay(id, latest) {
             Ok(saved) => (
                 TerminalContinuation::BasicVt {
                     checkpoint: saved.checkpoint.clone(),
@@ -188,12 +190,7 @@ impl TerminalModel {
             .flatten()
     }
 
-    /// A file is authoritative only if its fence and all original tail survived.
-    pub(crate) fn recover(
-        id: RunId,
-        saved: StoredCheckpoint,
-        replay: &OutputReplay,
-    ) -> Option<Self> {
+    pub(super) fn seed_parser(id: RunId, saved: &StoredCheckpoint) -> Option<vt100::Parser> {
         let cp = &saved.checkpoint;
         if cp.run_id != id
             || cp.size.rows == 0
@@ -203,8 +200,6 @@ impl TerminalModel {
             || cp.resize_after_restore_bytes > cp.restore_bytes
             || cp.restore_bytes != saved.restore.len() as u64
             || saved.restore.len() > MAX_RESTORE_BYTES
-            || cp.through_byte < replay.first_available_byte
-            || cp.through_byte > replay.latest_output_bytes
             || saved.resizes.len() > MAX_RESIZE_TAIL
         {
             return None;
@@ -215,14 +210,39 @@ impl TerminalModel {
             .transpose()
             .ok()?;
         let split = usize::try_from(cp.resize_after_restore_bytes).ok()?;
-        let mut parser = vt100::Parser::from_basic_restore(
+        vt100::Parser::from_basic_restore(
             (cp.restore_size.rows, cp.restore_size.cols),
             (cp.size.rows, cp.size.cols),
             HISTORY_ROWS,
             restore_history,
             &saved.restore[..split],
             &saved.restore[split..],
-        )?;
+        )
+    }
+
+    pub(super) fn from_recovered(
+        parser: vt100::Parser,
+        saved: StoredCheckpoint,
+        resize_revision: u64,
+    ) -> Self {
+        Self {
+            parser,
+            checkpoint: Some(saved),
+            resize_revision,
+            geometry_valid: true,
+            #[cfg(test)]
+            fail_next_process: false,
+        }
+    }
+
+    /// A file is authoritative only if its fence and all original tail survived.
+    pub(crate) fn recover(
+        id: RunId,
+        saved: StoredCheckpoint,
+        replay: &OutputReplay,
+    ) -> Option<Self> {
+        let cp = &saved.checkpoint;
+        let mut parser = Self::seed_parser(id, &saved)?;
         let resize_revision =
             visit_terminal_replay_tail(cp, &saved.resizes, replay, |part| match part {
                 TerminalReplayPart::Bytes(bytes) => parser.process(bytes),
@@ -230,14 +250,7 @@ impl TerminalModel {
                     parser.set_size(resize.size.rows, resize.size.cols);
                 }
             })?;
-        Some(Self {
-            parser,
-            checkpoint: Some(saved),
-            resize_revision,
-            geometry_valid: true,
-            #[cfg(test)]
-            fail_next_process: false,
-        })
+        Some(Self::from_recovered(parser, saved, resize_revision))
     }
 }
 
@@ -258,6 +271,52 @@ mod checkpoint_bytes {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_empty_run_restores_its_initial_geometry_and_first_output() {
+        use super::{OutputReplay, RunId, TerminalModel, TerminalSize};
+
+        let mut payloads = Vec::new();
+        for size in [
+            TerminalSize { rows: 3, cols: 7 },
+            TerminalSize { rows: 24, cols: 80 },
+        ] {
+            let id = RunId::new();
+            let mut original = TerminalModel::new(id, size);
+            let seed = original.stored().unwrap();
+            assert_eq!(seed.checkpoint.size, size);
+            assert_eq!(seed.checkpoint.restore_size, size);
+            assert_eq!(seed.checkpoint.through_byte, 0);
+            payloads.push(seed.restore.clone());
+
+            let mut resized = TerminalModel::new(id, TerminalSize { rows: 2, cols: 2 });
+            resized.resize(size, 0);
+            assert!(resized.cut(id, 0));
+            let resized = resized.stored().unwrap();
+            assert_eq!(resized.checkpoint.size, size);
+            assert_eq!(resized.checkpoint.resize_revision, 1);
+            assert_eq!(resized.restore, seed.restore);
+
+            let empty = OutputReplay {
+                chunks: Vec::new(),
+                first_available_byte: 0,
+                latest_output_bytes: 0,
+                truncated: false,
+            };
+            let mut reopened = TerminalModel::recover(id, seed, &empty).unwrap();
+            let first_output = b"\x1b8normal\x1b[?1049halt\x1b[?1049l!";
+            for model in [&mut original, &mut reopened] {
+                model.process(first_output);
+                assert!(model.cut(id, first_output.len() as u64));
+            }
+            assert_eq!(
+                original.stored().unwrap().restore,
+                reopened.stored().unwrap().restore
+            );
+        }
+        // The size travels in the header. An empty grid needs no cell painting.
+        assert_eq!(payloads[0], payloads[1]);
+    }
+
     #[test]
     fn a_checkpoint_is_reused_only_at_the_same_byte_and_resize() {
         use super::{RunId, TerminalModel, TerminalSize};

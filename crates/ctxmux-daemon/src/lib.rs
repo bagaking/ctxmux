@@ -52,6 +52,7 @@ mod retention;
 pub use resources::{ResourceConfig, ResourceLimits};
 mod run_spec;
 mod terminal_checkpoint;
+mod terminal_recovery;
 mod tmux;
 
 pub use persistence::PersistenceError;
@@ -328,12 +329,20 @@ pub async fn serve_configured(
         // map. The listener fd is intentionally left untouched: it is wrapped
         // later inside `serve_with_persistence_manager`/`adopt_listener`.
         let live_set: HashSet<RunId> = manifest.runs.iter().map(|run| run.run_id).collect();
-        let mut adopt: HashMap<RunId, (OwnedFd, u32, HandoffInputState)> =
+        let mut adopt: HashMap<RunId, (OwnedFd, u32, HandoffInputState, u64)> =
             HashMap::with_capacity(manifest.runs.len());
         for run in &manifest.runs {
             let master = ctxmux_inherited_fd::claim_inherited_process_fd(run.master_fd)
                 .map_err(|source| ServerError::io("<handoff master fd>", source))?;
-            adopt.insert(run.run_id, (master, run.child_pid, run.input_state.clone()));
+            adopt.insert(
+                run.run_id,
+                (
+                    master,
+                    run.child_pid,
+                    run.input_state.clone(),
+                    run.resize_revision,
+                ),
+            );
         }
         let hint = HandoffHint {
             epoch: manifest.epoch.clone(),
@@ -1304,6 +1313,7 @@ fn perform_exec_upgrade(
                     control.closed_quiescence_result()?;
                     closed_inputs.push(crate::handoff::HandoffClosedInput {
                         run_id: run.id,
+                        resize_revision: run.handoff_resize_revision()?,
                         input_state: control.handoff_input_state()?,
                     });
                 }
@@ -1315,6 +1325,7 @@ fn perform_exec_upgrade(
                 live.iter()
                     .map(|run| crate::handoff::HandoffRun {
                         run_id: run.run_id,
+                        resize_revision: run.resize_revision,
                         child_pid: run.child_pid,
                         master_fd: run.master_fd,
                         input_state: run.input_state.clone(),
@@ -2512,7 +2523,7 @@ impl RunManager {
         persistence: Persistence,
         recovered: Vec<RecoveredRun>,
         qualification_stats: QualificationStats,
-        mut adopt: HashMap<RunId, (OwnedFd, u32, HandoffInputState)>,
+        mut adopt: HashMap<RunId, (OwnedFd, u32, HandoffInputState, u64)>,
         stop_operations: Vec<HandoffStopOperation>,
         closed_inputs: Vec<crate::handoff::HandoffClosedInput>,
     ) -> Result<Self, ProtocolError> {
@@ -2538,14 +2549,14 @@ impl RunManager {
         }
         let mut closed_inputs: HashMap<_, _> = closed_inputs
             .into_iter()
-            .map(|run| (run.run_id, run.input_state))
+            .map(|run| (run.run_id, (run.input_state, run.resize_revision)))
             .collect();
         let mut runs = Vec::with_capacity(recovered.len());
         for recovered in recovered {
             let operation_key = recovered.operation_key.clone();
             let durable = persistence.recovered_run_with_output(&recovered);
             let metadata_owner = durable.metadata_bytes_owner();
-            let run = if let Some((master_fd, child_pid, input_state)) =
+            let run = if let Some((master_fd, child_pid, input_state, resize_revision)) =
                 adopt.remove(&recovered.info.id)
             {
                 Run::readopt(
@@ -2554,6 +2565,7 @@ impl RunManager {
                     master_fd,
                     child_pid,
                     input_state,
+                    resize_revision,
                     native_runs.clone(),
                     terminal_publications.clone(),
                     qualification_stats.clone(),
@@ -2565,14 +2577,20 @@ impl RunManager {
                     retention_budget.clone(),
                 )?
             } else {
-                let control = closed_inputs.remove(&recovered.info.id).map(|input_state| {
-                    RunControl::Native(NativeControlOwner::closed_with_input_state(
-                        recovered.info.id,
-                        input_state,
-                        native_input_drains.clone(),
-                        native_runs.owner_wake(),
-                    ))
-                });
+                let (control, resize_revision) = closed_inputs
+                    .remove(&recovered.info.id)
+                    .map(|(input_state, revision)| {
+                        (
+                            RunControl::Native(NativeControlOwner::closed_with_input_state(
+                                recovered.info.id,
+                                input_state,
+                                native_input_drains.clone(),
+                                native_runs.owner_wake(),
+                            )),
+                            revision,
+                        )
+                    })
+                    .unzip();
                 Run::recover_with_control(
                     recovered,
                     durable,
@@ -2580,6 +2598,7 @@ impl RunManager {
                     qualification_stats.clone(),
                     retention_budget.clone(),
                     control,
+                    resize_revision,
                 )
             };
             runs.push((operation_key, run, metadata_owner));
@@ -5454,6 +5473,7 @@ impl Run {
             qualification_stats,
             retention_budget,
             None,
+            None,
         )
     }
 
@@ -5466,6 +5486,7 @@ impl Run {
         qualification_stats: QualificationStats,
         retention_budget: RetentionBudget,
         control: Option<RunControl>,
+        resize_revision: Option<u64>,
     ) -> Arc<Self> {
         let terminal_ordinal = OnceLock::new();
         terminal_publications.recover(&terminal_ordinal);
@@ -5485,7 +5506,13 @@ impl Run {
                     retention_budget.clone(),
                     recovered.source_gap_after_byte,
                 )
-                .recover_terminal(recovered.info.id, &persistence, None),
+                .recover_terminal(
+                    recovered.info.id,
+                    &persistence,
+                    recovered.info.first_available_byte,
+                    None,
+                    resize_revision,
+                ),
             ),
             incarnation_control: control,
             native_runs: None,
@@ -5535,6 +5562,7 @@ impl Run {
         master_fd: OwnedFd,
         child_pid: u32,
         input_state: HandoffInputState,
+        resize_revision: u64,
         native_runs: NativeRuntimeOwner,
 
         terminal_publications: TerminalPublicationOwner,
@@ -5622,7 +5650,9 @@ impl Run {
                 .recover_terminal(
                     recovered.info.id,
                     &persistence,
+                    recovered.info.first_available_byte,
                     native_control.confirmed_size(),
+                    Some(resize_revision),
                 ),
             ),
             incarnation_control: Some(RunControl::Native(native_control)),
@@ -5674,6 +5704,7 @@ impl Run {
             spawn_error("register re-adopted native Run owner", message)
         })?;
 
+        run.start_retained_terminal();
         Ok(run)
     }
 
@@ -5969,6 +6000,12 @@ impl Run {
         }
     }
 
+    fn handoff_resize_revision(&self) -> Result<u64, String> {
+        self.try_owner(&self.output)
+            .map(|output| output.resize_revision)
+            .ok_or_else(|| format!("Run {} geometry is busy at handoff", self.id))
+    }
+
     /// Acquire every derived-state owner before the physical ioctl. A busy
     /// view postpones only this request; partial geometry is never published.
     fn try_resize(
@@ -5980,6 +6017,12 @@ impl Run {
             .try_owner(&self.persistence)
             .ok_or(ResizeWait::Persistence)?;
         let mut output = self.try_owner(&self.output).ok_or(ResizeWait::Output)?;
+        if output.resize_revision == u64::MAX {
+            return Ok(Err(control_not_applied(ProtocolError::new(
+                ErrorCode::BackendUnavailable,
+                "Run has exhausted its resize revision range",
+            ))));
+        }
         let persistence = binding.active().cloned();
         let result = control
             .try_resize(size, |applied| {
@@ -6001,6 +6044,7 @@ impl Run {
             .is_err_and(|failure| failure.disposition == CommandDisposition::Unknown)
         {
             output.terminal = None;
+            output.retained_terminal = None;
             output.terminal_absence = TerminalCheckpointUnavailableReason::InvalidCheckpoint;
             output.note_terminal_fault(ctxmux_protocol::NativeTerminalFaultStage::Resize);
         }
@@ -6136,16 +6180,16 @@ impl Run {
         let _transition = self.lock_owner(&self.persistence_transition);
         let (replay, saved) = {
             let mut output = self.lock_owner(&self.output);
-            let first = output.first_available_byte();
             let latest = output.latest_output_bytes();
-            let saved = output
-                .derive_terminal(ctxmux_protocol::NativeTerminalFaultStage::Export, |model| {
-                    model
-                        .checkpoint_for_replay(self.id, first, latest)
-                        .ok()
-                        .cloned()
-                })
-                .flatten();
+            let saved = if let Some(pending) = &output.retained_terminal {
+                Some(pending.saved.clone())
+            } else {
+                output
+                    .derive_terminal(ctxmux_protocol::NativeTerminalFaultStage::Export, |model| {
+                        model.checkpoint_for_replay(self.id, latest).ok().cloned()
+                    })
+                    .flatten()
+            };
             (output.replay(persistence.next_replay_start()), saved)
         };
         if !replay.chunks.is_empty() && !persistence.append_blocking(self.id, replay) {
@@ -6226,13 +6270,13 @@ impl Run {
     }
 
     async fn attachment_snapshot(
-        &self,
+        self: &Arc<Self>,
         after_byte: u64,
         view: AttachmentView,
     ) -> Result<AttachedSnapshot, persistence::PersistenceError> {
         // Metadata can acquire control locks; do not nest them under output.
         let mut run = self.info();
-        let (mut terminal, mut terminal_restore, resize_revision, head) = {
+        let (mut terminal, mut terminal_restore, resize_revision, head, retained_terminal) = {
             let mut output = self.lock_owner(&self.output);
             let (terminal, restore) = match view {
                 AttachmentView::Terminal => output.terminal_snapshot(self.id),
@@ -6243,13 +6287,18 @@ impl Run {
                 restore,
                 output.resize_revision,
                 output.latest_output_bytes(),
+                output.retained_terminal.is_some(),
             )
         };
+        if retained_terminal && view == AttachmentView::Terminal && self.native_runs.is_some() {
+            self.start_retained_terminal();
+        }
         let replay_start = match &terminal {
             TerminalContinuation::BasicVt { checkpoint, .. } => checkpoint.through_byte,
             _ => after_byte,
         };
-        let replay = self.attachment_replay_page(replay_start, head).await?;
+        // Only the replay reader sees both the hot and the durable window.
+        let mut replay = self.attachment_replay_page(replay_start, head).await?;
         if matches!(terminal, TerminalContinuation::BasicVt { .. })
             && replay.first_available_byte > replay_start
         {
@@ -6257,6 +6306,10 @@ impl Run {
                 reason: TerminalCheckpointUnavailableReason::TailEvicted,
             };
             terminal_restore.clear();
+            // An evicted client cursor already yields this same truncated page.
+            if after_byte >= replay.first_available_byte {
+                replay = self.attachment_replay_page(after_byte, head).await?;
+            }
         }
         run.latest_output_bytes = head;
         run.first_available_byte = replay.first_available_byte;
@@ -7305,6 +7358,7 @@ struct OutputLog {
     /// handle; every log shares the one `RunManager` budget.
     budget: RetentionBudget,
     terminal: Option<TerminalModel>,
+    retained_terminal: Option<Box<terminal_recovery::RetainedTerminal>>,
     terminal_absence: TerminalCheckpointUnavailableReason,
     resize_revision: u64,
     checkpoint_dirty: bool,
@@ -7357,6 +7411,7 @@ impl OutputLog {
             source_gap_after_byte: None,
             budget,
             terminal: None,
+            retained_terminal: None,
             terminal_absence: TerminalCheckpointUnavailableReason::OriginUnknown,
             resize_revision: 0,
             checkpoint_dirty: false,
@@ -7376,6 +7431,7 @@ impl OutputLog {
             source_gap_after_byte: Some(0),
             budget,
             terminal: None,
+            retained_terminal: None,
             terminal_absence: TerminalCheckpointUnavailableReason::OriginUnknown,
             resize_revision: 0,
             checkpoint_dirty: false,
@@ -7402,7 +7458,12 @@ impl OutputLog {
             }),
             budget,
             terminal: None,
-            terminal_absence: TerminalCheckpointUnavailableReason::OriginUnknown,
+            retained_terminal: None,
+            terminal_absence: if source_gap.is_some() {
+                TerminalCheckpointUnavailableReason::SourceGap
+            } else {
+                TerminalCheckpointUnavailableReason::OriginUnknown
+            },
             resize_revision: 0,
             checkpoint_dirty: false,
             terminal_fault: None,
@@ -7428,24 +7489,55 @@ impl OutputLog {
         mut self,
         id: RunId,
         persistence: &PersistentRun,
+        durable_floor: u64,
         confirmed_size: Option<TerminalSize>,
+        acknowledged_revision: Option<u64>,
     ) -> Self {
-        if let Some(saved) = persistence.load_terminal_checkpoint(id) {
-            self.terminal =
-                derive_terminal(|| TerminalModel::recover(id, saved, &self.replay(0))).flatten();
-            if self
-                .terminal
-                .as_ref()
-                .is_some_and(|t| confirmed_size.is_some_and(|size| size != t.size()))
-            {
-                self.terminal = None;
-            }
-            if let Some(terminal) = &self.terminal {
-                self.resize_revision = terminal.resize_revision();
+        // A saved screen can outlive the Run's durable source discontinuity.
+        // Contiguous retained offsets cannot prove which PTY bytes were lost.
+        if self.terminal_absence != TerminalCheckpointUnavailableReason::SourceGap
+            && let Some(saved) = persistence.load_terminal_checkpoint(id)
+        {
+            let fence = saved.checkpoint.through_byte;
+            if fence < self.first_available_byte().min(durable_floor) {
+                self.terminal_absence = TerminalCheckpointUnavailableReason::TailEvicted;
+            } else if fence < self.first_available_byte() {
+                if let Some((pending, revision)) = derive_terminal(|| {
+                    terminal_recovery::RetainedTerminal::new(
+                        id,
+                        saved,
+                        self.latest_output_bytes,
+                        confirmed_size,
+                        acknowledged_revision,
+                    )
+                })
+                .flatten()
+                {
+                    self.retained_terminal = Some(pending);
+                    self.resize_revision = revision;
+                }
             } else {
+                self.terminal =
+                    derive_terminal(|| TerminalModel::recover(id, saved, &self.replay(fence)))
+                        .flatten()
+                        .filter(|t| {
+                            confirmed_size.is_none_or(|size| size == t.size())
+                                && acknowledged_revision.is_none_or(|r| r == t.resize_revision())
+                        });
+                if let Some(terminal) = &self.terminal {
+                    self.resize_revision = terminal.resize_revision();
+                }
+            }
+            if self.terminal.is_none()
+                && self.retained_terminal.is_none()
+                && self.terminal_absence != TerminalCheckpointUnavailableReason::TailEvicted
+            {
                 self.terminal_absence = TerminalCheckpointUnavailableReason::InvalidCheckpoint;
                 self.note_terminal_fault(ctxmux_protocol::NativeTerminalFaultStage::Recovery);
             }
+        }
+        if let Some(revision) = acknowledged_revision {
+            self.resize_revision = revision;
         }
         self
     }
@@ -7463,21 +7555,41 @@ impl OutputLog {
                 resize_revision: self.resize_revision,
                 size,
             });
-        self.checkpoint_dirty = self.terminal.is_some();
+        if let Some(pending) = &mut self.retained_terminal {
+            if pending.saved.resizes.len() == terminal_checkpoint::MAX_RESIZE_TAIL {
+                self.retained_terminal = None;
+                self.terminal_absence = TerminalCheckpointUnavailableReason::InvalidCheckpoint;
+                self.note_terminal_fault(ctxmux_protocol::NativeTerminalFaultStage::Resize);
+            } else {
+                pending.saved.resizes.push(resize.clone());
+            }
+        }
+        self.checkpoint_dirty = self.terminal.is_some() || self.retained_terminal.is_some();
         resize
     }
 
     fn terminal_snapshot(&mut self, id: RunId) -> (TerminalContinuation, Vec<u8>) {
-        let first = self.first_available_byte();
+        if let Some(pending) = &self.retained_terminal {
+            let saved = &pending.saved;
+            return (
+                TerminalContinuation::BasicVt {
+                    checkpoint: saved.checkpoint.clone(),
+                    resizes: saved.resizes.clone(),
+                },
+                saved.restore.clone(),
+            );
+        }
         let latest = self.latest_output_bytes;
         self.derive_terminal(
             ctxmux_protocol::NativeTerminalFaultStage::Export,
-            |terminal| terminal.continuation(id, first, latest),
+            |terminal| terminal.continuation(id, latest),
         )
         .unwrap_or_else(|| {
-            let terminal = if self.terminal_absence
-                == TerminalCheckpointUnavailableReason::InvalidCheckpoint
-            {
+            let terminal = if matches!(
+                self.terminal_absence,
+                TerminalCheckpointUnavailableReason::InvalidCheckpoint
+                    | TerminalCheckpointUnavailableReason::TailEvicted
+            ) {
                 TerminalContinuation::Unavailable {
                     reason: self.terminal_absence.clone(),
                 }
@@ -7509,6 +7621,9 @@ impl OutputLog {
             return None;
         }
         self.checkpoint_dirty = false;
+        if let Some(pending) = &self.retained_terminal {
+            return Some(pending.saved.clone());
+        }
         self.derive_terminal(
             ctxmux_protocol::NativeTerminalFaultStage::Export,
             |terminal| terminal.stored(),
@@ -7518,11 +7633,8 @@ impl OutputLog {
 
     fn mark_source_gap(&mut self) -> u64 {
         self.terminal = None;
+        self.retained_terminal = None;
         self.terminal_absence = TerminalCheckpointUnavailableReason::SourceGap;
-        self.mark_history_gap()
-    }
-
-    fn mark_history_gap(&mut self) -> u64 {
         self.source_gap_after_byte = Some(self.latest_output_bytes);
         self.latest_output_bytes
     }
@@ -7663,13 +7775,15 @@ impl OutputLog {
 
     fn replay_page(&self, after_byte: u64, through: u64) -> OutputReplay {
         // A work unit fits worst-case JSON byte inflation inside MAX_FRAME_BYTES.
-        let first_available_byte = self.first_available_byte();
+        // Retention can advance after the attachment captures its head.
+        let latest_output_bytes = through.min(self.latest_output_bytes());
+        let first_available_byte = self.first_available_byte().min(latest_output_bytes);
         let first = after_byte.max(first_available_byte);
-        let last = through.min(first.saturating_add(64 * 1024));
+        let last = latest_output_bytes.min(first.saturating_add(64 * 1024));
         let mut replay = OutputReplay {
             chunks: Vec::new(),
             first_available_byte,
-            latest_output_bytes: through.min(self.latest_output_bytes()),
+            latest_output_bytes,
             truncated: after_byte < first_available_byte
                 || self
                     .source_gap_after_byte
@@ -7732,11 +7846,13 @@ impl OutputLog {
 
     fn replay(&self, after_byte: u64) -> OutputReplay {
         let first_available_byte = self.first_available_byte();
+        let first = after_byte.max(first_available_byte);
+        let first_chunk = self.chunks.partition_point(|chunk| chunk.end_byte <= first);
         OutputReplay {
             chunks: self
                 .chunks
-                .iter()
-                .filter_map(|chunk| retained_after(chunk, after_byte.max(first_available_byte)))
+                .range(first_chunk..)
+                .filter_map(|chunk| retained_after(chunk, first))
                 .collect(),
             first_available_byte,
             latest_output_bytes: self.latest_output_bytes(),
@@ -9051,6 +9167,7 @@ mod tests {
             master_fd,
             child_pid,
             HandoffInputState::empty(),
+            u64::MAX - 1,
             native_runs.clone(),
             TerminalPublicationOwner::default(),
             crate::qualification_stats::QualificationStats::default(),
@@ -9078,6 +9195,16 @@ mod tests {
             cols: 132,
         })
         .expect("resize the re-adopted live master");
+        let exhausted = run.resize(TerminalSize { rows: 24, cols: 80 }).unwrap_err();
+        assert_eq!(exhausted.error.code, ErrorCode::BackendUnavailable);
+        assert_eq!(exhausted.disposition, CommandDisposition::NotApplied);
+        assert_eq!(
+            run.info().current_size,
+            Some(TerminalSize {
+                rows: 40,
+                cols: 132
+            })
+        );
 
         let refused = run.input(b"readopt\n".to_vec()).await.unwrap_err();
         assert_eq!(refused.error.code, ErrorCode::ControlBackpressure);
@@ -12627,6 +12754,92 @@ mod tests {
             client.input(run.id, vec![3]).await.unwrap();
             wait_for_exit(client, run.id).await;
             assert!(!process_exists(run.pid.unwrap()));
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn same_instance_recovery_does_not_reuse_a_screen_across_a_source_gap() {
+        use ctxmux_protocol::{TerminalCheckpointUnavailableReason, TerminalContinuation};
+
+        let temp = tempfile::tempdir().unwrap();
+        let state = temp.path().join("state");
+        let (persistence, recovered) = Persistence::open(&state).unwrap();
+        let instance = persistence.daemon_instance();
+        let server = InProcessServer::start(Arc::new(RunManager::persistent(
+            persistence.clone(),
+            recovered,
+        )));
+        let clients = [server.client.clone(), server.client.clone()];
+        let runs = start_derivation_fault_runs(&clients).await;
+        for run in &runs {
+            server
+                .manager
+                .pin(run.id)
+                .unwrap()
+                .prepare_terminal_checkpoint_for_upgrade()
+                .unwrap();
+        }
+        let gap = server
+            .manager
+            .pin(runs[0].id)
+            .unwrap()
+            .mark_output_source_gap();
+        assert_eq!(gap, b"A:READY\n".len() as u64);
+        let fixture = [(b'z', "A:READY\nA:z\n"), (b'b', "B:READY\nB:b\n")];
+        for (run, (input, live)) in runs.iter().zip(fixture) {
+            let client = &server.client;
+            client.input(run.id, vec![input]).await.unwrap();
+            expect_original_raw(client, run, live.as_bytes()).await;
+            client.input(run.id, vec![3]).await.unwrap();
+            wait_for_exit(client, run.id).await;
+        }
+        persistence.barrier().unwrap();
+        server.abort_and_wait().await;
+        drop(persistence);
+
+        let (persistence, recovered) = Persistence::open_with_handoff(
+            &state,
+            super::HandoffHint {
+                epoch: instance.to_string(),
+                live_set: std::collections::HashSet::new(),
+                state_lock_fd: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(persistence.daemon_instance(), instance);
+        assert_eq!(recovered.len(), runs.len());
+        assert_eq!(
+            recovered
+                .iter()
+                .find(|run| run.info.id == runs[0].id)
+                .unwrap()
+                .source_gap_after_byte,
+            Some(gap)
+        );
+        let server =
+            InProcessServer::start(Arc::new(RunManager::persistent(persistence, recovered)));
+        for ((run, (_, live)), name) in runs.iter().zip(fixture).zip(['A', 'B']) {
+            let client = &server.client;
+            let expected = format!("{live}{name}:CTRL_C\n");
+            expect_original_raw(client, run, expected.as_bytes()).await;
+            let (_, snapshot) = client.attach_terminal(run.id, 0).await.unwrap();
+            assert_eq!(snapshot.run.pid, run.pid);
+            if run.id == runs[0].id {
+                assert_eq!(
+                    snapshot.terminal,
+                    TerminalContinuation::Unknown {
+                        reason: TerminalCheckpointUnavailableReason::SourceGap,
+                    }
+                );
+                assert!(snapshot.terminal_restore.is_empty());
+                assert!(snapshot.replay.truncated);
+            } else {
+                assert!(matches!(
+                    snapshot.terminal,
+                    TerminalContinuation::BasicVt { .. }
+                ));
+                assert!(!snapshot.terminal_restore.is_empty());
+            }
         }
     }
 

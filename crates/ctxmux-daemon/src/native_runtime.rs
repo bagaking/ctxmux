@@ -280,6 +280,7 @@ enum OwnerState {
 #[derive(Debug, Clone)]
 pub(crate) struct LiveDescriptors {
     pub run_id: RunId,
+    pub resize_revision: u64,
     pub child_pid: u32,
     pub master_fd: std::os::fd::RawFd,
     pub input_state: HandoffInputState,
@@ -1300,8 +1301,15 @@ fn extract_live_descriptors(
                 .process_id()
                 .ok_or_else(|| format!("Run {} has no live child pid for handoff", entry.run_id))?;
             let input_state = watching.control.handoff_input_state()?;
+            let run = entry.run.upgrade().ok_or_else(|| {
+                format!(
+                    "Run {} geometry owner is unavailable at handoff",
+                    entry.run_id
+                )
+            })?;
             Ok(LiveDescriptors {
                 run_id: entry.run_id,
+                resize_revision: run.handoff_resize_revision()?,
                 child_pid,
                 master_fd,
                 input_state,
