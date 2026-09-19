@@ -11,9 +11,9 @@ const DEFAULT_HOT_REPLAY_BYTES: usize = 1024 * 1024 * 1024;
 // SQLite file-format constants: 4096-byte pages in this store, 32-byte WAL
 // header and 24-byte frame header. wal.c uses 32 KiB index blocks, with 4062
 // frame slots in the first and 4096 thereafter (136-byte index header).
-const SQLITE_PAGE_BYTES: u64 = 4096;
-const WAL_HEADER_BYTES: u64 = 32;
-const WAL_FRAME_BYTES: u64 = SQLITE_PAGE_BYTES + 24;
+pub(crate) const SQLITE_PAGE_BYTES: u64 = 4096;
+pub(crate) const WAL_HEADER_BYTES: u64 = 32;
+pub(crate) const WAL_FRAME_BYTES: u64 = SQLITE_PAGE_BYTES + 24;
 const SHM_BLOCK_BYTES: u64 = 32768;
 const SHM_FRAME_SLOTS: u64 = 4096;
 const SHM_FIRST_FRAME_SLOTS: u64 = 4062;
@@ -258,9 +258,9 @@ impl ResourceLimits {
             .database_bytes
             .is_some_and(|bytes| !bytes.is_multiple_of(SQLITE_PAGE_BYTES))
         {
-            return Err(
-                "database_bytes must be a multiple of the 4096-byte SQLite page".to_owned(),
-            );
+            return Err(format!(
+                "database_bytes must be a multiple of the {SQLITE_PAGE_BYTES}-byte SQLite page"
+            ));
         }
         if self.wal_checkpoint_bytes < WAL_HEADER_BYTES + WAL_FRAME_BYTES {
             return Err("wal_checkpoint_bytes must fund a WAL header and page frame".to_owned());

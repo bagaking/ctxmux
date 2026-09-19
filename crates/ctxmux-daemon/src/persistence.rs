@@ -27,7 +27,7 @@ use thiserror::Error;
 use uuid::Uuid;
 
 use crate::{
-    resources::ResourceLimits,
+    resources::{ResourceLimits, SQLITE_PAGE_BYTES, WAL_FRAME_BYTES, WAL_HEADER_BYTES},
     run_spec::validate_run_spec,
     terminal_checkpoint::{MAX_RESTORE_BYTES, StoredCheckpoint},
 };
@@ -49,7 +49,6 @@ const DELETE_EXACT_TERMINAL_RUN: &str =
 const DATABASE_FILE: &str = "state.sqlite3";
 const LOCK_FILE: &str = "state.lock";
 const REPLAY_DIR: &str = "replay";
-const PAGE_SIZE_BYTES: u64 = 4 * 1024;
 #[cfg(test)]
 const DATABASE_MAX_BYTES: u64 = 384 * 1024 * 1024;
 #[cfg(test)]
@@ -136,8 +135,6 @@ pub(crate) const PERSISTENCE_QUEUE_CAPACITY: usize = 16;
 /// burst.
 const LIFECYCLE_QUEUE_CAPACITY: usize = 8;
 const LIFECYCLE_METADATA_RESERVE_BYTES: usize = 128;
-const WAL_HEADER_BYTES: u64 = 32;
-const WAL_FRAME_BYTES: u64 = 24 + PAGE_SIZE_BYTES;
 const STARTUP_BATCH_MAX_ROWS: usize = 128;
 const STORAGE_RETRY_INTERVAL: Duration = Duration::from_millis(50);
 // SQLite's WAL checkpoint pragma reports a transient reader conflict in its
@@ -4727,7 +4724,7 @@ fn combine_errors(primary: &PersistenceError, secondary: &PersistenceError) -> P
 }
 
 fn wal_charge_for_cache(used_bytes: u64) -> Option<u64> {
-    let pages = used_bytes.checked_add(PAGE_SIZE_BYTES - 1)? / PAGE_SIZE_BYTES;
+    let pages = used_bytes.checked_add(SQLITE_PAGE_BYTES - 1)? / SQLITE_PAGE_BYTES;
     WAL_HEADER_BYTES.checked_add(pages.checked_mul(WAL_FRAME_BYTES)?)
 }
 
@@ -5593,7 +5590,7 @@ impl StateStore {
                 .pragma_update(
                     None,
                     "max_page_count",
-                    i64::try_from(database_bytes / PAGE_SIZE_BYTES)
+                    i64::try_from(database_bytes / SQLITE_PAGE_BYTES)
                         .expect("database page limit fits SQLite"),
                 )
                 .map_err(PersistenceError::database)?;
@@ -9628,7 +9625,7 @@ fn create_schema(
     let runtime_id = RuntimeId::new();
     connection
         .execute_batch(&format!(
-            "PRAGMA page_size={PAGE_SIZE_BYTES};
+            "PRAGMA page_size={SQLITE_PAGE_BYTES};
              PRAGMA auto_vacuum=INCREMENTAL;
              PRAGMA user_version={SCHEMA_VERSION};
              CREATE TABLE runtime_meta (
@@ -9789,10 +9786,11 @@ fn validate_database_format_pragmas(connection: &Connection) -> Result<(), Persi
     let page_size: i64 = connection
         .pragma_query_value(None, "page_size", |row| row.get(0))
         .map_err(|error| PersistenceError::database_at(connection, error))?;
-    if page_size != i64::try_from(PAGE_SIZE_BYTES).expect("SQLite page size fits a signed integer")
+    if page_size
+        != i64::try_from(SQLITE_PAGE_BYTES).expect("SQLite page size fits a signed integer")
     {
         return Err(PersistenceError::Corrupt(format!(
-            "database page size is {page_size}, expected {PAGE_SIZE_BYTES}"
+            "database page size is {page_size}, expected {SQLITE_PAGE_BYTES}"
         )));
     }
     let auto_vacuum: i64 = connection
@@ -10937,16 +10935,15 @@ mod tests {
 
     use super::{
         AdmissionLimits, CommitProbe, DATABASE_FILE, DATABASE_MAX_BYTES, GLOBAL_REPLAY_BYTES,
-        MAX_TRANSACTION_PAYLOAD_BYTES, METADATA_BYTES, MaintenanceWitness, PAGE_SIZE_BYTES,
-        PER_RUN_REPLAY_BYTES, PERSISTENCE_QUEUE_CAPACITY, Persistence, PersistenceError,
-        PersistenceTestHooks, PersistentCandidate, PersistentStartCompletion,
-        REPLAY_COMPACTION_CRASH_PHASE, REPLAY_DIR, SHM_MAX_BYTES, STATE_FILES_MAX_BYTES,
-        StartCommitCrashPhase, StartDisposition, StartReceipt, StartupBatch,
-        StartupBatchDisposition, StateLockGuard, StateStore, WAL_CHECKPOINT_BYTES,
-        WAL_CHECKPOINT_MAX_RETRIES, WAL_IDLE_FOLD_FLOOR_BYTES, WAL_MAX_BYTES, create_schema,
-        directory_file_len, file_len, idle_fold_wal, load_recovered, metadata_size, mutex_lock,
-        read_replay_segment, retry_transient_storage, retry_wal_checkpoint,
-        validate_existing_schema, wal_charge_for_cache,
+        MAX_TRANSACTION_PAYLOAD_BYTES, METADATA_BYTES, MaintenanceWitness, PER_RUN_REPLAY_BYTES,
+        PERSISTENCE_QUEUE_CAPACITY, Persistence, PersistenceError, PersistenceTestHooks,
+        PersistentCandidate, PersistentStartCompletion, REPLAY_COMPACTION_CRASH_PHASE, REPLAY_DIR,
+        SHM_MAX_BYTES, SQLITE_PAGE_BYTES, STATE_FILES_MAX_BYTES, StartCommitCrashPhase,
+        StartDisposition, StartReceipt, StartupBatch, StartupBatchDisposition, StateLockGuard,
+        StateStore, WAL_CHECKPOINT_BYTES, WAL_CHECKPOINT_MAX_RETRIES, WAL_IDLE_FOLD_FLOOR_BYTES,
+        WAL_MAX_BYTES, create_schema, directory_file_len, file_len, idle_fold_wal, load_recovered,
+        metadata_size, mutex_lock, read_replay_segment, retry_transient_storage,
+        retry_wal_checkpoint, validate_existing_schema, wal_charge_for_cache,
     };
     use crate::resources::ResourceLimits;
 
@@ -11281,7 +11278,7 @@ mod tests {
 
     #[test]
     fn default_policy_budgets_have_consistent_format_arithmetic() {
-        assert_eq!(PAGE_SIZE_BYTES, 4 * 1024);
+        assert_eq!(SQLITE_PAGE_BYTES, 4 * 1024);
         assert_eq!(PER_RUN_REPLAY_BYTES, 4 * 1024 * 1024);
         assert_eq!(GLOBAL_REPLAY_BYTES, 256 * 1024 * 1024);
         assert_eq!(METADATA_BYTES, 64 * 1024 * 1024);
@@ -11721,8 +11718,8 @@ mod tests {
 
     #[test]
     fn cache_charge_formula_has_an_exact_eight_mib_boundary() {
-        let admitted_frames = (WAL_CHECKPOINT_BYTES - 32) / (PAGE_SIZE_BYTES + 24);
-        let admitted_cache = admitted_frames * PAGE_SIZE_BYTES;
+        let admitted_frames = (WAL_CHECKPOINT_BYTES - 32) / (SQLITE_PAGE_BYTES + 24);
+        let admitted_cache = admitted_frames * SQLITE_PAGE_BYTES;
         assert!(wal_charge_for_cache(admitted_cache).unwrap() <= WAL_CHECKPOINT_BYTES);
         assert!(
             wal_charge_for_cache(admitted_cache + 1).unwrap() > WAL_CHECKPOINT_BYTES,
@@ -12801,7 +12798,7 @@ mod tests {
         store.admission_limits.resources.wal_checkpoint_bytes = window;
         for over_window in [false, true] {
             store.truncate_wal_to_zero().unwrap();
-            while file_len(&store.wal_path).unwrap() + PAGE_SIZE_BYTES + 24 <= window {
+            while file_len(&store.wal_path).unwrap() + SQLITE_PAGE_BYTES + 24 <= window {
                 store
                     .connection
                     .execute(
@@ -13560,7 +13557,7 @@ mod tests {
             .query_row("PRAGMA max_page_count", [], |row| row.get(0))
             .unwrap();
         assert_eq!(
-            u64::try_from(pages).unwrap() * PAGE_SIZE_BYTES,
+            u64::try_from(pages).unwrap() * SQLITE_PAGE_BYTES,
             128 * 1024,
             "explicit database quota must remain the actual SQLite page ceiling"
         );
@@ -16644,7 +16641,7 @@ mod tests {
         // Use a sparse file so this exercises a generation larger than the
         // frozen SQLite main database without spending hundreds of MiB in the
         // test process. The compactor must copy only referenced segments.
-        file.set_len(DATABASE_MAX_BYTES + PAGE_SIZE_BYTES)
+        file.set_len(DATABASE_MAX_BYTES + SQLITE_PAGE_BYTES)
             .expect("inflate replay generation past the database ceiling");
         drop(file);
         assert!(file_len(&old_file).expect("measure inflated generation") > old_len);
@@ -17314,9 +17311,9 @@ mod tests {
         let file_len = fs::metadata(&database_path)
             .expect("stat fixture database")
             .len();
-        let first_data_page_offset = 3 * PAGE_SIZE_BYTES;
+        let first_data_page_offset = 3 * SQLITE_PAGE_BYTES;
         assert!(
-            file_len > first_data_page_offset + PAGE_SIZE_BYTES,
+            file_len > first_data_page_offset + SQLITE_PAGE_BYTES,
             "checkpointed fixture must hold data pages beyond the schema, got {file_len} bytes"
         );
         {
@@ -17332,7 +17329,7 @@ mod tests {
                     .expect("inject garbage bytes into the cell pointer region");
                 file.write_all(&[0x00_u8; 128])
                     .expect("inject NUL bytes into the cell content region");
-                offset += PAGE_SIZE_BYTES;
+                offset += SQLITE_PAGE_BYTES;
             }
             file.flush().expect("flush the corruption to disk");
         }
