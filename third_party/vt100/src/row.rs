@@ -245,6 +245,10 @@ impl Row {
         self.wrapped = wrap;
     }
 
+    pub fn wrapped_mut(&mut self) -> &mut bool {
+        &mut self.wrapped
+    }
+
     pub fn wrapped(&self) -> bool {
         self.wrapped
     }

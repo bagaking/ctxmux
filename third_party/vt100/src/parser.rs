@@ -32,6 +32,24 @@ pub struct BasicRestoreGeometryCheckpoint {
     pub restore_scrollback_rows: Option<usize>,
 }
 
+impl BasicRestoreGeometryCheckpoint {
+    /// Restore a terminal whose geometry is known and which has received no output.
+    #[must_use]
+    pub fn empty(rows: u16, cols: u16) -> Self {
+        Self {
+            source_rows: rows,
+            source_cols: cols,
+            restore: BasicCheckpoint {
+                rows,
+                cols,
+                restore_bytes: b"\x1bc".to_vec(),
+            },
+            final_bytes: Vec::new(),
+            restore_scrollback_rows: None,
+        }
+    }
+}
+
 impl Parser {
     /// Decode the two phases of an existing Basic VT restore seed. The
     /// temporary history policy applies only while decoding the prefix.

@@ -6,6 +6,7 @@ const MODE_APPLICATION_CURSOR: u8 = 0b0000_0010;
 const MODE_HIDE_CURSOR: u8 = 0b0000_0100;
 const MODE_ALTERNATE_SCREEN: u8 = 0b0000_1000;
 const MODE_BRACKETED_PASTE: u8 = 0b0001_0000;
+const MODE_AUTOWRAP: u8 = 0b0010_0000;
 
 /// The xterm mouse handling mode currently in use.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -68,6 +69,9 @@ pub struct Screen {
 
     attrs: crate::attrs::Attrs,
     saved_attrs: crate::attrs::Attrs,
+    // The glyph immediately before the drawing cursor was printed without
+    // an intervening control. Its text and width remain owned by the grid.
+    join_anchor: bool,
 
     title: String,
     icon_name: String,
@@ -92,11 +96,12 @@ impl Screen {
 
             attrs: crate::attrs::Attrs::default(),
             saved_attrs: crate::attrs::Attrs::default(),
+            join_anchor: false,
 
             title: String::default(),
             icon_name: String::default(),
 
-            modes: 0,
+            modes: MODE_AUTOWRAP,
             mouse_protocol_mode: MouseProtocolMode::default(),
             mouse_protocol_encoding: MouseProtocolEncoding::default(),
 
@@ -108,9 +113,13 @@ impl Screen {
     }
 
     pub(crate) fn set_size(&mut self, rows: u16, cols: u16) {
+        let anchor_end = self.grid().pos().col;
         self.grid.set_size(crate::grid::Size { rows, cols });
         self.alternate_grid
             .set_size(crate::grid::Size { rows, cols });
+        // Resize preserves the cursor's row. If it clipped the column, the
+        // preceding visible cell need not be the glyph that was printed.
+        self.join_anchor &= self.grid().pos().col == anchor_end;
     }
 
     pub(crate) fn normal_scrollback_limit(&self) -> usize {
@@ -292,24 +301,44 @@ impl Screen {
             self.alternate_grid
                 .write_full_contents_formatted(&mut contents, restore_wrap);
             self.alternate_grid
+                .write_saved_cursor_formatted(&mut contents, self.saved_attrs);
+            self.alternate_grid
                 .write_drawing_state_formatted(&mut contents);
         }
-        self.write_attributes_formatted(&mut contents);
-        crate::term::HideCursor::new(self.hide_cursor()).write_buf(&mut contents);
-        self.write_input_mode_formatted(&mut contents);
+        self.write_checkpoint_modes(&mut contents);
         self.write_title_formatted(&mut contents);
+        self.write_join_anchor(&mut contents);
         contents
     }
 
     pub(crate) fn basic_final_restore_formatted(&self) -> Vec<u8> {
         let mut contents = Vec::new();
+        if !self.mode(MODE_AUTOWRAP) {
+            // The first part restored the mode. Positioning the final cursor
+            // can require printing in the last column with wrapping enabled.
+            contents.extend_from_slice(b"\x1b[?7h");
+        }
         self.grid()
             .write_saved_cursor_formatted(&mut contents, self.saved_attrs);
         self.grid().write_drawing_state_formatted(&mut contents);
-        self.write_attributes_formatted(&mut contents);
-        crate::term::HideCursor::new(self.hide_cursor()).write_buf(&mut contents);
-        self.write_input_mode_formatted(&mut contents);
+        self.write_checkpoint_modes(&mut contents);
+        self.write_join_anchor(&mut contents);
         contents
+    }
+
+    fn write_join_anchor(&self, contents: &mut Vec<u8>) {
+        if self.join_anchor {
+            self.grid().write_join_anchor(contents);
+        }
+    }
+
+    fn write_checkpoint_modes(&self, contents: &mut Vec<u8>) {
+        self.write_attributes_formatted(contents);
+        crate::term::HideCursor::new(self.hide_cursor()).write_buf(contents);
+        self.write_input_mode_formatted(contents);
+        if !self.mode(MODE_AUTOWRAP) {
+            contents.extend_from_slice(b"\x1b[?7l");
+        }
     }
 
     /// Return escape codes sufficient to turn the terminal state of the
@@ -815,12 +844,17 @@ impl Screen {
     }
 
     fn save_cursor(&mut self) {
-        self.grid_mut().save_cursor();
+        let autowrap = self.mode(MODE_AUTOWRAP);
+        self.grid_mut().save_cursor(autowrap);
         self.saved_attrs = self.attrs;
     }
 
     fn restore_cursor(&mut self) {
-        self.grid_mut().restore_cursor();
+        if self.grid_mut().restore_cursor() {
+            self.set_mode(MODE_AUTOWRAP);
+        } else {
+            self.clear_mode(MODE_AUTOWRAP);
+        }
         self.attrs = self.saved_attrs;
     }
 
@@ -883,11 +917,21 @@ impl Screen {
         // Automatic overflow joins the actual logical line, including a wide
         // character that leaves one unoccupied column at the previous edge.
         // Preserve the current pen on that gap; it is visible retained state.
-        let wrap = pos.col > size.cols - width;
-        if width == 2 && pos.col == size.cols - 1 {
-            self.grid_mut().current_row_mut().erase(pos.col, attrs);
+        if pos.col > size.cols - width {
+            if self.mode(MODE_AUTOWRAP) {
+                if width == 2 && pos.col == size.cols - 1 {
+                    self.grid_mut().current_row_mut().erase(pos.col, attrs);
+                }
+                self.grid_mut().wrap_to_next_row();
+            } else {
+                // A glyph that cannot fit changes neither the cursor nor
+                // the last visible glyph that can accept a combining mark.
+                if width == 2 {
+                    return;
+                }
+                self.grid_mut().col_set(size.cols - 1);
+            }
         }
-        self.grid_mut().col_wrap(width, wrap);
         let pos = self.grid().pos();
 
         if width == 0 {
@@ -962,13 +1006,11 @@ impl Screen {
                 }
             }
         } else {
+            self.join_anchor = true;
+            // The margin check leaves enough columns for the printable glyph.
             if self
                 .grid()
                 .drawing_cell(pos)
-                // pos.row is valid because we assume self.grid().pos() to
-                // always have a valid row value. pos.col is valid because we
-                // called col_wrap() immediately before this, which ensures
-                // that self.grid().pos().col has a valid value.
                 .unwrap()
                 .is_wide_continuation()
             {
@@ -978,27 +1020,11 @@ impl Screen {
                         row: pos.row,
                         col: pos.col - 1,
                     })
-                    // pos.row is valid because we assume self.grid().pos() to
-                    // always have a valid row value. pos.col is valid because
-                    // we called col_wrap() immediately before this, which
-                    // ensures that self.grid().pos().col has a valid value.
-                    // pos.col - 1 is valid because the cell at pos.col is a
-                    // wide continuation character, so it must have the first
-                    // half of the wide character before it.
                     .unwrap();
                 prev_cell.clear(attrs);
             }
 
-            if self
-                .grid()
-                .drawing_cell(pos)
-                // pos.row is valid because we assume self.grid().pos() to
-                // always have a valid row value. pos.col is valid because we
-                // called col_wrap() immediately before this, which ensures
-                // that self.grid().pos().col has a valid value.
-                .unwrap()
-                .is_wide()
-            {
+            if self.grid().drawing_cell(pos).unwrap().is_wide() {
                 if let Some(next_cell) = self
                     .grid_mut()
                     .drawing_row_mut(pos.row)
@@ -1012,31 +1038,12 @@ impl Screen {
                 }
             }
 
-            let cell = self
-                .grid_mut()
-                .drawing_cell_mut(pos)
-                // pos.row is valid because we assume self.grid().pos() to
-                // always have a valid row value. pos.col is valid because we
-                // called col_wrap() immediately before this, which ensures
-                // that self.grid().pos().col has a valid value.
-                .unwrap();
+            let cell = self.grid_mut().drawing_cell_mut(pos).unwrap();
             cell.set(c, attrs);
             self.grid_mut().col_inc(1);
             if width > 1 {
                 let pos = self.grid().pos();
-                if self
-                    .grid()
-                    .drawing_cell(pos)
-                    // pos.row is valid because we assume self.grid().pos() to
-                    // always have a valid row value. pos.col is valid because
-                    // we called col_wrap() earlier, which ensures that
-                    // self.grid().pos().col has a valid value. this is true
-                    // even though we just called col_inc, because this branch
-                    // only happens if width > 1, and col_wrap takes width
-                    // into account.
-                    .unwrap()
-                    .is_wide()
-                {
+                if self.grid().drawing_cell(pos).unwrap().is_wide() {
                     let next_next_pos = crate::grid::Pos {
                         row: pos.row,
                         col: pos.col + 1,
@@ -1057,17 +1064,7 @@ impl Screen {
                             .wrap(false);
                     }
                 }
-                let next_cell = self
-                    .grid_mut()
-                    .drawing_cell_mut(pos)
-                    // pos.row is valid because we assume self.grid().pos() to
-                    // always have a valid row value. pos.col is valid because
-                    // we called col_wrap() earlier, which ensures that
-                    // self.grid().pos().col has a valid value. this is true
-                    // even though we just called col_inc, because this branch
-                    // only happens if width > 1, and col_wrap takes width
-                    // into account.
-                    .unwrap();
+                let next_cell = self.grid_mut().drawing_cell_mut(pos).unwrap();
                 next_cell.clear(attrs);
                 next_cell.set_wide_continuation(true);
                 self.grid_mut().col_inc(1);
@@ -1090,7 +1087,7 @@ impl Screen {
     }
 
     fn lf(&mut self) {
-        self.grid_mut().row_inc_scroll(1);
+        self.grid_mut().line_feed();
     }
 
     fn vt(&mut self) {
@@ -1129,7 +1126,7 @@ impl Screen {
 
     // ESC M
     fn ri(&mut self) {
-        self.grid_mut().row_dec_scroll(1);
+        self.grid_mut().reverse_index();
     }
 
     // ESC c
@@ -1281,6 +1278,7 @@ impl Screen {
             match param {
                 &[1] => self.set_mode(MODE_APPLICATION_CURSOR),
                 &[6] => self.grid_mut().set_origin_mode(true),
+                &[7] => self.set_mode(MODE_AUTOWRAP),
                 &[9] => self.set_mouse_mode(MouseProtocolMode::Press),
                 &[25] => self.clear_mode(MODE_HIDE_CURSOR),
                 &[47] => self.enter_alternate_grid(),
@@ -1338,6 +1336,7 @@ impl Screen {
             match param {
                 &[1] => self.clear_mode(MODE_APPLICATION_CURSOR),
                 &[6] => self.grid_mut().set_origin_mode(false),
+                &[7] => self.clear_mode(MODE_AUTOWRAP),
                 &[9] => self.clear_mouse_mode(MouseProtocolMode::Press),
                 &[25] => self.set_mode(MODE_HIDE_CURSOR),
                 &[47] => {
@@ -1589,6 +1588,7 @@ impl vte::Perform for Screen {
     }
 
     fn execute(&mut self, b: u8) {
+        self.join_anchor = false;
         self.update_erase_attrs();
         match b {
             7 => self.bel(),
@@ -1609,6 +1609,7 @@ impl vte::Perform for Screen {
     }
 
     fn esc_dispatch(&mut self, intermediates: &[u8], _ignore: bool, b: u8) {
+        self.join_anchor = false;
         self.update_erase_attrs();
         intermediates.first().map_or_else(
             || match b {
@@ -1630,6 +1631,7 @@ impl vte::Perform for Screen {
     }
 
     fn csi_dispatch(&mut self, params: &vte::Params, intermediates: &[u8], _ignore: bool, c: char) {
+        self.join_anchor = false;
         self.update_erase_attrs();
         match intermediates.first() {
             None => match c {
@@ -1684,6 +1686,7 @@ impl vte::Perform for Screen {
     }
 
     fn osc_dispatch(&mut self, params: &[&[u8]], _bel_terminated: bool) {
+        self.join_anchor = false;
         match (params.get(0), params.get(1)) {
             (Some(&b"0"), Some(s)) => self.osc0(s),
             (Some(&b"1"), Some(s)) => self.osc1(s),
@@ -1697,6 +1700,7 @@ impl vte::Perform for Screen {
     }
 
     fn hook(&mut self, params: &vte::Params, intermediates: &[u8], _ignore: bool, action: char) {
+        self.join_anchor = false;
         if log::log_enabled!(log::Level::Debug) {
             intermediates.first().map_or_else(
                 || {

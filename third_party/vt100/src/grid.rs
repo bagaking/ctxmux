@@ -14,6 +14,7 @@ pub struct Grid {
     scroll_bottom: u16,
     origin_mode: bool,
     saved_origin_mode: bool,
+    saved_autowrap: bool,
     scrollback: std::collections::VecDeque<crate::row::Row>,
     scrollback_len: usize,
     scrollback_offset: usize,
@@ -34,6 +35,7 @@ impl Grid {
             scroll_bottom: size.rows - 1,
             origin_mode: false,
             saved_origin_mode: false,
+            saved_autowrap: true,
             scrollback: std::collections::VecDeque::new(),
             scrollback_len,
             scrollback_offset: 0,
@@ -59,9 +61,9 @@ impl Grid {
                 .collect();
         }
     }
-    fn new_row(&self) -> crate::row::Row {
+    fn new_row(&self, attrs: crate::attrs::Attrs) -> crate::row::Row {
         let mut row = crate::row::Row::new(self.size.cols);
-        row.clear(self.erase_attrs);
+        row.clear(attrs);
         row
     }
 
@@ -70,6 +72,7 @@ impl Grid {
         self.saved_pos = Pos::default();
         self.saved_row_absolute = 0;
         self.saved_origin_mode = false;
+        self.saved_autowrap = true;
     }
 
     pub fn clear_contents(&mut self) {
@@ -367,13 +370,14 @@ impl Grid {
         self.col_clamp();
     }
 
-    pub fn save_cursor(&mut self) {
+    pub fn save_cursor(&mut self, autowrap: bool) {
         self.saved_pos = self.pos;
         self.saved_row_absolute = self.scrollback.len() + usize::from(self.pos.row);
         self.saved_origin_mode = self.origin_mode;
+        self.saved_autowrap = autowrap;
     }
 
-    pub fn restore_cursor(&mut self) {
+    pub fn restore_cursor(&mut self) -> bool {
         self.pos = self.saved_pos;
         self.pos.row = u16::try_from(
             self.saved_row_absolute
@@ -382,6 +386,9 @@ impl Grid {
         )
         .unwrap();
         self.origin_mode = self.saved_origin_mode;
+        self.row_clamp_top(self.origin_mode);
+        self.row_clamp_bottom(self.origin_mode);
+        self.saved_autowrap
     }
 
     pub fn visible_rows(&self) -> impl Iterator<Item = &crate::row::Row> {
@@ -631,6 +638,39 @@ impl Grid {
         self.write_cursor_at(contents, None, None, self.pos, self.origin_mode);
     }
 
+    // A final repaint restores the actual grapheme available to the next
+    // combining character after the seed's position and mode sequences.
+    pub(crate) fn write_join_anchor(&self, contents: &mut Vec<u8>) {
+        let Some(col) = self.pos.col.checked_sub(1) else {
+            return;
+        };
+        let mut pos = Pos {
+            row: self.pos.row,
+            col,
+        };
+        let Some(cell) = self.drawing_cell(pos) else {
+            return;
+        };
+        if cell.is_wide_continuation() {
+            let Some(lead) = pos.col.checked_sub(1) else {
+                return;
+            };
+            pos.col = lead;
+        }
+        let Some(cell) = self.drawing_cell(pos) else {
+            return;
+        };
+        if cell.has_contents() {
+            if self.origin_mode {
+                pos.row = pos.row.saturating_sub(self.scroll_top);
+            }
+            crate::term::MoveTo::new(pos).write_buf(contents);
+            // The current rendition belongs to this glyph. Any rendition
+            // control after it would have cleared the join anchor.
+            contents.extend_from_slice(cell.contents().as_bytes());
+        }
+    }
+
     fn write_region_formatted(&self, contents: &mut Vec<u8>, origin: bool) {
         contents.extend_from_slice(
             format!("\x1b[{};{}r", self.scroll_top + 1, self.scroll_bottom + 1).as_bytes(),
@@ -639,7 +679,14 @@ impl Grid {
     }
 
     pub fn write_saved_cursor_formatted(&self, contents: &mut Vec<u8>, attrs: crate::attrs::Attrs) {
-        self.write_region_formatted(contents, self.saved_origin_mode);
+        // Save at the original absolute row even if the margins have since
+        // moved past it. The consumer applies its own restore semantics.
+        contents.extend_from_slice(b"\x1b[r");
+        contents.extend_from_slice(if self.saved_origin_mode {
+            b"\x1b[?6h"
+        } else {
+            b"\x1b[?6l"
+        });
         let mut saved = self.saved_pos;
         saved.row = u16::try_from(
             self.saved_row_absolute
@@ -647,10 +694,16 @@ impl Grid {
                 .min(usize::from(self.size.rows - 1)),
         )
         .unwrap();
-        self.write_cursor_at(contents, None, None, saved, self.saved_origin_mode);
+        self.write_cursor_at(contents, None, None, saved, false);
         crate::term::ClearAttrs::default().write_buf(contents);
         attrs.write_escape_code_diff(contents, &crate::attrs::Attrs::default());
+        if !self.saved_autowrap {
+            contents.extend_from_slice(b"\x1b[?7l");
+        }
         crate::term::SaveCursor::default().write_buf(contents);
+        if !self.saved_autowrap {
+            contents.extend_from_slice(b"\x1b[?7h");
+        }
     }
 
     pub fn write_contents_diff(
@@ -854,20 +907,19 @@ impl Grid {
         }
     }
 
-    // Row::wrapped is the outgoing relation to the next physical row. Erasing
-    // this row clears its incoming relation, not that next row's incoming flag.
-    fn clear_incoming_wrap(&mut self, row: u16) {
+    // The incoming wrap belongs to this row, but is stored on its predecessor.
+    fn incoming_wrap_mut(&mut self, row: u16) -> &mut bool {
         if row > 0 {
-            self.rows[usize::from(row - 1)].wrap(false);
+            self.rows[usize::from(row - 1)].wrapped_mut()
         } else if let Some(previous) = self.scrollback.back_mut() {
-            previous.wrap(false);
+            previous.wrapped_mut()
         } else {
-            self.first_row_continuation = false;
+            &mut self.first_row_continuation
         }
     }
 
     fn erase_full_row(&mut self, row: u16, attrs: crate::attrs::Attrs) {
-        self.clear_incoming_wrap(row);
+        *self.incoming_wrap_mut(row) = false;
         let target = &mut self.rows[usize::from(row)];
         let outgoing = target.wrapped();
         target.clear(attrs);
@@ -891,7 +943,7 @@ impl Grid {
         for row in 0..self.pos.row {
             self.erase_full_row(row, attrs);
         }
-        self.clear_incoming_wrap(self.pos.row);
+        *self.incoming_wrap_mut(self.pos.row) = false;
         self.erase_row_backward(attrs);
     }
 
@@ -903,7 +955,7 @@ impl Grid {
         let size = self.size;
         let pos = self.pos;
         if pos.col == 0 {
-            self.clear_incoming_wrap(pos.row);
+            *self.incoming_wrap_mut(pos.row) = false;
         }
         let row = self.current_row_mut();
         for col in pos.col..size.cols {
@@ -942,75 +994,107 @@ impl Grid {
         }
     }
 
-    pub fn insert_lines(&mut self, count: u16) {
-        for _ in 0..count {
-            self.rows.remove(usize::from(self.scroll_bottom));
-            self.rows.insert(usize::from(self.pos.row), self.new_row());
-            // self.scroll_bottom is maintained to always be a valid row
-            self.rows[usize::from(self.scroll_bottom)].wrap(false);
+    fn line_edit_count(&mut self, count: u16) -> usize {
+        self.row_clamp_top(self.origin_mode);
+        self.row_clamp_bottom(self.origin_mode);
+        if !self.in_scroll_region() {
+            self.col_clamp();
+            return 0;
         }
+        self.pos.col = 0;
+        usize::from(count.min(self.scroll_bottom - self.pos.row + 1))
+    }
+
+    pub fn insert_lines(&mut self, count: u16) {
+        let count = self.line_edit_count(count);
+        self.insert_rows(self.pos.row, count, self.erase_attrs);
+    }
+
+    fn insert_rows(&mut self, top: u16, count: usize, attrs: crate::attrs::Attrs) {
+        if count == 0 {
+            return;
+        }
+        let blank = self.new_row(attrs);
+        let incoming = std::mem::replace(self.incoming_wrap_mut(top), false);
+        let rows = &mut self.rows[usize::from(top)..=usize::from(self.scroll_bottom)];
+        let last = rows.len() - 1;
+        let outgoing = rows[last].wrapped();
+        rows.rotate_right(count);
+        rows[..count].fill(blank);
+        // The displaced row keeps its incoming wrap, as does the row below the region.
+        rows[count - 1].wrap(incoming);
+        rows[last].wrap(outgoing);
     }
 
     pub fn delete_lines(&mut self, count: u16) {
-        for _ in 0..(count.min(self.size.rows - self.pos.row)) {
-            self.rows
-                .insert(usize::from(self.scroll_bottom) + 1, self.new_row());
-            self.rows.remove(usize::from(self.pos.row));
+        let count = self.line_edit_count(count);
+        self.delete_rows(self.pos.row, count);
+    }
+
+    fn delete_rows(&mut self, top: u16, count: usize) {
+        if count == 0 {
+            return;
         }
+        let blank = self.new_row(self.erase_attrs);
+        let rows = &mut self.rows[usize::from(top)..=usize::from(self.scroll_bottom)];
+        let last = rows.len() - 1;
+        let kept = rows.len() - count;
+        let incoming = kept != 0 && rows[count - 1].wrapped();
+        let outgoing = rows[last].wrapped();
+        rows.rotate_left(count);
+        rows[kept..].fill(blank);
+        if kept != 0 {
+            rows[kept - 1].wrap(false);
+        }
+        rows[last].wrap(outgoing);
+        *self.incoming_wrap_mut(top) = incoming;
     }
 
     pub fn scroll_up(&mut self, count: u16) {
-        for _ in 0..(count.min(self.size.rows - self.scroll_top)) {
-            self.rows
-                .insert(usize::from(self.scroll_bottom) + 1, self.new_row());
-            let removed = self.rows.remove(usize::from(self.scroll_top));
-            if self.normal && self.scrollback_len == 0 && !self.scroll_region_active() {
-                self.first_row_continuation = removed.wrapped();
-            }
-            if self.scrollback_len > 0 && !self.scroll_region_active() {
-                let mut removed = removed;
-                removed.compact_history();
-                self.scrollback.push_back(removed);
-                while self.scrollback.len() > self.scrollback_len {
-                    self.first_row_continuation = self.scrollback.pop_front().unwrap().wrapped();
-                    self.saved_row_absolute = self.saved_row_absolute.saturating_sub(1);
-                }
-                if self.scrollback_offset > 0 {
-                    self.scrollback_offset = self.scrollback.len().min(self.scrollback_offset + 1);
-                }
-            }
-        }
+        let count = usize::from(count.min(self.scroll_bottom - self.scroll_top + 1));
+        self.delete_rows(self.scroll_top, count);
     }
 
     pub fn scroll_down(&mut self, count: u16) {
-        for _ in 0..count {
-            self.rows.remove(usize::from(self.scroll_bottom));
-            self.rows
-                .insert(usize::from(self.scroll_top), self.new_row());
-            // self.scroll_bottom is maintained to always be a valid row
-            self.rows[usize::from(self.scroll_bottom)].wrap(false);
+        let count = usize::from(count.min(self.scroll_bottom - self.scroll_top + 1));
+        self.insert_rows(self.scroll_top, count, crate::attrs::Attrs::default());
+    }
+
+    fn scroll_on_line_advance(&mut self) {
+        self.rows.insert(
+            usize::from(self.scroll_bottom) + 1,
+            self.new_row(self.erase_attrs),
+        );
+        let removed = self.rows.remove(usize::from(self.scroll_top));
+        if self.normal && self.scrollback_len == 0 && self.scroll_top == 0 {
+            self.first_row_continuation = removed.wrapped();
+        }
+        if self.scrollback_len > 0 && self.scroll_top == 0 {
+            let mut removed = removed;
+            removed.compact_history();
+            self.scrollback.push_back(removed);
+            while self.scrollback.len() > self.scrollback_len {
+                self.first_row_continuation = self.scrollback.pop_front().unwrap().wrapped();
+                self.saved_row_absolute = self.saved_row_absolute.saturating_sub(1);
+            }
+            if self.scrollback_offset > 0 {
+                self.scrollback_offset = self.scrollback.len().min(self.scrollback_offset + 1);
+            }
         }
     }
 
     pub fn set_scroll_region(&mut self, top: u16, bottom: u16) {
         let bottom = bottom.min(self.size().rows - 1);
-        if top < bottom {
-            self.scroll_top = top;
-            self.scroll_bottom = bottom;
-        } else {
-            self.scroll_top = 0;
-            self.scroll_bottom = self.size().rows - 1;
+        if top >= bottom {
+            return;
         }
-        self.pos.row = self.scroll_top;
-        self.pos.col = 0;
+        self.scroll_top = top;
+        self.scroll_bottom = bottom;
+        self.set_pos(Pos { row: 0, col: 0 });
     }
 
     fn in_scroll_region(&self) -> bool {
         self.pos.row >= self.scroll_top && self.pos.row <= self.scroll_bottom
-    }
-
-    fn scroll_region_active(&self) -> bool {
-        self.scroll_top != 0 || self.scroll_bottom != self.size.rows - 1
     }
 
     pub fn set_origin_mode(&mut self, mode: bool) {
@@ -1024,16 +1108,22 @@ impl Grid {
         self.row_clamp_bottom(in_scroll_region);
     }
 
-    pub fn row_inc_scroll(&mut self, count: u16) -> u16 {
-        let in_scroll_region = self.in_scroll_region();
-        self.pos.row = self.pos.row.saturating_add(count);
-        let lines = self.row_clamp_bottom(in_scroll_region);
-        if in_scroll_region {
-            self.scroll_up(lines);
-            lines
+    fn advance_line(&mut self) -> bool {
+        if self.pos.row == self.scroll_bottom {
+            self.scroll_on_line_advance();
+        } else if self.pos.row < self.size.rows - 1 {
+            self.pos.row += 1;
         } else {
-            0
+            return false;
         }
+        true
+    }
+
+    pub fn line_feed(&mut self) {
+        if self.advance_line() {
+            *self.incoming_wrap_mut(self.pos.row) = false;
+        }
+        self.col_clamp();
     }
 
     pub fn row_dec_clamp(&mut self, count: u16) {
@@ -1042,18 +1132,13 @@ impl Grid {
         self.row_clamp_top(in_scroll_region);
     }
 
-    pub fn row_dec_scroll(&mut self, count: u16) {
-        let in_scroll_region = self.in_scroll_region();
-        // need to account for clamping by both row_clamp_top and by
-        // saturating_sub
-        let extra_lines = if count > self.pos.row {
-            count - self.pos.row
+    pub fn reverse_index(&mut self) {
+        self.col_clamp();
+        if self.pos.row == self.scroll_top {
+            self.insert_rows(self.scroll_top, 1, self.erase_attrs);
         } else {
-            0
-        };
-        self.pos.row = self.pos.row.saturating_sub(count);
-        let lines = self.row_clamp_top(in_scroll_region);
-        self.scroll_down(lines + extra_lines);
+            self.pos.row = self.pos.row.saturating_sub(1);
+        }
     }
 
     pub fn row_set(&mut self, i: u16) {
@@ -1085,15 +1170,12 @@ impl Grid {
         self.col_clamp();
     }
 
-    pub fn col_wrap(&mut self, width: u16, wrap: bool) {
-        if self.pos.col > self.size.cols - width {
-            // Mark the actual row before scrolling can move it to history.
-            // In a one-row grid there is no previous drawing row afterwards.
-            let can_wrap = self.pos.row < self.size.rows - 1 || self.in_scroll_region();
-            self.current_row_mut().wrap(wrap && can_wrap);
-            self.pos.col = 0;
-            self.row_inc_scroll(1);
-        }
+    pub fn wrap_to_next_row(&mut self) {
+        // Mark the actual row before scrolling can move it into history.
+        let can_wrap = self.pos.row < self.size.rows - 1 || self.in_scroll_region();
+        self.current_row_mut().wrap(can_wrap);
+        self.pos.col = 0;
+        self.advance_line();
     }
 
     fn row_clamp_top(&mut self, limit_to_scroll_region: bool) -> u16 {
