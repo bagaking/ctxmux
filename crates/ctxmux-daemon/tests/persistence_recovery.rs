@@ -1094,6 +1094,132 @@ fn assert_archive_error(error: &ClientError, expected: ErrorCode) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn state_conversion_cli_publishes_only_complete_replay_and_keeps_the_source() {
+    let tmp = TempDir::new().unwrap();
+    let source = tmp.path().join("old");
+    let destination = tmp.path().join("converted");
+    let socket = tmp.path().join("ctxmux.sock");
+    let mut original = Daemon::start(socket.clone(), &source).await;
+    let client = original.client();
+    let runtime = client.runtime_info().await.unwrap();
+    let output = b"schema-six-history";
+    let run = client
+        .start(shell_spec("printf schema-six-history"))
+        .await
+        .unwrap();
+    assert_eq!(
+        wait_terminal(&client, run.id).await.durable_output_bytes,
+        Some(output.len() as u64),
+    );
+    original.kill_and_wait();
+
+    let database = source.join("state.sqlite3");
+    let raw = seed_schema_six_from_committed_run(&source, run.id, output.len());
+    assert_eq!(std::fs::read(&raw).unwrap(), output);
+    let before = std::fs::read(&database).unwrap();
+    let convert = |to: &Path| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_ctxmuxd"))
+            .arg("convert-state")
+            .arg(&source)
+            .arg(to)
+            .output()
+            .unwrap()
+    };
+
+    let lock = std::fs::File::open(source.join("state.lock")).unwrap();
+    lock.try_lock().unwrap();
+    assert!(!convert(&destination).status.success());
+    assert!(!destination.exists());
+    drop(lock);
+
+    let result = convert(&destination);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let receipt: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(receipt["runtime_id"], runtime.runtime_id.to_string());
+    assert_eq!(receipt["retained_bytes"], output.len());
+    assert_eq!(std::fs::read(&database).unwrap(), before);
+    assert_eq!(std::fs::read(&raw).unwrap(), output);
+    assert!(!convert(&destination).status.success());
+
+    let mut current = Daemon::start(socket.clone(), &destination).await;
+    let client = current.client();
+    let observed = client.runtime_info().await.unwrap();
+    assert_eq!(observed.runtime_id, runtime.runtime_id);
+    assert_ne!(observed.daemon_instance_id, runtime.daemon_instance_id);
+    let (reader, saved) = client.attach(run.id, 0).await.unwrap();
+    assert_eq!(replay_bytes(&saved.replay.chunks), output);
+    drop(reader);
+    let new_run = client.start(shell_spec("printf fresh")).await.unwrap();
+    wait_terminal(&client, new_run.id).await;
+    current.kill_and_wait();
+    let restarted = Daemon::start(socket, &destination).await;
+    let client = restarted.client();
+    assert_eq!(
+        client.runtime_info().await.unwrap().runtime_id,
+        runtime.runtime_id
+    );
+    for (id, expected) in [
+        (run.id, output.as_slice()),
+        (new_run.id, b"fresh".as_slice()),
+    ] {
+        let (_reader, saved) = client.attach(id, 0).await.unwrap();
+        assert_eq!(replay_bytes(&saved.replay.chunks), expected);
+    }
+
+    std::fs::write(&raw, b"").unwrap();
+    let incomplete = tmp.path().join("incomplete");
+    let failed = convert(&incomplete);
+    assert!(!failed.status.success());
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("source replay is truncated"));
+    assert!(!incomplete.exists());
+    assert_eq!(std::fs::read(database).unwrap(), before);
+}
+
+// Keep a real Run's committed metadata and Raw while projecting the legacy
+// tables in this test-owned copy. Packaged old daemons are exercised separately.
+fn seed_schema_six_from_committed_run(source: &Path, run: RunId, output_bytes: usize) -> PathBuf {
+    let database = source.join("state.sqlite3");
+    let replay_file = {
+        let connection = rusqlite::Connection::open(&database).unwrap();
+        let replay_file: String = connection
+            .query_row("SELECT replay_file FROM runtime_meta", [], |row| row.get(0))
+            .unwrap();
+        connection
+            .execute_batch(
+                "PRAGMA journal_mode=DELETE; PRAGMA page_size=4096; VACUUM;
+             DROP TABLE replay_groups; DROP TABLE replay_owners;
+             ALTER TABLE runs ADD COLUMN durable_output_bytes INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE runs ADD COLUMN replay_bytes INTEGER NOT NULL DEFAULT 0;
+             CREATE TABLE replay_chunks (
+                 ordinal INTEGER PRIMARY KEY, run_id TEXT, start_byte INTEGER,
+                 end_byte INTEGER, data_file TEXT, data_offset INTEGER, data_bytes INTEGER
+             );
+             PRAGMA user_version=6; UPDATE runtime_meta SET schema_version=6;",
+            )
+            .unwrap();
+        let bytes = i64::try_from(output_bytes).unwrap();
+        connection
+            .execute(
+                "UPDATE runs SET durable_output_bytes=?1, replay_bytes=?1",
+                [bytes],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO replay_chunks VALUES(1,?1,0,?2,?3,0,?2)",
+                rusqlite::params![run.to_string(), bytes, &replay_file],
+            )
+            .unwrap();
+        replay_file
+    };
+    source.join("replay").join(replay_file)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[allow(
     clippy::too_many_lines,
     reason = "one continuous real producer and independent lifecycle across actual restart"
