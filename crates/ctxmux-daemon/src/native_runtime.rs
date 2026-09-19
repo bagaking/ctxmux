@@ -3072,18 +3072,20 @@ mod tests {
         }
         let data = vec![0x61; 128 * 1024 + 3];
         let first = control
-            .begin_recoverable_input(
+            .begin_recoverable_input_async(
                 InputOperationKey::new("partial-before-stop").unwrap(),
                 0,
                 data.clone(),
             )
+            .await
             .unwrap();
         let second = control
-            .begin_recoverable_input(
+            .begin_recoverable_input_async(
                 InputOperationKey::new("unattempted-after-partial").unwrap(),
                 data.len() as u64,
                 vec![0x62; 17],
             )
+            .await
             .unwrap();
         while !control.input_service().write_blocked
             || control.input_service().active_confirmed_bytes == 0
