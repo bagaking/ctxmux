@@ -8,12 +8,37 @@ pub(super) struct ShutdownCleanup {
     entry: NativeEntry,
 }
 
+/// The original reaped entry, parked with its still-private creation.
+pub(crate) struct ReapedShutdownReader(NativeEntry);
+
+impl ReapedShutdownReader {
+    pub(crate) fn retire_after_rollback(mut self, run: &Run) {
+        self.0.close_rolled_back_output_after_reap(run);
+        debug_assert!(self.0.output.is_none());
+        drop(self);
+        run.native_entry_retired();
+    }
+
+    pub(crate) fn preserve_after_owner_stop(self) {
+        preserve_unfinished_entry(self.0);
+    }
+}
+
 impl ShutdownCleanup {
     pub(super) fn reaped(mut self, state: RunState) {
-        self.entry.close_rolled_back_output_after_reap(&self.run);
         if self.entry.output.is_some() {
-            preserve_unfinished_entry(self.entry);
-            return;
+            let Some(reader) = self
+                .run
+                .park_reaped_reader(ReapedShutdownReader(self.entry))
+            else {
+                return;
+            };
+            self.entry = reader.0;
+            self.entry.close_rolled_back_output_after_reap(&self.run);
+            if self.entry.output.is_some() {
+                preserve_unfinished_entry(self.entry);
+                return;
+            }
         }
         drop(self.entry);
         FinalizeJob {

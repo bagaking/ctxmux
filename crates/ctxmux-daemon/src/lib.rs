@@ -4485,6 +4485,7 @@ enum PersistenceBinding {
     Disabled,
     Pending {
         terminal: Option<RunState>,
+        reaped_reader: Option<Box<native_runtime::ReapedShutdownReader>>,
     },
     CommittedPendingActivation {
         durable: PersistentRun,
@@ -5210,9 +5211,10 @@ impl Run {
             published_output_pressure: AtomicBool::new(false),
             persistence: Mutex::new(match config.persistence_mode {
                 PersistenceMode::MemoryOnly => PersistenceBinding::Disabled,
-                PersistenceMode::PersistentCapable => {
-                    PersistenceBinding::Pending { terminal: None }
-                }
+                PersistenceMode::PersistentCapable => PersistenceBinding::Pending {
+                    terminal: None,
+                    reaped_reader: None,
+                },
             }),
             attachments: AtomicUsize::new(0),
             qualification_stats: config.qualification_stats,
@@ -5870,11 +5872,13 @@ impl Run {
     fn persistence_terminal_is_pending(&self) -> bool {
         matches!(
             &*self.lock_owner(&self.persistence),
-            PersistenceBinding::Pending { terminal: Some(_) }
-                | PersistenceBinding::CommittedPendingActivation {
-                    terminal: Some(_),
-                    ..
-                }
+            PersistenceBinding::Pending {
+                terminal: Some(_),
+                ..
+            } | PersistenceBinding::CommittedPendingActivation {
+                terminal: Some(_),
+                ..
+            }
         )
     }
 
@@ -6460,16 +6464,20 @@ impl Run {
             PersistenceMode::PersistentCapable,
             "only persistence-capable Runs can bind durable state"
         );
-        let _transition = self.lock_owner(&self.persistence_transition);
+        let transition = self.lock_owner(&self.persistence_transition);
         let mut binding = self.lock_owner(&self.persistence);
-        let terminal = match std::mem::replace(&mut *binding, PersistenceBinding::Disabled) {
-            PersistenceBinding::Pending { terminal } => terminal,
-            PersistenceBinding::Disabled
-            | PersistenceBinding::CommittedPendingActivation { .. }
-            | PersistenceBinding::Active(_) => {
-                panic!("persistent Run installs one committed binding")
-            }
-        };
+        let (terminal, reaped_reader) =
+            match std::mem::replace(&mut *binding, PersistenceBinding::Disabled) {
+                PersistenceBinding::Pending {
+                    terminal,
+                    reaped_reader,
+                } => (terminal, reaped_reader),
+                PersistenceBinding::Disabled
+                | PersistenceBinding::CommittedPendingActivation { .. }
+                | PersistenceBinding::Active(_) => {
+                    panic!("persistent Run installs one committed binding")
+                }
+            };
         if let Some(native) = &self.native_runs {
             persistence.register_output_wake(native.owner_wake());
         }
@@ -6478,6 +6486,46 @@ impl Run {
             durable: persistence,
             terminal,
         };
+        drop(binding);
+        drop(transition);
+        if let Some(reader) = reaped_reader {
+            reader.preserve_after_owner_stop();
+        }
+    }
+
+    fn park_reaped_reader(
+        &self,
+        reader: native_runtime::ReapedShutdownReader,
+    ) -> Option<native_runtime::ReapedShutdownReader> {
+        let mut binding = self.lock_owner(&self.persistence);
+        if let PersistenceBinding::Pending { reaped_reader, .. } = &mut *binding
+            && self.output_publication.get().is_none()
+        {
+            assert!(reaped_reader.replace(Box::new(reader)).is_none());
+            None
+        } else {
+            Some(reader)
+        }
+    }
+
+    fn confirm_creation_output_rollback(&self) {
+        let reader = {
+            let mut binding = self.lock_owner(&self.persistence);
+            assert!(
+                self.output_publication
+                    .set(OutputPublication::RolledBack)
+                    .is_ok()
+            );
+            match &mut *binding {
+                PersistenceBinding::Pending { reaped_reader, .. } => reaped_reader.take(),
+                _ => None,
+            }
+        };
+        if let Some(reader) = reader {
+            reader.retire_after_rollback(self);
+        } else if let Some(native) = &self.native_runs {
+            native.owner_wake().wake();
+        }
     }
 
     fn durable_output(&self) -> Option<&persistence::OutputBinding> {
@@ -6543,7 +6591,9 @@ impl Run {
         let persistence = {
             let mut binding = self.lock_owner(&self.persistence);
             match &mut *binding {
-                PersistenceBinding::Pending { terminal: pending }
+                PersistenceBinding::Pending {
+                    terminal: pending, ..
+                }
                 | PersistenceBinding::CommittedPendingActivation {
                     terminal: pending, ..
                 } => {

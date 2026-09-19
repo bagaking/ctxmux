@@ -680,7 +680,11 @@ The important guarantees are behavioral, not implied by lock types.
   input, and Run owners are quiescent. A confirmed rollback allows the original
   Native reader to close a reaped, never-published child's private PTY. While
   the transaction is unresolved, its original reader keeps any startup bytes
-  for the eventual publication. Until cleanup finishes, a matching retry reports
+  for the eventual publication. If the Native owner stops after reaping the
+  child while creation is unsettled, the pending creation retains the original
+  reader. The transaction's proven rollback closes that reader directly.
+  A commit follows the existing owner-stop rules for unread output.
+  Until cleanup finishes, a matching retry reports
   temporary Backend unavailability, conflicting reuse reports
   `creation_conflict`, and unrelated keys can use released stripes and launch
   permits. A matching published Fork retry is resolved before current parent

@@ -37,6 +37,7 @@ use crate::{
 
 mod shutdown;
 mod workers;
+pub(crate) use shutdown::ReapedShutdownReader;
 use shutdown::{preserve_shutdown_authority, preserve_unfinished_entry};
 use workers::{WorkerKind, Workers};
 
