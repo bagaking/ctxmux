@@ -707,8 +707,35 @@ enum InputOperationEntry {
     },
     Unknown {
         request: InputOperationRequest,
-        failure: ControlFailure,
+        failure: UnknownInputFailure,
     },
+}
+
+// The enclosing entry already identifies the Unknown disposition. Storing it
+// twice would grow each funded v20 ledger entry when adding the cursor policy.
+struct UnknownInputFailure {
+    error: ProtocolError,
+    confirmed_input_bytes: Option<usize>,
+}
+
+impl From<ControlFailure> for UnknownInputFailure {
+    fn from(failure: ControlFailure) -> Self {
+        debug_assert_eq!(failure.disposition, CommandDisposition::Unknown);
+        Self {
+            error: failure.error,
+            confirmed_input_bytes: failure.confirmed_input_bytes,
+        }
+    }
+}
+
+impl UnknownInputFailure {
+    fn to_failure(&self) -> ControlFailure {
+        ControlFailure {
+            error: self.error.clone(),
+            disposition: CommandDisposition::Unknown,
+            confirmed_input_bytes: self.confirmed_input_bytes,
+        }
+    }
 }
 
 /// Recoverable native Input truth that must cross an exec-in-place upgrade
@@ -1793,7 +1820,7 @@ impl NativeControlOwner {
                                 cursor_policy,
                                 data: Arc::from(data),
                             },
-                            failure,
+                            failure: failure.into(),
                         },
                     );
                 }
@@ -1978,7 +2005,7 @@ impl NativeControlOwner {
                 InputReceiptObservation::Applied { range: *range }
             }
             InputOperationEntry::Unknown { failure, .. } => InputReceiptObservation::Unknown {
-                failure: failure.clone(),
+                failure: failure.to_failure(),
             },
         })
     }
@@ -2329,7 +2356,7 @@ impl NativeControlOwner {
                     request.expected_byte,
                     request.cursor_policy,
                     request.data.to_vec(),
-                    failure.clone(),
+                    failure.to_failure(),
                 )),
                 InputOperationEntry::Pending { .. } | InputOperationEntry::Completed { .. } => None,
             })
@@ -3563,7 +3590,7 @@ fn retain_unknown_input_operation(
     let request = entry.request().clone();
     *entry = InputOperationEntry::Unknown {
         request,
-        failure: failure.clone(),
+        failure: failure.clone().into(),
     };
 }
 
@@ -3589,7 +3616,7 @@ fn retained_input_result(
         },
         InputOperationEntry::Completed { range, .. } => PendingRecoverableInput::Ready(Ok(*range)),
         InputOperationEntry::Unknown { failure, .. } => {
-            PendingRecoverableInput::Ready(Err(failure.clone()))
+            PendingRecoverableInput::Ready(Err(failure.to_failure()))
         }
     };
     Ok(Some(result))
@@ -3732,6 +3759,46 @@ mod tests {
         assert!(rejected.is_empty());
         assert!(!state.input_scheduled);
         assert!(!state.input_blocked);
+    }
+
+    #[test]
+    fn handoff_v20_input_ledger_fits_the_original_full_budget() {
+        // v20 admitted a 144-byte entry and a 4096-byte diagnostic reserve
+        // on the supported 64-bit targets, plus key copies and request bytes.
+        let input: HandoffInputState = serde_json::from_value(serde_json::json!({
+            "applied_input_bytes": 1,
+            "input_failure": null,
+            "operations": [{
+                "outcome": "completed", "key": "pre-A", "expected_byte": 0,
+                "data": "eA==", "range": { "start_byte": 0, "end_byte": 1 }
+            }]
+        }))
+        .unwrap();
+        let resources = crate::ResourceLimits {
+            control_state_bytes: 2 * (144 + 4096 + 2 * 5 + 1),
+            ..crate::ResourceLimits::DEFAULT
+        };
+        let gate = InputDrainGate::with_stats_and_resources(
+            crate::qualification_stats::QualificationStats::default(),
+            resources,
+        );
+        let budget = gate.control_budget();
+        let runtime = NativeRunOwner::default();
+        assert_eq!(HandoffInputState::empty().control_memory_bytes(), 0);
+        assert!(input.control_memory_bytes() * 2 <= resources.control_state_bytes);
+        let owners = [(); 2].map(|()| {
+            NativeControlOwner::closed_with_input_state(
+                RunId::new(),
+                input.clone(),
+                gate.clone(),
+                runtime.owner_wake(),
+            )
+        });
+        assert_eq!(budget.used(), 2 * input.control_memory_bytes());
+        for owner in owners {
+            assert_eq!(owner.handoff_input_state().unwrap(), input);
+        }
+        assert_eq!(budget.used(), 0);
     }
 
     #[test]
