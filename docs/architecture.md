@@ -460,7 +460,9 @@ After child cleanup, the native owner drains readable or persistence-paused
 output before publishing `Exited`. Its one-second deadline bounds an idle
 surviving writer, rather than cutting off a finite readable tail; an idle cutoff
 records a source gap. Arbitrarily delayed future output remains outside this
-completion guarantee.
+completion guarantee. An unbound persistent launch can settle once the original
+Linux reader confirms an empty hangup. A readable final tail still waits for
+Raw admission before it can be drained.
 
 ### Interactive CLI attach
 

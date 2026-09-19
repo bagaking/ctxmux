@@ -1643,6 +1643,8 @@ fn queue_ready_terminals(
             // the same reader can report that tail after the close is visible.
             // Darwin poll includes POLLIN at EOF and uses the admitted read.
             let drained = cfg!(target_os = "linux")
+                && run.persistence_mode == crate::PersistenceMode::PersistentCapable
+                && run.durable_output.get().is_none()
                 && events == Ok(PollFlags::HUP)
                 && probe_output(&output.reader) == Ok(PollFlags::HUP);
             if drained {
