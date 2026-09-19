@@ -960,7 +960,10 @@ copies at most the existing maintenance work unit. Valid mixed generations
 remain readable before compaction finishes; readiness does not depend on that
 optional work. If an append needs that space first, it keeps its original
 pending bytes and resumes after a funded retention or copy turn. Independent
-metadata operations and confirmed replay can progress between turns.
+metadata operations and confirmed replay can progress between turns. A small
+Remove does not move retained Raw immediately. Idle removal cleanup starts a
+new copy when it can reclaim at least as many bytes as it copies, or the store
+already needs compaction to respect its resource limit.
 
 Persistent Remove and admission-triggered exact replacement withdraw the Run,
 its creation key, and its retained replay binding in a single page-admitted

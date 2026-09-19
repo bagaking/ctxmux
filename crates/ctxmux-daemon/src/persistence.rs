@@ -8377,7 +8377,7 @@ impl StateStore {
             // At the page cap, even a nonempty freelist can be insufficient.
             return Ok(false);
         }
-        if self.detached_replay_due.is_some() && self.reclaim_detached_replay()? {
+        if reclaim::has_detached_owners(&self.connection)? && self.reclaim_detached_replay()? {
             return Ok(true);
         }
         let mut row_limit =
@@ -9009,13 +9009,19 @@ impl StateStore {
 
     fn compact_replay_step(&mut self) -> Result<(), PersistenceError> {
         let result = self.observe_storage_funding(0).and_then(|funding| {
-            // A detached Run's bytes can be reclaimed when the actor is idle.
-            // Ordinary appends need not move a live file for a small Remove.
+            // Reclaim at least as much Raw as we would copy. Small removals
+            // leave their bytes and bindings for the next useful collection.
             if !self.compaction_pending
                 && self.detached_replay_due.is_some()
                 && self.packed.has_detached_references()
             {
-                self.force_compaction = true;
+                let physical = directory_file_len(&self.replay_dir)?;
+                let retained = self.packed.index.retained_bytes();
+                if physical != 0 && physical.saturating_sub(retained) >= retained {
+                    self.force_compaction = true;
+                } else {
+                    self.detached_replay_due = None;
+                }
             }
             let aggregate = self.effective_storage_policy().durable_replay_bytes;
             let retained = self.packed.index.retained_bytes();
@@ -9115,6 +9121,9 @@ impl StateStore {
         self.replay_cleanup_needed = !self.normalize_replay_files()?;
         self.compaction_pending = false;
         self.force_compaction = false;
+        if reclaim::has_detached_owners(&self.connection)? {
+            self.detached_replay_due = Some(Instant::now());
+        }
         Ok(())
     }
 
@@ -12114,6 +12123,108 @@ mod tests {
             ctxmux_client::replay_bytes(&remaining[0].replay.chunks),
             vec![b'y'; usize::try_from(extents * 4).unwrap()]
         );
+    }
+
+    #[test]
+    fn a_small_remove_does_not_move_an_independent_retained_run() {
+        let temp = TempDir::new().unwrap();
+        let state_dir = temp.path().join("state");
+        let hooks = Arc::new(PersistenceTestHooks::default());
+        let (mut store, _) = StateStore::open(
+            &state_dir,
+            &AdmissionLimits::OPERATIONAL,
+            None,
+            Arc::clone(&hooks),
+        )
+        .unwrap();
+        let ids = insert_valid_replay_test_runs(&mut store);
+        let long = vec![b'h'; 64 * 1024];
+        let mut candidates = Vec::new();
+        for (id, payload) in ids.into_iter().zip([b"small".as_slice(), long.as_slice()]) {
+            let head = Arc::new(AtomicU64::new(0));
+            let offered = replay(vec![chunk(0, payload)]);
+            store
+                .append_batch(&[(id, offered.clone(), Arc::clone(&head))])
+                .unwrap();
+            let bytes: i64 = store
+                .connection
+                .query_row(
+                    "SELECT metadata_bytes FROM runs WHERE id=?1",
+                    [id.to_string()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let metadata = Arc::new(AtomicU64::new(u64::try_from(bytes).unwrap()));
+            assert!(
+                store
+                    .finalize_with_shutdown(
+                        id,
+                        42,
+                        &offered,
+                        &exited_state(),
+                        &head,
+                        &metadata,
+                        None,
+                        None,
+                    )
+                    .unwrap()
+            );
+            candidates.push(PersistentCandidate::new(
+                id,
+                test_operation_key(id),
+                metadata.load(Ordering::Acquire),
+            ));
+        }
+        let generation = store.replay_file.clone();
+        assert!(matches!(
+            store.remove_terminal_once(&candidates[0], None).unwrap(),
+            super::RemovalDisposition::Removed
+        ));
+        assert!(!store.reclaim_detached_replay().unwrap());
+        store.compact_replay_step().unwrap();
+        assert_eq!(
+            store.replay_file, generation,
+            "small Remove must not rotate the live file"
+        );
+        assert!(!store.compaction_pending);
+        assert!(store.detached_replay_due.is_none());
+        assert_eq!(hooks.compaction_storage_attempts.load(Ordering::Acquire), 0);
+        assert!(store.read_packed_page(ids[0], 0, 5).is_err());
+        assert_eq!(
+            ctxmux_client::replay_bytes(
+                &store
+                    .read_packed_page(ids[1], 0, long.len() as u64)
+                    .unwrap()
+                    .chunks
+            ),
+            long
+        );
+        assert!(matches!(
+            store.remove_terminal_once(&candidates[1], None).unwrap(),
+            super::RemovalDisposition::Removed
+        ));
+        // Two actual groups can be retired. Include publication and owner cleanup.
+        for _ in 0..6 {
+            if !store.reclaim_detached_replay().unwrap() {
+                store.compact_replay_step().unwrap();
+            }
+        }
+        assert_eq!(directory_file_len(&store.replay_dir).unwrap(), 0);
+        for removed in ids {
+            assert_eq!(
+                super::reclaim::owner_binding(&store.connection, removed).unwrap(),
+                super::reclaim::ReplayBinding::Missing
+            );
+        }
+        drop(store);
+        let (_, recovered) = StateStore::open(
+            &state_dir,
+            &AdmissionLimits::OPERATIONAL,
+            None,
+            Arc::new(PersistenceTestHooks::default()),
+        )
+        .unwrap();
+        assert!(recovered.is_empty());
     }
 
     #[test]
