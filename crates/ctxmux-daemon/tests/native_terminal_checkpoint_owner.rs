@@ -86,6 +86,9 @@ impl Daemon {
         result
     }
     async fn wait_log(&self, needle: &str) {
+        self.wait_log_count(needle, 1).await;
+    }
+    async fn wait_log_count(&self, needle: &str, count: usize) {
         timeout(Duration::from_secs(10), async {
             loop {
                 if self
@@ -93,7 +96,9 @@ impl Daemon {
                     .lock()
                     .unwrap()
                     .iter()
-                    .any(|line| line.contains(needle))
+                    .filter(|line| line.contains(needle))
+                    .count()
+                    >= count
                 {
                     return;
                 }
@@ -482,6 +487,116 @@ async fn native_planned_exec_keeps_known_state_same_daemon_pid_child_pty_and_inp
     daemon.stop_run(other.id).await;
 }
 #[tokio::test]
+async fn planned_exec_keeps_acknowledged_resizes_when_only_disk_retains_the_original_tail() {
+    let tail = b"\x1b]0;an unfinished title that crosses the short hot window";
+    let expected = [b"READY".as_slice(), tail].concat();
+    for hot in [expected.len(), b"READY".len()] {
+        let limits = serde_json::json!({
+            "run_output_bytes": hot, "durable_run_output_bytes": expected.len() + 1
+        });
+        let daemon = Daemon::with_resources(true, Some(&limits.to_string())).await;
+        let client = &daemon.client;
+        let run = client.start(seed_pressure_spec()).await.unwrap();
+        let peer = client.start(seed_pressure_spec()).await.unwrap();
+        wait_for_committed_output(client, run.id, 5).await;
+        let (view, anchor) = client.attach_terminal(run.id, 0).await.unwrap();
+        assert_eq!(restore(&anchor).screen().contents(), "READY");
+        view.input(tail.to_vec()).await.unwrap();
+        wait_for_committed_output(client, run.id, expected.len() as u64).await;
+        let size = TerminalSize { rows: 5, cols: 14 };
+        view.resize(size).await.unwrap();
+        let (check, before) = client.attach(run.id, 0).await.unwrap();
+        assert_eq!(before.resize_revision, 1);
+        assert_eq!(before.run.current_size, Some(size));
+        check.detach().await.unwrap();
+        view.detach().await.unwrap();
+
+        daemon.sighup();
+        daemon
+            .wait_log("adopted inherited listener for handoff")
+            .await;
+        let (view, after) = client.attach(run.id, 0).await.unwrap();
+        assert_eq!(after.run.pid, run.pid);
+        assert_eq!(after.run.current_size, Some(size));
+        assert_eq!(after.replay.first_available_byte, 0);
+        assert!(!after.replay.truncated);
+        assert_eq!(original_bytes(&after), expected);
+        let (terminal, restored) = client.attach_terminal(run.id, 0).await.unwrap();
+        let mut parser = restore(&restored);
+        assert_eq!(parser.screen().size(), (size.rows, size.cols));
+        assert!(!parser.is_ground());
+        parser.process(b"\x07Z");
+        assert_eq!(parser.screen().contents(), "READYZ");
+        terminal.detach().await.unwrap();
+        let next = TerminalSize { rows: 6, cols: 15 };
+        view.resize(next).await.unwrap();
+        let (event_size, event_revision) = timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(ctxmux_protocol::RunEvent::Resized {
+                    size,
+                    resize_revision,
+                    ..
+                }) = view.next_event().await.unwrap()
+                {
+                    break (size, resize_revision);
+                }
+            }
+        })
+        .await
+        .unwrap();
+        view.input(b"!".to_vec()).await.unwrap();
+        client.input(peer.id, b"P".to_vec()).await.unwrap();
+        wait_for_committed_output(client, run.id, expected.len() as u64 + 1).await;
+        wait_for_committed_output(client, peer.id, 6).await;
+        let (peer_view, peer_after) = client.attach(peer.id, 0).await.unwrap();
+        assert_eq!(peer_after.run.pid, peer.pid);
+        assert_eq!(original_bytes(&peer_after), b"READYP");
+        peer_view.detach().await.unwrap();
+        view.detach().await.unwrap();
+        daemon.stop_run(run.id).await;
+        daemon.sighup();
+        daemon
+            .wait_log_count("adopted inherited listener for handoff", 2)
+            .await;
+        let (history, saved) = client.attach_terminal(run.id, 0).await.unwrap();
+        assert_eq!(saved.resize_revision, 2);
+        let mut parser = restore(&saved);
+        assert_eq!(parser.screen().size(), (next.rows, next.cols));
+        assert!(!parser.is_ground());
+        parser.process(b"\x07Z");
+        assert_eq!(parser.screen().contents(), "READYZ");
+        assert!(!saved.run.state.is_running());
+        drop(history);
+        client.input(peer.id, b"Q".to_vec()).await.unwrap();
+        wait_for_committed_output(client, peer.id, 7).await;
+        daemon.stop_run(peer.id).await;
+        assert_eq!(
+            (after.resize_revision, event_size, event_revision),
+            (1, next, 2)
+        );
+    }
+}
+
+async fn wait_for_committed_output(client: &Client, id: RunId, head: u64) {
+    timeout(Duration::from_secs(5), async {
+        while client.status(id).await.unwrap().durable_output_bytes != Some(head) {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+fn original_bytes(snapshot: &AttachedSnapshot) -> Vec<u8> {
+    snapshot
+        .replay
+        .chunks
+        .iter()
+        .flat_map(|chunk| chunk.data.iter().copied())
+        .collect()
+}
+
+#[tokio::test]
 async fn native_checkpoint_file_failure_refuses_exec_before_extract_and_keeps_old_service() {
     let daemon = Daemon::new(true).await;
     let run = daemon.client.start(spec(true)).await.unwrap();
@@ -550,6 +665,94 @@ while True:
         .into(),
     ];
     launch
+}
+
+#[tokio::test]
+async fn terminal_attach_uses_the_retained_original_tail_across_hot_eviction() {
+    const HOT_BYTES: usize = 4096;
+    let prefix = b"READY\x1b]0;";
+    let mut output = prefix.to_vec();
+    output.extend((0..128 * 1024 - prefix.len()).map(|i| b'a' + u8::try_from(i % 26).unwrap()));
+    let head = u64::try_from(output.len()).unwrap();
+    for durable_bytes in [output.len(), HOT_BYTES] {
+        let limits = serde_json::json!({
+            "run_output_bytes": HOT_BYTES, "durable_run_output_bytes": durable_bytes
+        });
+        let daemon = Daemon::with_resources(true, Some(&limits.to_string())).await;
+        let run = daemon
+            .client
+            .start(RunSpec {
+                args: vec![
+                    "-c".into(),
+                    r"import sys,tty
+tty.setraw(0)
+prefix=b'READY\x1b]0;'
+sys.stdout.buffer.write(prefix + bytes(97 + i % 26 for i in range(int(sys.argv[1]) - len(prefix))))
+sys.stdout.buffer.flush()
+sys.stdin.buffer.read(1)"
+                        .into(),
+                    output.len().to_string(),
+                ],
+                ..spec(false)
+            })
+            .await
+            .unwrap();
+        timeout(Duration::from_secs(10), async {
+            loop {
+                let info = daemon.client.status(run.id).await.unwrap();
+                if info.durable_output_bytes == Some(head) && info.first_available_byte > 0 {
+                    break;
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let (raw, bytes) = daemon.client.attach(run.id, 0).await.unwrap();
+        let floor = usize::try_from(bytes.replay.first_available_byte).unwrap();
+        assert_eq!(floor, output.len() - durable_bytes);
+        let collected = |snapshot: &AttachedSnapshot| {
+            snapshot
+                .replay
+                .chunks
+                .iter()
+                .flat_map(|chunk| chunk.data.iter().copied())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(collected(&bytes), output[floor..]);
+        raw.detach().await.unwrap();
+        if floor == 0 {
+            let (view, snap) = daemon.client.attach_terminal(run.id, head).await.unwrap();
+            assert_eq!(snap.run.pid, run.pid);
+            let mut parser = restore(&snap);
+            assert_eq!(collected(&snap), output);
+            assert!(!parser.is_ground());
+            parser.process(b"\x07Z");
+            assert_eq!(parser.screen().contents(), "READYZ");
+            view.detach().await.unwrap();
+        } else {
+            for cursor in [floor - 1, floor, floor + 1, output.len()] {
+                let (view, snap) = daemon
+                    .client
+                    .attach_terminal(run.id, u64::try_from(cursor).unwrap())
+                    .await
+                    .unwrap();
+                assert_eq!(snap.run.pid, run.pid);
+                assert_eq!(
+                    snap.terminal,
+                    TerminalContinuation::Unavailable {
+                        reason: ctxmux_protocol::TerminalCheckpointUnavailableReason::TailEvicted
+                    }
+                );
+                assert!(snap.terminal_restore.is_empty());
+                assert_eq!(collected(&snap), output[cursor.max(floor)..]);
+                assert_eq!(snap.replay.truncated, cursor < floor);
+                view.detach().await.unwrap();
+            }
+        }
+        daemon.stop_run(run.id).await;
+    }
 }
 
 #[tokio::test]
