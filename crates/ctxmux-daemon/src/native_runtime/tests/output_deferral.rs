@@ -154,7 +154,7 @@ async fn shared_journal_wait_keeps_service_and_original_pty_bytes() {
         poll_outputs(
             entries,
             &mut wake_reader,
-            &signal_driven,
+            (&signal_driven, None),
             &diagnostics,
             resources,
             &mut descriptors,
@@ -211,7 +211,7 @@ async fn shared_journal_wait_keeps_service_and_original_pty_bytes() {
         poll_outputs(
             entries,
             &mut quiet_reader,
-            &signal_driven,
+            (&signal_driven, None),
             &diagnostics,
             resources,
             &mut PollFdBuffer::default(),

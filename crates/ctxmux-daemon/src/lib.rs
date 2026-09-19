@@ -160,11 +160,9 @@ const TMUX_IMPORT_PREPARE_TIMEOUT: Duration = Duration::from_secs(5);
 const TMUX_IMPORT_TOTAL_TIMEOUT: Duration = Duration::from_secs(7);
 const TMUX_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(8);
 const UPGRADE_QUIESCE_TIMEOUT: Duration = Duration::from_secs(8);
-/// Pause after a transient `accept(2)` failure. Under `EMFILE`/`ENFILE` the
-/// listening socket stays readable, so an immediate retry would spin the accept
-/// loop at 100% CPU until a descriptor frees. A short fixed sleep drains that
-/// window without any backpressure state to reason about.
-const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
+/// Host resource exhaustion can leave a listener readable or a worker
+/// unavailable. Space out admission attempts while that pressure persists.
+const HOST_RESOURCE_BACKOFF: Duration = Duration::from_millis(50);
 /// One metadata observation per second bounds idle work independently of Runs.
 /// Missing publication retries at this cadence; it is not a resource quota.
 const SOCKET_PUBLICATION_INTERVAL: Duration = Duration::from_secs(1);
@@ -711,7 +709,7 @@ async fn serve_with_publication(
                     }
                     Err(source) => {
                         let _ = crate::diagnostics::record(format_args!("ctxmuxd: transient accept error, continuing to serve: {source}"));
-                        tokio::time::sleep(ACCEPT_BACKOFF).await;
+                        tokio::time::sleep(HOST_RESOURCE_BACKOFF).await;
                         continue;
                     }
                 };
@@ -1117,7 +1115,7 @@ async fn drive_exec_upgrade(
                         let _ = crate::diagnostics::record(format_args!(
                             "ctxmuxd: accept during upgrade failed: {error}"
                         ));
-                        tokio::time::sleep(ACCEPT_BACKOFF).await;
+                        tokio::time::sleep(HOST_RESOURCE_BACKOFF).await;
                     }
                 }
             }

@@ -391,7 +391,6 @@ impl NativeRunRegistration {
                     .expect("native registration owns one waiter guard"),
             }),
             after_wait: self.after_wait.take(),
-            wait_failure: self.wait_failure.clone(),
             terminal: None,
         }
     }
@@ -776,7 +775,6 @@ struct NativeEntry {
     output: Option<OutputOwner>,
     lifecycle: Lifecycle,
     after_wait: Option<AfterWait>,
-    wait_failure: NativeWaitFailure,
     terminal: Option<PendingTerminal>,
 }
 
@@ -896,7 +894,7 @@ impl WorkerJob {
     fn run_id(&self) -> RunId {
         match self {
             Self::Cleanup(job) => job.run_id,
-            Self::Finalize(job) => job.run_id,
+            Self::Finalize(job) => job.run.id,
         }
     }
 
@@ -909,10 +907,21 @@ impl WorkerJob {
 }
 
 struct FinalizeJob {
-    run_id: RunId,
     run: Arc<Run>,
     state: RunState,
-    wait_failure: NativeWaitFailure,
+}
+
+impl FinalizeJob {
+    fn publish(self) {
+        let publication = crate::diagnostics::catch_native_unwind(AssertUnwindSafe(|| {
+            self.run.publish_terminal(self.state);
+        }));
+        if publication.is_err() && self.run.is_running() {
+            // The durable owner may already hold the offer after an unwind.
+            self.run
+                .native_owner_stopped(NativeServiceFailure::OwnerUnwound);
+        }
+    }
 }
 
 enum CleanupOutcome {
@@ -1071,7 +1080,7 @@ fn owner_main(
             readiness = match poll_outputs(
                 &mut entries,
                 &mut wake_reader,
-                signal_driven,
+                (signal_driven, workers.finalize_retry),
                 diagnostics,
                 resources,
                 &mut descriptors,
@@ -1522,11 +1531,10 @@ fn dispatch_worker_jobs(
                 apply_cleanup_outcome(entries, run_id, outcome);
             }
             Err(WorkerJob::Finalize(job)) => {
-                job.wait_failure.record(
-                    run_id,
-                    "original Native terminal publication could not reach a worker",
-                );
-                set_lifecycle(entries, run_id, Lifecycle::Done);
+                // The child is reaped and the original publication was never
+                // admitted. Keep both the job and its funded native entry.
+                queued.push_front(WorkerJob::Finalize(job));
+                workers.finalize_retry = Some(Instant::now() + crate::HOST_RESOURCE_BACKOFF);
             }
         }
     }
@@ -1744,10 +1752,8 @@ fn queue_ready_terminals(
         };
         if let Some(run) = entry.run.upgrade() {
             queued.push_back(WorkerJob::Finalize(FinalizeJob {
-                run_id: entry.run_id,
                 run,
                 state: terminal.state,
-                wait_failure: entry.wait_failure.clone(),
             }));
             entry.lifecycle = Lifecycle::Queued;
         }
@@ -1846,7 +1852,7 @@ impl PollReadiness {
 fn poll_outputs(
     entries: &mut [NativeEntry],
     wake_reader: &mut WakeReader,
-    signal_driven: &AtomicBool,
+    (signal_driven, finalize_retry): (&AtomicBool, Option<Instant>),
     diagnostics: &OwnerDiagnostics,
     resources: crate::ResourceLimits,
     descriptors: &mut PollFdBuffer,
@@ -1893,7 +1899,10 @@ fn poll_outputs(
             read_before_poll = Some(index);
         }
     }
-    let deadline = poll_deadline(entries, signal_driven);
+    let deadline = poll_deadline(entries, signal_driven)
+        .into_iter()
+        .chain(finalize_retry)
+        .min();
     // Each descriptor is a borrow of an existing owned FD. Input and output
     // may share an OFD, so every syscall handles WouldBlock as readiness loss.
     let outputs = entries.iter().enumerate().filter_map(|(index, entry)| {
@@ -2185,8 +2194,14 @@ fn preserve_shutdown_authority(entries: &mut Vec<NativeEntry>, queued: &mut VecD
     // publishing unavailable above is the only completion claim we can make.
     // This retained cost is real and is not silently reclaimed as a reaped Run.
     for job in queued.drain(..) {
-        if let WorkerJob::Cleanup(job) = job {
-            job.watching.preserve_on_owner_stop();
+        match job {
+            WorkerJob::Cleanup(job) => job.watching.preserve_on_owner_stop(),
+            WorkerJob::Finalize(job) => {
+                // Commands are fenced and the PTY service has stopped. A
+                // never-admitted exit still belongs to the departing owner.
+                set_lifecycle(entries, job.run.id, Lifecycle::Finalizing);
+                job.publish();
+            }
         }
     }
     for mut entry in entries.drain(..) {
@@ -2727,7 +2742,7 @@ mod tests {
             super::poll_outputs(
                 entries,
                 &mut reader,
-                &signal_driven,
+                (&signal_driven, None),
                 &diagnostics,
                 resources,
                 &mut descriptors,
@@ -4919,7 +4934,7 @@ mod tests {
             let mut readiness = super::poll_outputs(
                 &mut entries,
                 &mut wake_reader,
-                &super::AtomicBool::new(true),
+                (&super::AtomicBool::new(true), None),
                 &super::OwnerDiagnostics::default(),
                 resources,
                 &mut descriptors,
@@ -5016,7 +5031,7 @@ mod tests {
         let mut ready = super::poll_outputs(
             &mut entries,
             &mut wake_reader,
-            &super::AtomicBool::new(true),
+            (&super::AtomicBool::new(true), None),
             &super::OwnerDiagnostics::default(),
             resources,
             &mut super::PollFdBuffer::default(),
@@ -5095,7 +5110,7 @@ mod tests {
         let mut ready = super::poll_outputs(
             &mut entries,
             &mut wake_reader,
-            &super::AtomicBool::new(true),
+            (&super::AtomicBool::new(true), None),
             &super::OwnerDiagnostics::default(),
             crate::ResourceLimits::DEFAULT,
             &mut super::PollFdBuffer::default(),
@@ -5196,7 +5211,7 @@ mod tests {
         let mut ready = super::poll_outputs(
             &mut entries,
             &mut wake_reader,
-            &super::AtomicBool::new(true),
+            (&super::AtomicBool::new(true), None),
             &super::OwnerDiagnostics::default(),
             crate::ResourceLimits::DEFAULT,
             &mut super::PollFdBuffer::default(),

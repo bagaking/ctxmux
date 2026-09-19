@@ -1,15 +1,15 @@
 //! Fixed cleanup and finalization lanes. Only the workers wait on a mailbox.
 use std::{
     io,
-    panic::AssertUnwindSafe,
     sync::{
         Arc, Mutex,
         mpsc::{self, Receiver, SyncSender, TrySendError},
     },
     thread,
+    time::Instant,
 };
 
-use ctxmux_protocol::{NativeServiceFailure, RunId};
+use ctxmux_protocol::RunId;
 
 use super::{CleanupOutcome, OwnerWake, WorkerJob, execute_cleanup};
 
@@ -62,6 +62,9 @@ pub(super) struct Workers {
     cleanup: Lane,
     finalize: Lane,
     completions: Receiver<Completion>,
+    completion_tx: SyncSender<Completion>,
+    wake: OwnerWake,
+    pub(super) finalize_retry: Option<Instant>,
 }
 
 impl Workers {
@@ -73,31 +76,27 @@ impl Workers {
         // Its queued, executing and published work together fit the original
         // worker allowance. No worker waits for a full result channel.
         let (sender, completions) = mpsc::sync_channel(capacity);
-        let cleanup = Lane::start(
-            cleanups,
-            WorkerKind::Cleanup,
-            "ctxmux-native-cleanup",
-            &sender,
-            wake,
-        )?;
-        let finalize = Lane::start(
-            finalizers,
-            WorkerKind::Finalize,
-            "ctxmux-native-finalizer",
-            &sender,
-            wake,
-        )?;
+        let cleanup = Lane::start(cleanups, WorkerKind::Cleanup, &sender, wake)?;
+        let finalize = Lane::start(finalizers, WorkerKind::Finalize, &sender, wake)?;
         Ok(Self {
             cleanup,
             finalize,
             completions,
+            completion_tx: sender,
+            wake: wake.clone(),
+            finalize_retry: None,
         })
     }
 
     pub(super) fn has_capacity(&self, kind: WorkerKind) -> bool {
         match kind {
             WorkerKind::Cleanup => self.cleanup.has_capacity(),
-            WorkerKind::Finalize => self.finalize.has_capacity(),
+            WorkerKind::Finalize => {
+                self.finalize.has_capacity()
+                    && self
+                        .finalize_retry
+                        .is_none_or(|deadline| Instant::now() >= deadline)
+            }
         }
     }
 
@@ -106,10 +105,35 @@ impl Workers {
         reason = "a failed dispatch returns the original owning job without allocation"
     )]
     pub(super) fn submit(&mut self, kind: WorkerKind, request: Request) -> Result<(), WorkerJob> {
-        let lane = self.lane_mut(kind);
-        match lane.requests.try_send(request) {
+        let result = self.lane_mut(kind).requests.try_send(request);
+        let result = match result {
+            Err(TrySendError::Disconnected(request)) if matches!(kind, WorkerKind::Finalize) => {
+                // No receiver can take this job. Restore the original bounded
+                // service before handing off its still-owned exit status.
+                match Lane::start(self.finalize.limit, kind, &self.completion_tx, &self.wake) {
+                    Ok(lane) => {
+                        // Completions sent by the old group still own their slots.
+                        self.finalize.requests = lane.requests;
+                        self.finalize.requests.try_send(request)
+                    }
+                    Err(error) => {
+                        if self.finalize_retry.is_none() {
+                            let _ = crate::diagnostics::record(format_args!(
+                                "ctxmuxd Native terminal publication waiting for a worker: {error}"
+                            ));
+                        }
+                        Err(TrySendError::Disconnected(request))
+                    }
+                }
+            }
+            other => other,
+        };
+        match result {
             Ok(()) => {
-                lane.active += 1;
+                self.lane_mut(kind).active += 1;
+                if matches!(kind, WorkerKind::Finalize) {
+                    self.finalize_retry = None;
+                }
                 Ok(())
             }
             Err(TrySendError::Disconnected(request) | TrySendError::Full(request)) => {
@@ -150,10 +174,13 @@ impl Lane {
     fn start(
         limit: usize,
         kind: WorkerKind,
-        name: &str,
         completions: &SyncSender<Completion>,
         wake: &OwnerWake,
     ) -> io::Result<Self> {
+        let name = match kind {
+            WorkerKind::Cleanup => "ctxmux-native-cleanup",
+            WorkerKind::Finalize => "ctxmux-native-finalizer",
+        };
         let (requests, mailbox) = mpsc::sync_channel(limit);
         let mailbox = Arc::new(Mutex::new(mailbox));
         for _ in 0..limit {
@@ -193,15 +220,7 @@ fn run_worker(
         let outcome = match request.job {
             WorkerJob::Cleanup(job) => Outcome::Cleaned(execute_cleanup(job)),
             WorkerJob::Finalize(job) => {
-                let publication = crate::diagnostics::catch_native_unwind(AssertUnwindSafe(|| {
-                    job.run.publish_terminal(job.state);
-                }));
-                if publication.is_err() && job.run.is_running() {
-                    // The original durable offer may already own the state.
-                    // Fence this Run, leaving that offer and the reaped child alone.
-                    job.run
-                        .native_owner_stopped(NativeServiceFailure::OwnerUnwound);
-                }
+                job.publish();
                 Outcome::Finalized
             }
         };
