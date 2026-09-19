@@ -114,7 +114,8 @@ fn fence_live_owner(owner: &NativeRunOwner, fence: Fence) -> NativeServiceFailur
         }
         Fence::BrokenWakePeer => {
             let writer = write_lock(&owner.inner.wake.inner.socket).take().unwrap();
-            drop(writer);
+            // A concurrent fork can still hold this endpoint until it execs.
+            writer.shutdown(std::net::Shutdown::Both).unwrap();
             NativeServiceFailure::OwnerIoFailed {
                 stage: NativeOwnerIoStage::WakeDrain,
                 os_error: None,
