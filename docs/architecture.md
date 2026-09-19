@@ -371,7 +371,7 @@ output owner.
    the upgrade offers outstanding output and waits for the durable barrier. A
    refused barrier or cancelled wait restores those same entries. The final
    cancel/exec gate commits transfer. The outgoing daemon then relinquishes the
-   original handles, clears close-on-exec on the schema-v20 manifest, listener,
+   original handles, clears close-on-exec on the schema-v22 manifest, listener,
    state lock and PTY masters, and calls `execve`.
 5. The incoming image reuses the Runtime ID, daemon instance, listener and state
    lock, reconciles only non-handed-off running rows, re-adopts the live masters
@@ -846,7 +846,7 @@ The CLI/SDK accepts twenty-eight advanced resource fields. Handoff preserves
 Input/Stop state under the original aggregate control owner, without separate
 transfer quotas for payload or diagnostics. Its encoded-file allowance still
 protects staging/read memory and is preflighted before ownership extraction.
-The private schema-v20 manifest carries the current listener's pathname
+The private schema-v22 manifest carries the current listener's pathname
 device/inode identity alongside its descriptor. Terminal
 allocation/history/restore and some derived allowances remain unfinished
 resource work. The [source-level defense and configuration audit](reviews/runtime-defense-and-configuration-audit.md)
@@ -913,7 +913,7 @@ the audit reader registers. The serving loop waits for the worker's actual
 before/after-extraction result before the original publication owner may repair
 the endpoint. It never replaces an already prepared listener or uses runtime
 shutdown to cancel an optional upgrade; accepted streams and durable service
-remain owned by the original Runtime. The required schema-v20
+remain owned by the original Runtime. The required schema-v22
 manifest carries both the descriptor and original pathname device/inode. An
 incoming image cannot adopt guard authority from a foreign pathname, even if
 that listener belongs to the same PID. A missing name is republished while the
@@ -921,8 +921,8 @@ already adopted original Runs are retained; readiness waits for safe publication
 Ordinary republish preserves accepted streams; exec retains its existing
 connection-disconnect/reconnect contract and exact Run/output identities. Schema
 mismatch is rejected before extraction, preserving the original serving owner;
-this does not provide compatibility with earlier manifests or qualify an old
-installed image for an in-place transition.
+only the [declared input formats](protocol.md#directional-handoff-qualification)
+can transfer ownership, with separate qualification of both actual images.
 
 Shutdown cancels further repair and removes a name only while it still matches
 the current owner's guard; a substituted file, symlink or live listener remains

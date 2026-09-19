@@ -42,7 +42,7 @@ mod replay_groups;
 mod replay_index;
 mod replay_write;
 
-const SCHEMA_VERSION: i64 = 12;
+pub(crate) const SCHEMA_VERSION: i64 = 12;
 const DELETE_EXACT_TERMINAL_RUN: &str =
     "DELETE FROM runs WHERE id=?1 AND creation_key=?2 COLLATE BINARY
      AND metadata_bytes=?3 AND state_kind!='running'

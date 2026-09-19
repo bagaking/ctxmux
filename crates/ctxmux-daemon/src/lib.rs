@@ -58,6 +58,12 @@ mod tmux;
 
 pub use persistence::PersistenceError;
 
+/// Complete CLI version and directional upgrade contract.
+#[must_use]
+pub fn version_output() -> String {
+    handoff::version_output()
+}
+
 /// How this binary declares its handoff schema in `--version` output.
 ///
 /// Re-exported for `ctxmuxd --version`, which is the one place the string has to
@@ -11797,10 +11803,7 @@ mod tests {
                     "CTXMUX_TEST_UPGRADE_TARGET",
                     ctxmux_test_support::fixture_executable(),
                 )
-                .env(
-                    "CTXMUX_FIXTURE_HANDOFF_SCHEMA",
-                    super::handoff::HANDOFF_SCHEMA,
-                )
+                .env("CTXMUX_FIXTURE_VERSION", super::handoff::version_output())
                 .stdout(Stdio::null())
                 .stderr(fs::File::create(&log_path).unwrap())
                 .spawn()
@@ -11994,10 +11997,7 @@ mod tests {
                     "CTXMUX_TEST_UPGRADE_TARGET",
                     ctxmux_test_support::fixture_executable(),
                 )
-                .env(
-                    "CTXMUX_FIXTURE_HANDOFF_SCHEMA",
-                    super::handoff::HANDOFF_SCHEMA,
-                )
+                .env("CTXMUX_FIXTURE_VERSION", super::handoff::version_output())
                 .stdout(Stdio::null())
                 .stderr(fs::File::create(&log_path).unwrap())
                 .spawn()
@@ -12198,10 +12198,7 @@ mod tests {
                     "CTXMUX_TEST_UPGRADE_TARGET",
                     ctxmux_test_support::fixture_executable(),
                 )
-                .env(
-                    "CTXMUX_FIXTURE_HANDOFF_SCHEMA",
-                    super::handoff::HANDOFF_SCHEMA,
-                )
+                .env("CTXMUX_FIXTURE_VERSION", super::handoff::version_output())
                 .stdout(Stdio::null())
                 .stderr(fs::File::create(&log_path).unwrap())
                 .spawn()
@@ -12290,10 +12287,7 @@ mod tests {
                         "CTXMUX_TEST_UPGRADE_TARGET",
                         ctxmux_test_support::fixture_executable(),
                     )
-                    .env(
-                        "CTXMUX_FIXTURE_HANDOFF_SCHEMA",
-                        super::handoff::HANDOFF_SCHEMA,
-                    );
+                    .env("CTXMUX_FIXTURE_VERSION", super::handoff::version_output());
             }
             UpgradeTestChild(
                 command
@@ -12528,10 +12522,7 @@ mod tests {
                 .env("CTXMUX_TEST_UPGRADE_PRESSURE_DIR", temp.path())
                 .env("CTXMUX_TEST_UPGRADE_EXTRACTED", &marker)
                 .env("CTXMUX_TEST_UPGRADE_TARGET", target)
-                .env(
-                    "CTXMUX_FIXTURE_HANDOFF_SCHEMA",
-                    super::handoff::HANDOFF_SCHEMA,
-                )
+                .env("CTXMUX_FIXTURE_VERSION", super::handoff::version_output())
                 .stdout(Stdio::null())
                 .stderr(log)
                 .spawn()

@@ -62,6 +62,13 @@ fn main() {
     }
     if args.len() == 1
         && args[0] == "--version"
+        && let Ok(version) = env::var("CTXMUX_FIXTURE_VERSION")
+    {
+        println!("{version}");
+        return;
+    }
+    if args.len() == 1
+        && args[0] == "--version"
         && let Ok(schema) = env::var("CTXMUX_FIXTURE_HANDOFF_SCHEMA")
         && !schema.is_empty()
         && !schema.contains(['\n', '\r'])

@@ -17,7 +17,7 @@ pub use terminal_replay::{
 };
 
 /// Current protocol generation developed in this repository.
-pub const PROTOCOL_VERSION: u16 = 25;
+pub const PROTOCOL_VERSION: u16 = 31;
 
 /// Enumerate only currently owned live Runs with the standard List cursor.
 pub const RUNTIME_CAPABILITY_NATIVE_LIST_LIVE: &str = "native.list_live";
@@ -2862,7 +2862,7 @@ mod tests {
     fn generation_20_service_facts_preserve_lifecycle_and_nullable_authority() {
         use super::{NativeInputPhase, NativeOwnerStatus, NativeServiceFailure};
 
-        assert_eq!(PROTOCOL_VERSION, 25);
+        assert_eq!(PROTOCOL_VERSION, 31);
         let mut run = sample_run_info();
         let service = run.native_service.as_mut().unwrap();
         service.revision = 7;
@@ -3163,7 +3163,7 @@ mod tests {
                     "runtimeId": "018f47f2-9df7-7f5f-8f2d-d3353f114aea",
                     "runtimeIdPersistence": "daemon",
                     "buildId": "ctxmuxd/0.1.0",
-                    "protocolGeneration": 25,
+                    "protocolGeneration": 31,
                     "platform": "linux",
                     "arch": "x86_64",
                     "capabilities": {

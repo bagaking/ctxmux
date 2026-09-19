@@ -342,11 +342,16 @@ assert.equal(
   "ctxmuxd --version must lead with its product and protocol identity: " + daemonVersion,
 );
 assert.match(
-  daemonVersion,
+  daemonVersion.split("\n")[0],
   /\(protocol [0-9]+, handoff ctxmux\.daemon-handoff\.v[0-9]+\)$/u,
   "ctxmuxd --version must declare the handoff schema it accepts: " + daemonVersion,
 );
 
+const handoff = JSON.parse(daemonVersion.split("\n")[1]);
+assert.equal(handoff.schema, "ctxmux.handoff-contract.v1");
+assert.equal(handoff.protocol, expectedProtocol);
+assert.ok(handoff.accepts.some(({ protocol, handoff: format }) =>
+  protocol === expectedProtocol && format === handoff.writes));
 const daemon = spawn(daemonBinary, ["--socket", socketPath, "--readiness-fd", "3"], {
   stdio: ["ignore", "ignore", "pipe", "pipe"],
 });

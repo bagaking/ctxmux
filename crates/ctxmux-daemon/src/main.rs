@@ -5,8 +5,6 @@ use std::{
     process::ExitCode,
 };
 
-use ctxmux_protocol::PROTOCOL_VERSION;
-
 fn usage() -> &'static str {
     "usage: ctxmuxd --socket <path> [--state-dir <path>] [--resource-limits <json>] [--readiness-fd <fd>] [--handoff-fd <fd>]\n       ctxmuxd convert-state <source-directory> <new-destination-directory>\n       ctxmuxd --version"
 }
@@ -108,20 +106,9 @@ async fn serve(
     .await
 }
 
-/// Print what this binary is and what it can adopt.
-///
-/// The handoff schema is printed, not merely held, because a daemon about to
-/// exec-in-place has no other way to ask its upgrade target what it accepts.
-/// Reading it here — before the exec — turns a fatal cross-version upgrade into
-/// a logged, reversible refusal. `ctxmux_daemon::handoff_version_token` is the
-/// single source for the text so the printer cannot drift from the parser.
+/// Print the same contract that the outgoing daemon validates before exec.
 fn print_version() {
-    println!(
-        "ctxmuxd {} (protocol {}, {})",
-        env!("CARGO_PKG_VERSION"),
-        PROTOCOL_VERSION,
-        ctxmux_daemon::handoff_version_token()
-    );
+    println!("{}", ctxmux_daemon::version_output());
 }
 
 #[allow(

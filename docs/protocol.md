@@ -1,4 +1,4 @@
-# Local Protocol Generation 25
+# Local Protocol Generation 31
 
 This document describes the currently implemented local daemon boundary. It is
 pre-stable: obsolete contracts are replaced directly rather than preserved with
@@ -1211,7 +1211,7 @@ durable barrier. An upgrade wait that is cancelled or refused restores those
 entries and retains accepted output with its original writer. A SIGINT that
 wins the final gate requests cold shutdown through the restored owners.
 Unconfirmed restoration or a failure after transfer commits is fail-stop.
-The schema-v20 handoff manifest carries the complete established
+The schema-v22 handoff manifest carries the complete established
 resource policy, live owners, last acknowledged resize revisions and retained
 terminal Input receipts. A missing or invalid terminal seed leaves the
 acknowledged revision intact for reattachment and subsequent resizes. The
@@ -1233,11 +1233,33 @@ a second Run owner. These publication conditions are distinct from corrupt
 handoff/descriptor ownership, which remains fail-stop. Attachments reconnect
 across exec; ordinary listener republish does not break their accepted streams.
 
-The handoff token declares compatibility with the manifest and durable format.
-The outgoing daemon checks the selected target's `--version` for
-`ctxmux.daemon-handoff.v20` before extracting any Run owner. The public protocol
-has its own generation. Applying an upgrade to a user Runtime requires live
-qualification for both exact images. Memory-only `SIGHUP` performs no upgrade.
+### Directional handoff qualification
+
+Generation 31 keeps the generation-25 schema-12 store. Its CLI and SDK require
+an exact generation match on Hello. On a planned exec the original children
+remain live, and old clients must reconnect with a matching SDK.
+
+`ctxmuxd --version` prints two lines. The first advertises the product, protocol
+and a readable legacy token for the original generation-25 preflight. The
+second is the authoritative `ctxmux.handoff-contract.v1` JSON object. Each
+`accepts` entry binds a source `protocol` to its emitted `handoff` format.
+`stateSchema` applies to every entry. `writes` declares the outgoing format.
+
+| Source protocol | Persistent schema | Emitted manifest          | Generation 31 accepts |
+| --------------- | ----------------- | ------------------------- | --------------------- |
+| 25              | 12                | ctxmux.daemon-handoff.v20 | Yes                   |
+| 30              | 7                 | ctxmux.daemon-handoff.v20 | No                    |
+| 31              | 12                | ctxmux.daemon-handoff.v22 | Yes                   |
+
+For a generation-25 source, installers must establish the actual source
+image, storage generation and target declaration **before** requesting exec.
+The legacy token alone cannot identify the store. Generation 31 requires a
+matching target declaration before extracting any Run owner. An absent,
+inconsistent or mismatched declaration refuses only that upgrade. This rules
+out a reverse exec to a generation-25 daemon. Cold rollback also requires
+independent evidence that the older implementation preserves every retained
+fact. Applying any upgrade requires live qualification of both exact images.
+Memory-only `SIGHUP` performs no upgrade.
 
 A valid store at its configured main-database page ceiling follows the
 [persistence owner contract](architecture.md#persistent-state-and-database-capacity)
@@ -1380,7 +1402,7 @@ The effective per-Run and shared raw budgets, database/WAL policy and VT limits
 come from the current owner's policy, including handoff-preserved values.
 Database policy is the serving connection's effective SQLite page ceiling, not
 sampled occupancy. Default disk quotas are omitted or `null`; explicit positive
-quotas remain supported by daemon/SDK activation and private schema-v20 handoff.
+quotas remain supported by daemon/SDK activation and private schema-v22 handoff.
 Default replay numbers are the most recently sampled filesystem-funded allowance,
 not reserved bytes or a configured permanent ceiling. Unfunded or unknown
 filesystem observation can yield zero new-write allowance without asserting zero
