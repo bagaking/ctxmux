@@ -644,13 +644,17 @@ The important guarantees are behavioral, not implied by lock types.
   exit status until that group accepts it. A closed publication mailbox is
   replaced within the configured worker budget. While worker creation is
   under host pressure, the owner keeps serving the other Runs and schedules
-  its next admission attempt. On shutdown the original finalizer settles a
-  known exit when the original PTY reader has closed. This includes the exact
-  exit of an admitted cleanup worker whose completion is still pending when
-  the owner fences itself. If the reader still owns unread
-  output, shutdown keeps that authority. A cleanup result that cannot prove
-  reap keeps the original child authority. Unavailable owner state remains
-  observable on the original Run.
+  its next admission attempt. When Native control stops, it fences new work
+  and continues settling reaped Runs with their original PTY and exit. An
+  admitted cleanup worker can transfer its result after the control fence.
+  The same output admission and journal credit govern the remaining reads.
+  If activation or storage credit is pending, the original entry retains
+  those bytes and checks again without relying on the failed wake endpoint.
+  Proven rollback releases the private reader. For a committed Run, the
+  finalizer publishes the original exit after the reader closes and the
+  durable writer settles its output. A cleanup result without proof of reap
+  retains the original child authority. The Run continues to expose the
+  stopped control owner.
 - Input, resize, and stop from multiple clients are accepted concurrently and
   serialize only at their owned resources. The current-incarnation native
   facade fences live authority as `Open -> Stopping -> Closed`; durable
@@ -678,13 +682,9 @@ The important guarantees are behavioral, not implied by lock types.
   a failed unpublished launch releases its private Run and exact-key fence only
   after the daemon-wide cleanup owner proves reap and all output, lifecycle, control,
   input, and Run owners are quiescent. A confirmed rollback allows the original
-  Native reader to close a reaped, never-published child's private PTY. While
-  the transaction is unresolved, its original reader keeps any startup bytes
-  for the eventual publication. If the Native owner stops after reaping the
-  child while creation is unsettled, the pending creation retains the original
-  reader. The transaction's proven rollback closes that reader directly.
-  A commit follows the existing owner-stop rules for unread output.
-  Until cleanup finishes, a matching retry reports
+  Native reader to release a reaped private PTY. An unresolved creation keeps
+  its startup bytes and original exit with the Native entry through the
+  transaction decision and activation. Until cleanup finishes, a matching retry reports
   temporary Backend unavailability, conflicting reuse reports
   `creation_conflict`, and unrelated keys can use released stripes and launch
   permits. A matching published Fork retry is resolved before current parent
