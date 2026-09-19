@@ -573,7 +573,7 @@ async fn rollback_and_original_terminal_share_the_same_shutdown_handoff() {
         .0;
     assert!(private.child_reaped());
     assert!(matches!(
-        private.published_output.get(),
+        private.output_publication.get(),
         Some(crate::OutputPublication::RolledBack)
     ));
     let (report, at_fence) = tokio::sync::oneshot::channel();

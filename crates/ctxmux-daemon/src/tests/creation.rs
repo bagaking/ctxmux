@@ -3611,7 +3611,7 @@ async fn before_commit_unwind_retires_private_output_only_after_original_rollbac
                     panic!("original undecided creation must retain its private owner");
                 };
                 assert_ne!(receipt.disposition(), crate::StartDisposition::NotCommitted);
-                assert!(original.run().published_output.get().is_none());
+                assert!(original.run().output_publication.get().is_none());
             }
             persistence.release_original_rollback_for_test();
             tokio::time::timeout(Duration::from_secs(5), async {
