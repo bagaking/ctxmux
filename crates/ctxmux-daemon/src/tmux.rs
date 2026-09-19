@@ -13,10 +13,8 @@ use std::{
 
 use ctxmux_protocol::{ErrorCode, ProtocolError, TerminalSize, TmuxPaneInfo};
 
-use self::short_command::{BoundedOutput, CaptureLimits};
 use crate::qualification_stats::{Gauge as QualificationGauge, GaugeGuard, QualificationStats};
-
-mod short_command;
+use crate::short_command::{self, BoundedOutput, CaptureLimits};
 
 // One framed Control Mode notification/command payload has a 1 MiB parser
 // budget. It does not cap Run output: successive output notifications stream.

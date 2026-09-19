@@ -859,9 +859,9 @@
     {
       "id": "tmux-short-command-contracts",
       "kind": "test",
-      "path": "crates/ctxmux-daemon/src/tmux/short_command.rs",
+      "path": "crates/ctxmux-daemon/src/short_command.rs",
       "invariants": [
-        "tmux executable probes bound both output pipes and execution time; timeout or overflow kills the helper group and reaps the direct child"
+        "tmux and exec target probes bound both output pipes and execution time; timeout or overflow kills the helper group and reaps the direct child"
       ],
       "selection_ref": "scripts/check.sh",
       "selection_anchor": "cargo test --workspace --all-targets",

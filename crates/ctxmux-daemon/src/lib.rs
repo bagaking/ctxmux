@@ -52,6 +52,7 @@ pub mod resources;
 mod retention;
 pub use resources::{ResourceConfig, ResourceLimits};
 mod run_spec;
+mod short_command;
 mod terminal_checkpoint;
 mod terminal_recovery;
 mod tmux;

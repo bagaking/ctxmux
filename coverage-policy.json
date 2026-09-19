@@ -153,7 +153,7 @@
       "floor_class": "runtime",
       "paths": [
         "crates/ctxmux-daemon/src/tmux.rs",
-        "crates/ctxmux-daemon/src/tmux/short_command.rs"
+        "crates/ctxmux-daemon/src/short_command.rs"
       ]
     },
     {
