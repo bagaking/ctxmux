@@ -1158,6 +1158,14 @@ PTY masters, Runtime ID, daemon instance, input cursors and
 settled ledgers survive; the current listener is inherited, and publication
 loss is repaired under the contract below. Attachments reconnect from their own
 output cursors.
+
+An explicit `SIGINT` cold shutdown drains admitted mutations and stops the
+published Native Runs through their POSIX session owners before exiting. The
+original terminal output and exit facts remain readable after cold start.
+Unconfirmed Native Stop keeps the daemon serving so the caller can inspect the
+original Run. A process outside the Run's owned POSIX session is outside this
+guarantee. Unexpected daemon death and a recovered `daemon_restart` interruption
+do not attest that an old process group exited.
 The serving daemon retains its executable route at startup, before a later
 replacement can make Linux report its running image as deleted. A verified
 absolute, relative or PATH symlink launch route selects the replacement at

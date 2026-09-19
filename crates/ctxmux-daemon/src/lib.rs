@@ -743,6 +743,13 @@ async fn serve_with_publication(
             }
             signal = tokio::signal::ctrl_c() => {
                 signal.map_err(|source| ServerError::io(&socket_path, source))?;
+                let _fence = match prepare_cold_shutdown(&manager, &mut sigchld).await {
+                    Ok(fence) => fence,
+                    Err(error) => {
+                        let _ = diagnostics::record(format_args!("ctxmuxd: cold shutdown refused: {error}"));
+                        continue;
+                    }
+                };
                 manager.shutdown_owned_controls(TMUX_SHUTDOWN_TIMEOUT)?;
                 manager.qualification_stats.finish();
                 let _ = diagnostics::shutdown();
@@ -797,6 +804,57 @@ async fn serve_with_publication(
                 manager.qualification_stats.finish();
                 return Err(ServerError::Shutdown { failures });
             }
+        }
+    }
+}
+
+/// Stop the published Native owners while their daemon still owns their kernel
+/// identities. Dropping the fence on failure restores ordinary RPC admission.
+async fn prepare_cold_shutdown(
+    manager: &Arc<RunManager>,
+    sigchld: &mut tokio::signal::unix::Signal,
+) -> Result<UpgradeRequestFence, String> {
+    let gate = manager.upgrade_requests.clone();
+    let shutdown = async {
+        let fence = tokio::task::spawn_blocking(move || gate.begin_drain(UPGRADE_QUIESCE_TIMEOUT))
+            .await
+            .map_err(|error| format!("request drain failed: {error}"))??;
+        let stops = manager
+            .registry
+            .pin_native_for_checkpoint()
+            .into_iter()
+            .map(|run| async move {
+                let result = match run.begin_stop_async().await {
+                    Ok(stop) => stop.resolve(STOP_ACK_TIMEOUT).await,
+                    Err(error) => Err(error),
+                };
+                run.await_reaped_publication(Instant::now() + TERMINAL_VISIBILITY_GRACE)
+                    .await;
+                match result {
+                    Ok(_) if run.terminal_visibility_ready() => None,
+                    Err(error) => Some(format!("Run {}: {}", run.id, error.error.message)),
+                    _ => Some(format!(
+                        "Run {}: terminal publication is unconfirmed",
+                        run.id
+                    )),
+                }
+            });
+        let failures: Vec<_> = futures_util::future::join_all(stops)
+            .await
+            .into_iter()
+            .flatten()
+            .collect();
+        if failures.is_empty() {
+            Ok(fence)
+        } else {
+            Err(failures.join("; "))
+        }
+    };
+    tokio::pin!(shutdown);
+    loop {
+        tokio::select! {
+            result = &mut shutdown => return result,
+            _ = sigchld.recv() => manager.native_runs.owner_wake().wake(),
         }
     }
 }
@@ -1115,6 +1173,10 @@ async fn drive_exec_upgrade(
                 cancellation.cancel();
                 if let Some(durable) = &manager.persistence { durable.cancel_storage_waits(); }
                 let _ = upgrade.await;
+                let _fence = match prepare_cold_shutdown(&manager, sigchld).await {
+                    Ok(fence) => fence,
+                    Err(failures) => return Ok(Some(Err(UpgradeAbort::BeforeExtract(ServerError::Shutdown { failures })))),
+                };
                 manager.shutdown_owned_controls(TMUX_SHUTDOWN_TIMEOUT)?;
                 manager.qualification_stats.finish();
                 return Ok(None);
