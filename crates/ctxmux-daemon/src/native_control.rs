@@ -3290,6 +3290,25 @@ mod tests {
     use crate::native_runtime::NativeRunOwner;
 
     #[test]
+    fn empty_input_queue_clears_activity_without_building_error() {
+        let runtime = NativeRunOwner::default();
+        let control = NativeControlOwner::new_for_wait_test(RunId::new(), runtime.owner_wake());
+        let mut state = control.inner.lock_state();
+        assert!(state.input_queue.is_empty());
+        state.input_scheduled = true;
+        state.input_blocked = true;
+
+        let rejected =
+            super::reject_queued_inputs(&mut state, || -> ctxmux_protocol::ProtocolError {
+                panic!("an empty input queue must not build a rejection error")
+            });
+
+        assert!(rejected.is_empty());
+        assert!(!state.input_scheduled);
+        assert!(!state.input_blocked);
+    }
+
+    #[test]
     fn handoff_input_diagnostics_follow_the_original_control_owner() {
         // Preserve the former 4 KiB characterization as a boundary example,
         // not the configurable aggregate handoff resource owner's capacity.
