@@ -11987,22 +11987,25 @@ mod tests {
             .record_output(b"FINAL-AFTER-WAIT".to_vec());
         release_tx.send(()).expect("release exit publication");
 
-        let output = tokio::time::timeout(Duration::from_secs(5), attachment.next_event())
-            .await
-            .expect("final output event arrives")
-            .expect("read final output event")
-            .expect("attachment remains live for final output");
+        let output =
+            tokio::time::timeout(Duration::from_secs(5), next_non_service_event(&attachment))
+                .await
+                .expect("final output event arrives")
+                .expect("read final output event")
+                .expect("attachment remains live for final output");
         let RunEvent::Output { chunk } = output else {
             panic!("expected final output before exit, got {output:?}");
         };
         assert_eq!(chunk.data, b"FINAL-AFTER-WAIT");
-        assert!(matches!(
-            tokio::time::timeout(Duration::from_secs(5), attachment.next_event())
+        let terminal =
+            tokio::time::timeout(Duration::from_secs(5), next_non_service_event(&attachment))
                 .await
                 .expect("exit event arrives")
-                .expect("read exit event"),
-            Some(RunEvent::Exited { .. })
-        ));
+                .expect("read exit event");
+        assert!(
+            matches!(terminal, Some(RunEvent::Exited { .. })),
+            "expected exit after final output, got {terminal:?}"
+        );
 
         let (_, late) = server
             .client
