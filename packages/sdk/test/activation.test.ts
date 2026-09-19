@@ -1285,6 +1285,8 @@ test(
     const directory = await temporaryDirectory(context, "ctxmux-policy-");
     const cliBinary =
       process.env.CTXMUX_BIN ?? join(repositoryRoot, "target/debug/ctxmux");
+    const originalOutput = "original-policy-output";
+    const originalBytes = Buffer.byteLength(originalOutput);
     for (const [name, resourceLimits] of [
       ["omitted", {}],
       [
@@ -1317,22 +1319,40 @@ test(
       });
       const original = await activation.client.start(
         defineRun(process.execPath, {
-          args: ["-e", 'process.stdout.write("original-policy-output")'],
+          args: ["-e", "process.stdout.write(process.argv[1])", originalOutput],
           cwd: directory,
         }),
       );
       const deadline = Date.now() + scaled(5_000);
       while (
         (await activation.client.status(original.id)).durable_output_bytes !==
-          22 ||
+          originalBytes ||
         (await activation.client.status(original.id)).state.type === "running"
       ) {
         assert.ok(Date.now() < deadline);
         await delay(10);
       }
       for (let incarnation = 0; incarnation < 2; incarnation += 1) {
-        const facts: Awaited<ReturnType<CtxmuxClient["observeStorage"]>> =
+        let facts: Awaited<ReturnType<CtxmuxClient["observeStorage"]>> =
           await activation.client.observeStorage(original.id);
+        // Compare the two clients after the terminal Run has released its hot
+        // replay. Otherwise the second read can cross the archive transition.
+        const archiveDeadline = Date.now() + scaled(5_000);
+        while (
+          facts.observation.memory_first_available_byte !== originalBytes
+        ) {
+          assert.ok(
+            Date.now() < archiveDeadline,
+            "terminal history is archived",
+          );
+          await delay(10);
+          facts = await activation.client.observeStorage(original.id);
+        }
+        assert.equal(facts.observation.latest_output_bytes, originalBytes);
+        assert.equal(
+          facts.observation.persistence!.committed_output_bytes,
+          originalBytes,
+        );
         assert.equal(facts.observation.persistence!.first_failure, null);
         if (name === "explicit") {
           assert.equal(facts.observation.policy.database_bytes, 128 * 1024);
@@ -1371,7 +1391,7 @@ test(
         );
         assert.equal(attached.snapshot.run.id, original.id);
         assert.equal(attached.snapshot.replay.first_available_byte, 0);
-        assert.equal(bytes.toString(), "original-policy-output");
+        assert.equal(bytes.toString(), originalOutput);
         attached.close();
         if (incarnation === 0) {
           await activation.shutdown();
