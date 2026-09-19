@@ -1587,8 +1587,19 @@ async fn persisted_replay_prunes_to_the_exact_per_run_budget_and_recovers_the_ta
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn prior_schema_without_replay_column_is_rejected_without_mutating_data() {
-    let _permit = daemon_spawn_permit().await;
     let temp = TempDir::new().unwrap();
+    let current_state = temp.path().join("current");
+    let current = Daemon::start(temp.path().join("current.sock"), &current_state).await;
+    let current_schema: i64 = rusqlite::Connection::open_with_flags(
+        current_state.join("state.sqlite3"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap()
+    .pragma_query_value(None, "user_version", |row| row.get(0))
+    .unwrap();
+    drop(current);
+
+    let _permit = daemon_spawn_permit().await;
     let state_dir = temp.path().join("state");
     std::fs::create_dir(&state_dir).unwrap();
     std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -1632,7 +1643,9 @@ async fn prior_schema_without_replay_column_is_rejected_without_mutating_data() 
     assert!(!output.status.success());
     let error = String::from_utf8(output.stderr).unwrap();
     assert!(
-        error.contains("unsupported ctxmux state schema 4; expected 8"),
+        error.contains(&format!(
+            "unsupported ctxmux state schema 4; expected {current_schema}"
+        )),
         "{error}"
     );
     assert!(!error.contains("no such column"), "{error}");
