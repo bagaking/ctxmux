@@ -15,10 +15,7 @@ use std::{
 };
 
 #[cfg(test)]
-use std::sync::{
-    OnceLock,
-    atomic::{AtomicI32, AtomicU8},
-};
+use std::sync::atomic::{AtomicI32, AtomicU8};
 
 use ctxmux_protocol::{
     CreateOperationKey, DaemonInstanceId, InterruptionReason, OutputChunk, OutputReplay,
@@ -35,9 +32,16 @@ use crate::{
     terminal_checkpoint::{MAX_RESTORE_BYTES, StoredCheckpoint},
 };
 
+mod packed_replay;
 mod reclaim;
+mod replay_append;
+mod replay_compact;
+mod replay_coordinates;
+mod replay_groups;
+mod replay_index;
+mod replay_write;
 
-const SCHEMA_VERSION: i64 = 7;
+const SCHEMA_VERSION: i64 = 8;
 const DELETE_EXACT_TERMINAL_RUN: &str =
     "DELETE FROM runs WHERE id=?1 AND creation_key=?2 COLLATE BINARY
      AND metadata_bytes=?3 AND state_kind!='running'
@@ -101,29 +105,6 @@ const MAX_TRANSACTION_PAYLOAD_BYTES: usize = 1024 * 1024;
 /// slides, and a barrier, lifecycle wake or shutdown ends collection early.
 /// This bounds collection only: storage retries and sync can take longer.
 const APPEND_BATCH_WINDOW: Duration = Duration::from_millis(10);
-/// Target size of one `replay_chunks` row.
-///
-/// A row costs the same fixed overhead whether it carries 200 bytes or 200 KiB:
-/// a record header, a 36-byte `run_id`, three integers, and an entry in the
-/// `UNIQUE(run_id, start_byte)` index. A PTY read averages 200-600 bytes on the
-/// farm host, so storing one row per read spends most of the WAL on that
-/// overhead — measured at 2.0-2.8 WAL bytes per byte of real output, which
-/// divides the ~57 MB/s fold ceiling down to a ~24 MB/s output ceiling and is
-/// exactly where the chatty cliff sits.
-///
-/// Bytes inside one transaction are already proven contiguous per Run, so they
-/// can share a row without changing what is stored — only how it is packed.
-/// Replicated against the real schema, packing
-/// to this size cuts amplification from 2.27x to 1.07x (53%), which is 95% of
-/// what an unbounded row would save.
-///
-/// Payload is external and append-only, so extending the globally latest,
-/// physically and logically contiguous extent updates coordinates, not old
-/// payload pages. Cross-transaction extension stays within this existing target
-/// to keep whole-extent maintenance bounded. A single admitted producer chunk
-/// can still exceed the packing target. Attachment slices bounded pages, and
-/// retention clips exact prefixes without discarding otherwise funded output.
-const COALESCE_ROW_BYTES: usize = 64 * 1024;
 /// Depth of the actor's command queue.
 ///
 /// [`PersistentRun::append`] refuses a full queue before transfer. The native
@@ -145,15 +126,6 @@ const COALESCE_ROW_BYTES: usize = 64 * 1024;
 /// `remove` 456 → 99 ms, with commit size unchanged to the byte (2696 B/write
 /// in both arms) and fleet throughput unchanged (0.995×).
 ///
-/// 16 is where that trade is still free, and "free" is measured rather than
-/// assumed. Depth is often said to buy the output path larger transactions;
-/// between 64 and 16 it does not. Steady-state rows sit pinned at the
-/// `COALESCE_ROW_BYTES` ceiling either way (64082 B/row at 16 vs 64059 B at 64),
-/// bytes per write are identical, and write throughput is 0.995×: eight reactor
-/// threads keep the actor's `try_recv` non-empty, so a batch fills to
-/// `MAX_TRANSACTION_PAYLOAD_BYTES` long before the depth is what bounds it.
-/// Depth still buys burst absorption for a fleet quiet enough to let the queue
-/// drain — that is simply not the regime this constant is being priced for.
 /// See `docs/architecture/r24-the-create-was-never-doing-the-work.md`.
 pub(crate) const PERSISTENCE_QUEUE_CAPACITY: usize = 16;
 /// Depth of the lifecycle command queue.
@@ -882,7 +854,6 @@ struct PersistenceTestHooks {
     finalize_barrier: Mutex<Option<FinalizeTestBarrier>>,
     upgrade_preflight_barrier: Mutex<Option<FinalizeTestBarrier>>,
     upgrade_registration_barrier: Mutex<Option<FinalizeTestBarrier>>,
-    maintenance_turn_barrier: Mutex<Option<FinalizeTestBarrier>>,
     /// Stalls the actor inside an append so a test can hold it there while the
     /// queue fills, standing in for a slow fsync.
     append_barrier: Mutex<Option<FinalizeTestBarrier>>,
@@ -1031,7 +1002,7 @@ pub(crate) enum RemovalDisposition {
 enum MaintenanceWitness {
     Run(RunId),
     Runs(Vec<RunId>),
-    ReplayChunk(i64),
+    ReplayGroup { ordinal: i64, rows: Vec<RunId> },
     ActiveReplay,
     CreationRetirement(CreateOperationKey),
 }
@@ -1053,7 +1024,7 @@ impl MaintenanceWitness {
             }
             Self::Run(id) => (
                 "SELECT run.creation_key, run.state_kind, run.state_json, run.pid,
-                 run.durable_first_available_byte, run.durable_output_bytes, run.replay_bytes,
+                 run.durable_first_available_byte,
                  run.replay_truncated, run.metadata_bytes, run.updated_at_ms, run.terminal_at_ms,
                  owner.id, owner.retained_run_id
                  FROM (SELECT ?1 AS id) AS selected
@@ -1062,11 +1033,25 @@ impl MaintenanceWitness {
                  WHERE run.id IS NOT NULL OR owner.id IS NOT NULL",
                 Value::Text(id.to_string()),
             ),
-            Self::ReplayChunk(ordinal) => (
-                "SELECT run_id, start_byte, end_byte, data_file, data_offset,
-                 data_bytes FROM replay_chunks WHERE ordinal = ?1",
-                Value::Integer(*ordinal),
-            ),
+            Self::ReplayGroup { ordinal, rows } => {
+                let mut facts = Self::Runs(rows.clone())
+                    .read(connection)?
+                    .unwrap_or_default();
+                if let Some(group) = replay_groups::read_exact(connection, *ordinal)? {
+                    facts.extend([
+                        Value::Text(group.generation),
+                        Value::Integer(i64::try_from(group.physical_end).map_err(|_| {
+                            PersistenceError::Corrupt(
+                                "replay group offset exceeds SQLite".to_owned(),
+                            )
+                        })?),
+                        Value::Blob(group.coordinates),
+                    ]);
+                } else {
+                    facts.push(Value::Null);
+                }
+                return Ok(Some(facts));
+            }
             Self::ActiveReplay => (
                 "SELECT replay_file FROM runtime_meta WHERE singleton = ?1",
                 Value::Integer(1),
@@ -1122,10 +1107,87 @@ struct UnresolvedMaintenance {
     settlement: MaintenanceSettlement,
 }
 
+struct DatabaseReplayReclamation {
+    originals: Vec<(replay_groups::Group, Vec<u64>)>,
+    floors: HashMap<u64, u64>,
+    payload_bytes: u64,
+}
+
+struct ReplayFloor {
+    id: RunId,
+    slot: u64,
+    through: u64,
+}
+
+fn apply_replay_floors(
+    connection: &Connection,
+    changes: &[ReplayFloor],
+) -> Result<(), PersistenceError> {
+    let mut update = connection
+        .prepare_cached(
+            "UPDATE runs SET durable_first_available_byte=?2,replay_truncated=1
+         WHERE id=?1 AND durable_first_available_byte < ?2",
+        )
+        .map_err(|error| PersistenceError::database_at(connection, error))?;
+    for change in changes {
+        let affected = update
+            .execute(params![
+                change.id.to_string(),
+                i64::try_from(change.through).expect("SQLite replay cursor"),
+            ])
+            .map_err(|error| PersistenceError::database_at(connection, error))?;
+        if affected != 1 {
+            return Err(PersistenceError::Mutation(format!(
+                "confirmed replay floor for {} changed",
+                change.id
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn publish_replay_floors(
+    replay: &mut packed_replay::PackedReplay,
+    changes: &[ReplayFloor],
+) -> Result<(), PersistenceError> {
+    for change in changes {
+        replay
+            .index
+            .retire_prefix(change.slot, change.through)
+            .map_err(|error| {
+                PersistenceError::Corrupt(format!(
+                    "invalid retirement for {}: {error:?}",
+                    change.id
+                ))
+            })?;
+        replay.truncated_at_zero.remove(&change.slot);
+    }
+    Ok(())
+}
+
+fn publish_replay_group_removals(
+    replay: &mut packed_replay::PackedReplay,
+    originals: &[(replay_groups::Group, Vec<u64>)],
+) -> Result<(), PersistenceError> {
+    for (group, slots) in originals {
+        for &slot in slots {
+            replay.remove_reference(slot)?;
+        }
+        replay.group_files.remove(&group.ordinal);
+    }
+    Ok(())
+}
+
 enum MaintenanceSettlement {
     IndexedRows,
+    ReplayFloors(Vec<ReplayFloor>),
+    ReplayRetirement {
+        floors: Vec<ReplayFloor>,
+        originals: Vec<(replay_groups::Group, Vec<u64>)>,
+    },
     Removal {
         id: RunId,
+        slot: u64,
         reply: mpsc::SyncSender<bool>,
     },
     Output {
@@ -1135,6 +1197,7 @@ enum MaintenanceSettlement {
         heads: Vec<(RunId, Arc<AtomicU64>, u64)>,
         metadata: Option<(Arc<AtomicU64>, u64)>,
         terminal: Option<RunId>,
+        replay: Option<replay_write::ReplayCommit>,
     },
     ReplayPublication {
         name: String,
@@ -1146,6 +1209,7 @@ enum MaintenanceSettlement {
         identity: (u64, u64),
         copied_tail_start: Option<u64>,
         through: i64,
+        moves: Vec<replay_compact::GroupMove>,
     },
 }
 
@@ -3275,7 +3339,9 @@ fn actor_main(
                                 // the optimization.
                                 if mutex_lock(failure).is_none()
                                     && !capacity_blocked.load(Ordering::Acquire)
-                                    && store.compaction_pending
+                                    && (store.compaction_pending
+                                        || (store.detached_replay_due.is_some()
+                                            && store.packed.has_detached_references()))
                                 {
                                     let compacted = store.compact_replay_step().map_err(|error| {
                                         store.write_capacity_error(error.at(
@@ -3540,7 +3606,9 @@ fn actor_main(
         if let Command::Finalize { id, replay, .. } = &command
             && !capacity_blocked.load(Ordering::Acquire)
             && mutex_lock(failure).is_none()
-            && read_run_head(&store.connection, *id)
+            && store
+                .replay_window(*id)
+                .map(|(head, _, _)| head)
                 .is_ok_and(|head| head < replay.latest_output_bytes)
         {
             let required_id = *id;
@@ -3630,9 +3698,7 @@ fn actor_main(
                     .and_then(|()| {
                         require_path_identity(&store.replay_dir, store.recovery_identity[2])
                     })
-                    .and_then(|()| {
-                        load_replay_page(&store.connection, &store.replay_dir, id, after, through)
-                    })
+                    .and_then(|()| store.read_packed_page(id, after, through))
                     .map_err(|error| {
                         error.at(
                             StorageFailureStage::Read,
@@ -3910,8 +3976,6 @@ fn actor_main(
                                 });
                             }
                             lifecycle_yielded = pending_lifecycle.is_some();
-                            #[cfg(test)]
-                            pause_after_maintenance_turn(test_hooks);
                             continue;
                         }
                         Some(Err(PersistenceError::ActorStopped))
@@ -4073,8 +4137,6 @@ fn actor_main(
                         reply,
                     };
                     requeue_lifecycle_continuation(&mut lifecycle_pending, continuation);
-                    #[cfg(test)]
-                    pause_after_maintenance_turn(test_hooks);
                     continue;
                 }
                 if let Err(error) = &result {
@@ -4497,15 +4559,6 @@ fn wait_for_shutdown(shutdown: &AtomicBool, duration: Duration) -> bool {
 }
 
 #[cfg(test)]
-fn pause_after_maintenance_turn(test_hooks: &PersistenceTestHooks) {
-    let barrier = mutex_lock(&test_hooks.maintenance_turn_barrier).take();
-    if let Some(barrier) = barrier {
-        let _ = barrier.reached.send(());
-        let _ = barrier.release.recv();
-    }
-}
-
-#[cfg(test)]
 fn pause_before_finalize(test_hooks: &PersistenceTestHooks) {
     let barrier = mutex_lock(&test_hooks.finalize_barrier).take();
     if let Some(barrier) = barrier {
@@ -4731,6 +4784,7 @@ impl StartupBatch<'_> {
 }
 
 struct StateStore {
+    packed: packed_replay::PackedReplay,
     recovered_output_debt: HashMap<RunId, (OutputReplay, Arc<AtomicU64>)>,
     recovered_output_through: HashMap<RunId, u64>,
     published_output: Arc<Mutex<crate::published_output::PublishedOutput>>,
@@ -4916,6 +4970,7 @@ impl StateStore {
             )),
             CommitProbe::NewUnit => {
                 self.validate_files()?;
+                self.detach_confirmed_candidates(&pending.candidates)?;
                 pending.receipt.resolve(StartDisposition::Committed);
                 for candidate in &pending.candidates {
                     let _ =
@@ -5073,8 +5128,21 @@ impl StateStore {
         let mut terminal = None;
         match &unresolved.settlement {
             MaintenanceSettlement::IndexedRows => {}
-            MaintenanceSettlement::Removal { id, reply } => {
+            MaintenanceSettlement::ReplayRetirement { floors, originals } => {
                 if committed {
+                    publish_replay_floors(&mut self.packed, floors)?;
+                    publish_replay_group_removals(&mut self.packed, originals)?;
+                    self.replay_cleanup_needed = true;
+                }
+            }
+            MaintenanceSettlement::ReplayFloors(changes) => {
+                if committed {
+                    publish_replay_floors(&mut self.packed, changes)?;
+                }
+            }
+            MaintenanceSettlement::Removal { id, slot, reply } => {
+                if committed {
+                    self.packed.detach(*slot);
                     let _ = fs::remove_file(terminal_checkpoint_path(&self.state_dir, *id));
                 }
                 let _ = reply.try_send(committed);
@@ -5086,9 +5154,13 @@ impl StateStore {
                 heads,
                 metadata,
                 terminal: settled_terminal,
+                replay,
             } => {
                 require_path_identity(path, *identity)?;
                 if committed {
+                    if let Some(replay) = replay {
+                        replay.publish(&mut self.packed)?;
+                    }
                     let mut output = mutex_lock(&self.published_output);
                     for (id, head, value) in heads {
                         head.store(*value, Ordering::Release);
@@ -5119,6 +5191,7 @@ impl StateStore {
                 if committed {
                     require_path_identity(&path, *identity)?;
                     self.replay_file.clone_from(name);
+                    self.packed.physical_ends.insert(name.clone(), 0);
                     self.recovery_identity[3] = *identity;
                     self.compaction_sources_pending.clone_from(sources);
                     self.compaction_cursor = i64::MIN;
@@ -5141,9 +5214,13 @@ impl StateStore {
                 identity,
                 copied_tail_start,
                 through,
+                moves,
             } => {
                 require_path_identity(path, *identity)?;
                 if committed {
+                    for moved in moves {
+                        moved.publish(&mut self.packed)?;
+                    }
                     self.compaction_cursor = *through;
                     // The original source still belongs to its migration turn.
                     // Retiring unreferenced files before that turn consumes its
@@ -5332,15 +5409,7 @@ impl StateStore {
         let aggregate = self.effective_storage_policy().durable_replay_bytes;
         if funding.compact {
             loop {
-                let retained: i64 = self
-                    .connection
-                    .query_row(
-                        "SELECT replay_bytes FROM temp.persistence_accounting WHERE singleton=1",
-                        [],
-                        |row| row.get(0),
-                    )
-                    .map_err(|error| PersistenceError::database_at(&self.connection, error))?;
-                let retained = nonnegative_u64(retained, "confirmed replay funding")?;
+                let retained = self.packed.index.retained_bytes();
                 if retained <= aggregate {
                     break;
                 }
@@ -5505,13 +5574,13 @@ impl StateStore {
             }
         }
         validate_quick_check(&connection)?;
-        let validated_replay =
-            validate_application_state_with_replay_files(&connection, &replay_dir, &replay_file)?;
+        let (validated_replay, packed) =
+            validate_packed_state(&connection, &replay_dir, &replay_file, None)?;
         initialize_transaction_accounting(&connection)?;
 
         let compaction_pending = connection
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM replay_chunks WHERE data_file != ?1)",
+                "SELECT EXISTS(SELECT 1 FROM replay_groups WHERE data_file != ?1)",
                 [&replay_file],
                 |row| row.get(0),
             )
@@ -5536,6 +5605,7 @@ impl StateStore {
         )
         .map_err(|error| PersistenceError::io(state_dir, error))?;
         let mut store = Self {
+            packed,
             published_output: Arc::new(Mutex::new(published_output)),
             recovered_output_debt: HashMap::new(),
             recovered_output_through: HashMap::new(),
@@ -5626,8 +5696,12 @@ impl StateStore {
             .map(|(replay, _)| replay_payload(replay) as u64)
             .sum();
         resources.hot_output_bytes = resources.hot_output_bytes.saturating_sub(pending_bytes);
-        let mut recovered =
-            load_recovered_bounded(&store.connection, &store.replay_dir, resources)?;
+        let mut recovered = load_recovered_bounded(
+            &store.connection,
+            &store.replay_dir,
+            &store.packed,
+            resources,
+        )?;
         for run in &mut recovered {
             if let Some((pending, _)) = store.recovered_output_debt.get(&run.info.id) {
                 // The checked suffix enters the original bounded hot replay.
@@ -5651,13 +5725,12 @@ impl StateStore {
                 .collect();
             let mut recovered = Vec::new();
             for (id, epoch) in owners {
-                let (original_epoch, floor, head, truncated): (String, i64, i64, bool) = self
+                let original_epoch: String = self
                     .connection
                     .query_row(
-                        "SELECT source_epoch, durable_first_available_byte, durable_output_bytes,
-                                replay_truncated FROM runs WHERE id = ?1",
+                        "SELECT source_epoch FROM runs WHERE id=?1",
                         [id.to_string()],
-                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                        |row| row.get(0),
                     )
                     .map_err(|error| PersistenceError::database_at(&self.connection, error))?;
                 if original_epoch != epoch {
@@ -5665,14 +5738,14 @@ impl StateStore {
                         "shared output belongs to a different incarnation of Run {id}"
                     )));
                 }
-                let durable_head = nonnegative_u64(head, "shared output durable head")?;
+                let (durable_head, floor, truncated) = self.replay_window(id)?;
                 output.confirm(id, durable_head);
                 let chunks = output
                     .chunks(id, durable_head)
                     .map_err(|error| PersistenceError::io(&self.state_dir, error))?;
                 if let Some(last) = chunks.last() {
                     let replay = OutputReplay {
-                        first_available_byte: nonnegative_u64(floor, "shared output replay floor")?,
+                        first_available_byte: floor,
                         latest_output_bytes: last.end_byte,
                         chunks,
                         truncated,
@@ -5713,10 +5786,16 @@ impl StateStore {
     }
 
     fn validate_recovery_policy(&self) -> Result<(), PersistenceError> {
-        let (records, metadata, replay, per_run): (i64, i64, i64, i64) = self.connection.query_row(
-            "SELECT count(*), (SELECT metadata_bytes FROM temp.persistence_accounting WHERE singleton=1), coalesce(sum(replay_bytes), 0), coalesce(max(replay_bytes), 0) FROM runs", [],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-        ).map_err(|error| PersistenceError::database_at(&self.connection, error))?;
+        let (records, metadata): (i64, i64) = self
+            .connection
+            .query_row(
+                "SELECT records,metadata_bytes FROM temp.persistence_accounting WHERE singleton=1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(|error| PersistenceError::database_at(&self.connection, error))?;
+        let replay = self.packed.index.retained_bytes();
+        let per_run = self.packed.index.largest_window();
         let mut resident_specs = 0_u64;
         let mut statement = self
             .connection
@@ -5767,12 +5846,12 @@ impl StateStore {
         for (name, actual, quota) in [
             (
                 "durable_replay_bytes",
-                nonnegative_u64(replay, "replay bytes")?,
+                replay,
                 self.admission_limits.resources.durable_replay_bytes,
             ),
             (
                 "durable_run_output_bytes",
-                nonnegative_u64(per_run, "per Run replay")?,
+                per_run,
                 self.admission_limits.resources.durable_run_output_bytes,
             ),
         ] {
@@ -6130,7 +6209,7 @@ impl StateStore {
                     "persistent database changed during startup normalization".to_owned(),
                 ));
             }
-            validate_run_records(&self.connection, &self.replay_dir, None)?;
+            validate_run_records(&self.connection, &self.packed, None)?;
             self.validate_operational_state()
         })();
         let rollback = self.rollback_original_transaction();
@@ -6723,6 +6802,7 @@ impl StateStore {
         if shutdown.is_some_and(|flag| flag.load(Ordering::Acquire)) {
             return Err(PersistenceError::ActorStopped);
         }
+        let slot = self.replay_owner_slot(candidate.id)?;
         self.detached_replay_due.get_or_insert_with(Instant::now);
         match self.commit_maintenance_batch_with_admission(MaintenanceWitness::Run(candidate.id), true, |connection| {
             let deleted = connection
@@ -6747,7 +6827,10 @@ impl StateStore {
             }
             Ok(true)
         }) {
-            Ok(true) => Ok(RemovalDisposition::Removed),
+            Ok(true) => {
+                self.packed.detach(slot);
+                Ok(RemovalDisposition::Removed)
+            }
             Ok(false) => Ok(RemovalDisposition::NotRemoved(
                 PersistenceError::ResourcePressure(
                     "persistent removal exceeds its original WAL admission".to_owned(),
@@ -6758,6 +6841,7 @@ impl StateStore {
                     let (reply, completion) = mpsc::sync_channel(1);
                     unresolved.settlement = MaintenanceSettlement::Removal {
                         id: candidate.id,
+                        slot,
                         reply,
                     };
                     Ok(RemovalDisposition::Unknown {
@@ -6951,9 +7035,9 @@ impl StateStore {
             .execute(
                 "INSERT INTO runs (
                     id, creation_key, spec_json, lineage_json, state_kind, state_json, source_epoch, pid,
-                    durable_first_available_byte, durable_output_bytes, replay_bytes, replay_truncated,
+                    durable_first_available_byte, replay_truncated,
                     metadata_bytes, created_at_ms, updated_at_ms, terminal_at_ms
-                 ) VALUES (?1, ?2, ?3, ?4, 'running', ?5, ?6, NULL, 0, 0, 0, 0, ?7, ?8, ?8, NULL)",
+                 ) VALUES (?1, ?2, ?3, ?4, 'running', ?5, ?6, NULL, 0, 0, ?7, ?8, ?8, NULL)",
                 params![
                     &id,
                     prepared.operation_key.as_str(),
@@ -7044,6 +7128,26 @@ impl StateStore {
         }
     }
 
+    fn detach_confirmed_candidates(
+        &mut self,
+        candidates: &[PersistentCandidate],
+    ) -> Result<(), PersistenceError> {
+        let mut slot = self
+            .connection
+            .prepare_cached(
+                "SELECT owner_slot FROM replay_owners WHERE id=?1 AND retained_run_id IS NULL",
+            )
+            .map_err(|error| PersistenceError::database_at(&self.connection, error))?;
+        for candidate in candidates {
+            let value = slot
+                .query_row([candidate.id.to_string()], |row| row.get(0))
+                .map_err(|error| PersistenceError::database_at(&self.connection, error))?;
+            self.packed
+                .detach(nonnegative_u64(value, "detached replay owner slot")?);
+        }
+        Ok(())
+    }
+
     fn commit_staged_start(
         &mut self,
         prepared: &PreparedPersistentStart,
@@ -7078,7 +7182,7 @@ impl StateStore {
                 self.test_hooks
                     .lose_actor_if_armed(ActorLossPoint::AfterStartCommit);
                 let _ = receipt.decide(StartDisposition::Committed);
-                let mut post_commit_error = None;
+                let mut post_commit_error = self.detach_confirmed_candidates(candidates).err();
                 #[cfg(test)]
                 if self
                     .test_hooks
@@ -7187,7 +7291,7 @@ impl StateStore {
     }
 
     fn classify_failed_commit(
-        &self,
+        &mut self,
         prepared: &PreparedPersistentStart,
         candidates: &[PersistentCandidate],
         receipt: &StartReceipt,
@@ -7219,6 +7323,10 @@ impl StateStore {
             }
             Ok(CommitProbe::NewUnit) => {
                 let _ = receipt.decide(StartDisposition::Committed);
+                let commit_error = self
+                    .detach_confirmed_candidates(candidates)
+                    .err()
+                    .unwrap_or(commit_error);
                 StageDriveResult::Completed(StageCompletion::Committed(Some(commit_error.at(
                     StorageFailureStage::Start,
                     StorageTransactionOutcome::Committed,
@@ -7518,26 +7626,91 @@ impl StateStore {
         )
     }
 
+    fn replay_owner_slot(&self, id: RunId) -> Result<u64, PersistenceError> {
+        let slot = self
+            .connection
+            .prepare_cached("SELECT owner_slot FROM replay_owners WHERE retained_run_id=?1")
+            .and_then(|mut statement| statement.query_row([id.to_string()], |row| row.get(0)))
+            .map_err(|error| PersistenceError::database_at(&self.connection, error))?;
+        nonnegative_u64(slot, "replay owner slot")
+    }
+
+    fn replay_window(&self, id: RunId) -> Result<(u64, u64, bool), PersistenceError> {
+        let slot = self.replay_owner_slot(id)?;
+        Ok(self.packed.window(slot).unwrap_or((0, 0, false)))
+    }
+
+    fn read_packed_page(
+        &self,
+        id: RunId,
+        after: u64,
+        through: u64,
+    ) -> Result<OutputReplay, PersistenceError> {
+        if self.unresolved.as_ref().is_some_and(|pending| {
+            match &pending.settlement {
+                MaintenanceSettlement::Removal { id: removing, .. } => *removing == id,
+                MaintenanceSettlement::Output {
+                    replay, terminal, ..
+                } => {
+                    // The old confirmed prefix remains readable during a
+                    // pure append. An unresolved floor or terminal transition
+                    // can invalidate what one replay response would claim.
+                    *terminal == Some(id)
+                        || replay
+                            .as_ref()
+                            .is_some_and(|commit| commit.changed_runs().any(|run| run == id))
+                }
+                MaintenanceSettlement::ReplayFloors(floors)
+                | MaintenanceSettlement::ReplayRetirement { floors, .. } => {
+                    floors.iter().any(|floor| floor.id == id)
+                }
+                _ => false,
+            }
+        }) {
+            return Err(PersistenceError::Uncertain {
+                message: format!("original replay transaction for Run {id} is unresolved"),
+                error: Box::new(PersistenceError::Mutation(
+                    "replay coordinates are awaiting settlement".to_owned(),
+                )),
+            });
+        }
+        let (slot, state): (i64, String) = self
+            .connection
+            .prepare_cached(
+                "SELECT owner.owner_slot, run.state_json FROM runs AS run
+             JOIN replay_owners AS owner ON owner.retained_run_id=run.id WHERE run.id=?1",
+            )
+            .and_then(|mut statement| {
+                statement.query_row([id.to_string()], |row| Ok((row.get(0)?, row.get(1)?)))
+            })
+            .map_err(|error| PersistenceError::database_at(&self.connection, error))?;
+        let slot = nonnegative_u64(slot, "replay owner slot")?;
+        let (head, floor, truncated) = self.packed.window(slot).unwrap_or((0, 0, false));
+        let from = after.max(floor);
+        let to = through
+            .min(head)
+            .min(from.saturating_add(REPLAY_PAGE_BYTES));
+        let chunks = if from < to {
+            self.packed.read_chunks(&self.replay_dir, slot, from, to)?
+        } else {
+            Vec::new()
+        };
+        Ok(OutputReplay {
+            chunks,
+            first_available_byte: floor,
+            latest_output_bytes: head,
+            truncated: after < floor
+                || source_gap_fact(&state, head)?.is_some_and(|cursor| after <= cursor)
+                || (truncated && floor == 0),
+        })
+    }
+
     fn missing_chunks(
         &self,
         id: RunId,
         replay: &OutputReplay,
     ) -> Result<Vec<OutputChunk>, PersistenceError> {
-        let (durable_head, durable_floor): (i64, i64) = self
-            .connection
-            .query_row(
-                "SELECT durable_output_bytes, durable_first_available_byte FROM runs WHERE id = ?1",
-                [id.to_string()],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .map_err(|error| PersistenceError::database_at(&self.connection, error))?;
-        let durable_head = nonnegative_u64(durable_head, "durable head")?;
-        let durable_floor = nonnegative_u64(durable_floor, "durable floor")?;
-        if durable_floor > durable_head {
-            return Err(PersistenceError::Corrupt(
-                "durable floor exceeds head".to_owned(),
-            ));
-        }
+        let (durable_head, durable_floor, _) = self.replay_window(id)?;
         replay
             .chunks
             .iter()
@@ -7635,6 +7808,13 @@ impl StateStore {
         terminal: Option<TerminalSettlement<'_>>,
         shutdown: Option<&AtomicBool>,
     ) -> Result<bool, PersistenceError> {
+        if terminal.is_none()
+            && batch
+                .iter()
+                .all(|(_, replay, _)| replay.chunks.is_empty() && !replay.truncated)
+        {
+            return Ok(true);
+        }
         let payload = batch
             .iter()
             .map(|(_, replay, _)| replay_payload(replay))
@@ -7680,51 +7860,107 @@ impl StateStore {
                 .replay_transaction_opens
                 .fetch_add(1, Ordering::AcqRel);
         }
-        let mut settlement = None;
-        let mut witness_runs: Vec<_> = batch.iter().map(|(id, _, _)| *id).collect();
+        let mut plans = Vec::new();
+        let grouped = coalesce_batch(batch);
+        for (id, replay, _) in &grouped {
+            let (slot, state_kind): (i64, String) = self
+                .connection
+                .prepare_cached(
+                    "SELECT owner.owner_slot, run.state_kind FROM runs AS run
+                 JOIN replay_owners AS owner ON owner.retained_run_id=run.id WHERE run.id=?1",
+                )
+                .and_then(|mut statement| {
+                    statement.query_row([id.to_string()], |row| Ok((row.get(0)?, row.get(1)?)))
+                })
+                .map_err(|error| PersistenceError::database_at(&self.connection, error))?;
+            let slot = nonnegative_u64(slot, "replay owner slot")?;
+            if self.packed.window(slot).is_none() {
+                self.packed.index.admit(slot, 0).map_err(|error| {
+                    PersistenceError::Corrupt(format!("cannot admit replay owner {id}: {error:?}"))
+                })?;
+            }
+            let (head, floor, truncated) = self.packed.window(slot).expect("admitted replay owner");
+            let reviewed_recovery_through = self.recovered_output_through.get(id).copied();
+            if state_kind != "running"
+                && replay
+                    .chunks
+                    .iter()
+                    .any(|chunk| chunk.end_byte > head.max(reviewed_recovery_through.unwrap_or(0)))
+            {
+                return Err(PersistenceError::Mutation(format!(
+                    "cannot advance replay for terminal Run {id}"
+                )));
+            }
+            let mut plan = replay_append::RunAppend::new(*id, slot, head, floor, truncated);
+            plan.offer(replay, |from, through| {
+                self.packed
+                    .read_chunks(&self.replay_dir, slot, from, through)
+            })?;
+            plan.limit(effective.durable_run_output_bytes);
+            plans.push(plan);
+        }
+        let row_funding =
+            usize::try_from(self.admission_limits.resources.wal_checkpoint_bytes / WAL_FRAME_BYTES)
+                .expect("validated WAL row funding fits usize")
+                .max(1);
+        let mut retirement = self.packed.index.select_aggregate_retirement(
+            effective.durable_replay_bytes,
+            row_funding,
+            &plans,
+        );
+        if retirement.remaining_excess != 0 {
+            retirement.floors.retain(|slot, through| {
+                if let Some((head, floor, _)) = self.packed.window(*slot) {
+                    *through = (*through).min(head);
+                    *through > floor
+                } else {
+                    false
+                }
+            });
+            let changes = self.resolve_replay_floors(retirement.floors)?;
+            if !changes.is_empty() {
+                self.commit_replay_floors(changes)?;
+            }
+            return Ok(false);
+        }
+        for plan in &mut plans {
+            if let Some(floor) = retirement.floors.remove(&plan.slot) {
+                plan.floor = floor;
+                plan.truncated = true;
+            }
+        }
+        let ordinal = if plans.iter().any(|run| !run.slices.is_empty()) {
+            replay_groups::next_ordinal(&self.connection)?
+        } else {
+            0
+        };
+        let mut replay_commit = replay_write::ReplayCommit::prepare(ordinal, &writer, &plans)?;
+        replay_commit.include_retired(self.resolve_replay_floors(retirement.floors)?);
+        let mut witness_runs: Vec<_> = replay_commit.changed_runs().collect();
         if let Some((id, ..)) = terminal
             && !witness_runs.contains(&id)
         {
             witness_runs.push(id);
         }
-        let witness = MaintenanceWitness::Runs(witness_runs);
-        let row_funding =
-            usize::try_from(self.admission_limits.resources.wal_checkpoint_bytes / WAL_FRAME_BYTES)
-                .expect("validated WAL row funding fits usize")
-                .max(1);
-        let recovered_output: HashMap<_, _> = batch
-            .iter()
-            .filter_map(|(id, _, _)| {
-                self.recovered_output_through
-                    .get(id)
-                    .map(|head| (*id, *head))
-            })
-            .collect();
-        let committed =
+        let witness = if let Some(ordinal) = replay_commit.group_ordinal() {
+            MaintenanceWitness::ReplayGroup {
+                ordinal,
+                rows: witness_runs,
+            }
+        } else {
+            MaintenanceWitness::Runs(witness_runs)
+        };
+        let cursor_updates: HashMap<_, _> = plans.iter().map(|run| (run.id, run.head)).collect();
+        let mut settlement = None;
+        let committed = if replay_commit.group_ordinal().is_none()
+            && replay_commit.changed_runs().next().is_none()
+            && terminal.is_none()
+        {
+            settlement = Some(None);
+            Ok(true)
+        } else {
             self.commit_maintenance_batch_with_admission(witness, true, |transaction| {
-                let mut cursor_updates = HashMap::new();
-                for (id, replay, _) in coalesce_batch(batch) {
-                    let _ = append_replay_with_storage(
-                        transaction,
-                        id,
-                        &replay,
-                        &mut writer,
-                        effective.durable_run_output_bytes,
-                        recovered_output.get(&id).copied(),
-                    )?;
-                    let head = read_run_head(transaction, id)?;
-                    cursor_updates.insert(id, head);
-                }
-                // This first probe must obey the same page-turn work funding as
-                // continuation: a global byte quota can cover arbitrarily many
-                // tiny historical extents. Never walk them all before admission.
-                if !prune_global_replay_with_row_funding(
-                    transaction,
-                    effective.durable_replay_bytes,
-                    row_funding,
-                )? {
-                    return Ok(false);
-                }
+                replay_commit.apply(transaction, &mut writer, &plans)?;
                 let mut terminal_metadata = None;
                 if let Some((id, actual_pid, state, metadata_owner, source_gap)) = terminal {
                     let (kind, mut state_json) = encoded_state(state)?;
@@ -7788,25 +8024,20 @@ impl StateStore {
                     }
                     terminal_metadata = Some((Arc::clone(metadata_owner), metadata_bytes));
                 }
-                // All indexed payload belongs to this transaction. Publish none of
-                // its coordinates or watermarks until the shared file is synced.
-                writer.sync()?;
-                settlement = Some((cursor_updates, terminal_metadata));
+                settlement = Some(terminal_metadata);
                 Ok(true)
-            });
-        // Release the file before adaptive rollback reduction recurses. Tail
-        // disposition belongs to the transaction result below, never Drop.
-        drop(writer);
+            })
+        };
+        // Only the original transaction can authorize discarding this tail.
         match committed {
             Ok(true) => {}
             Ok(false) => {
                 self.upgrade_audit.cancel(true);
-                truncate_replay_tail(&path, before)?;
+                writer.rollback_to(before)?;
                 return Ok(false);
             }
             Err(error) => {
                 if let Some(unresolved) = self.unresolved.as_mut() {
-                    let (updates, metadata) = settlement.unwrap_or_default();
                     unresolved.settlement = MaintenanceSettlement::Output {
                         identity: self.recovery_identity[3],
                         path: path.clone(),
@@ -7814,25 +8045,26 @@ impl StateStore {
                         heads: batch
                             .iter()
                             .filter_map(|(id, _, head)| {
-                                updates.get(id).map(|value| (*id, Arc::clone(head), *value))
+                                cursor_updates
+                                    .get(id)
+                                    .map(|value| (*id, Arc::clone(head), *value))
                             })
                             .collect(),
-                        metadata,
+                        metadata: settlement.flatten(),
                         terminal: terminal.map(|value| value.0),
+                        replay: Some(replay_commit),
                     };
-                }
-                // Unknown COMMIT/rollback leaves every possibly indexed byte
-                // intact. A proven pre-commit storage failure may discard its
-                // unindexed append tail before the actor retries.
-                if !error.requires_reconciliation() {
+                } else {
+                    // No retained transaction witness means the append was
+                    // never committed or its exact Old was proved.
                     self.upgrade_audit.cancel(true);
-                    truncate_replay_tail(&path, before)?;
+                    writer.rollback_to(before)?;
                 }
                 return Err(error);
             }
         }
-        let (cursor_updates, terminal_metadata) =
-            settlement.expect("committed staged output has a settlement");
+        replay_commit.publish(&mut self.packed)?;
+        let terminal_metadata = settlement.expect("committed staged output has a settlement");
         #[cfg(test)]
         self.test_hooks
             .append_transaction_commits
@@ -7938,161 +8170,126 @@ impl StateStore {
         Err(PersistenceError::ResourcePressure("one output metadata unit does not fit the configured WAL window; increase wal_checkpoint_bytes".to_owned()))
     }
 
-    #[allow(
-        clippy::too_many_lines,
-        reason = "one admitted prefix transaction with adaptive rollback reduction"
-    )]
     fn reclaim_output_prefix(
         &mut self,
         id: RunId,
         replay: &OutputReplay,
     ) -> Result<bool, PersistenceError> {
-        let (head, bytes): (i64, i64) = self
-            .connection
-            .query_row(
-                "SELECT durable_output_bytes, replay_bytes FROM runs WHERE id = ?1",
-                [id.to_string()],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .map_err(|error| PersistenceError::database_at(&self.connection, error))?;
-        let head = nonnegative_u64(head, "replay head")?;
-        let bytes = nonnegative_u64(bytes, "replay bytes")?;
+        let slot = self.replay_owner_slot(id)?;
+        let (head, floor, _) = self.packed.window(slot).unwrap_or((0, 0, false));
+        let bytes = head - floor;
         let fresh = replay
             .chunks
             .iter()
             .map(|chunk| chunk.end_byte.saturating_sub(chunk.start_byte.max(head)))
             .sum::<u64>();
         let gap = replay.truncated && replay.first_available_byte > head;
-        let global: i64 = self
-            .connection
-            .query_row(
-                "SELECT replay_bytes FROM temp.persistence_accounting WHERE singleton=1",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(|error| PersistenceError::database_at(&self.connection, error))?;
+        let effective = self.effective_storage_policy();
         let own_needed = if gap {
             bytes
         } else {
-            (bytes)
+            bytes
                 .saturating_add(fresh)
-                .saturating_sub(self.effective_storage_policy().durable_run_output_bytes)
+                .saturating_sub(effective.durable_run_output_bytes)
         };
-        let global_needed = nonnegative_u64(global, "global replay bytes")?
+        let global_needed = self
+            .packed
+            .index
+            .retained_bytes()
             .saturating_add(fresh)
-            .saturating_sub(self.effective_storage_policy().durable_replay_bytes);
-        let needed = own_needed.max(global_needed);
-        if needed == 0 {
-            return Ok(false);
-        }
-        let target = if own_needed > 0 {
-            Some(id.to_string())
-        } else {
-            None
-        };
-        self.reclaim_confirmed_prefix(needed, target.as_deref())
+            .saturating_sub(effective.durable_replay_bytes);
+        self.reclaim_replay_prefix(
+            own_needed.max(global_needed),
+            (own_needed > 0).then_some(slot),
+            false,
+        )
     }
 
     fn reclaim_confirmed_prefix(
         &mut self,
         needed: u64,
-        target: Option<&str>,
+        target: Option<u64>,
     ) -> Result<bool, PersistenceError> {
+        self.reclaim_replay_prefix(needed, target, false)
+    }
+
+    fn reclaim_replay_prefix(
+        &mut self,
+        needed: u64,
+        target: Option<u64>,
+        preserve_tail: bool,
+    ) -> Result<bool, PersistenceError> {
+        if needed == 0 {
+            return Ok(false);
+        }
         let mut rows = (self.admission_limits.resources.wal_checkpoint_bytes / WAL_FRAME_BYTES)
             .max(1) as usize;
         loop {
-            let candidates = {
-                // A specific Run must seek its own prefix, not walk unrelated
-                // global ordinals through an optional-filter OR. Extents are
-                // appended in logical order; clipping and compaction preserve it.
-                let sql = if target.is_some() {
-                    "SELECT ordinal, run_id, data_bytes FROM replay_chunks
-                     WHERE run_id = ?1 ORDER BY start_byte LIMIT ?2"
-                } else {
-                    "SELECT ordinal, run_id, data_bytes FROM replay_chunks
-                     WHERE EXISTS(SELECT 1 FROM runs WHERE runs.id=replay_chunks.run_id)
-                     ORDER BY ordinal LIMIT ?1"
-                };
-                let mut statement = self
-                    .connection
-                    .prepare(sql)
-                    .map_err(|error| PersistenceError::database_at(&self.connection, error))?;
-                let decode = |row: &rusqlite::Row<'_>| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, i64>(2)?,
-                    ))
-                };
-                let limit = i64::try_from(rows).expect("WAL frame count fits SQLite");
-                let selected = match target {
-                    Some(id) => statement.query_map(params![id, limit], decode),
-                    None => statement.query_map([limit], decode),
-                };
-                let mut remaining = needed;
-                selected
-                    .map_err(|error| PersistenceError::database_at(&self.connection, error))?
-                    .collect::<Result<Vec<_>, _>>()
-                    .map_err(|error| PersistenceError::database_at(&self.connection, error))?
-                    .into_iter()
-                    .scan(&mut remaining, |remaining, (ordinal, run_id, bytes)| {
-                        if **remaining == 0 {
-                            return None;
-                        }
-                        let shed = (**remaining)
-                            .min(u64::try_from(bytes).expect("validated positive extent length"));
-                        **remaining -= shed;
-                        Some((
-                            ordinal,
-                            run_id,
-                            bytes,
-                            i64::try_from(shed).expect("shed fits extent"),
-                        ))
-                    })
-                    .collect::<Vec<_>>()
-            };
-            if candidates.is_empty() {
+            let floors = self
+                .packed
+                .index
+                .select_retirement(needed, target, rows, preserve_tail);
+            let changes = self.resolve_replay_floors(floors)?;
+            if changes.is_empty() {
                 return Ok(false);
             }
-            if self.commit_maintenance_batch(
-                MaintenanceWitness::ReplayChunk(candidates[0].0),
-                |connection| {
-                    let mut retired = HashMap::new();
-                    for (ordinal, run_id, bytes, shed) in &candidates {
-                        if shed == bytes {
-                            connection
-                                .execute("DELETE FROM replay_chunks WHERE ordinal = ?1", [ordinal])
-                                .map_err(|error| {
-                                    PersistenceError::database_at(connection, error)
-                                })?;
-                        } else {
-                            connection
-                                .execute(
-                                    "UPDATE replay_chunks SET start_byte=start_byte+?2,
-                            data_offset=data_offset+?2, data_bytes=data_bytes-?2 WHERE ordinal=?1",
-                                    params![ordinal, shed],
-                                )
-                                .map_err(|error| {
-                                    PersistenceError::database_at(connection, error)
-                                })?;
-                        }
-                        *retired.entry(run_id).or_insert(0_i64) += *shed;
-                    }
-                    for (run_id, shed) in retired {
-                        shed_run_bytes(connection, run_id, shed)?;
-                    }
-                    Ok(())
-                },
-            )? {
+            if self.commit_replay_floors(changes)? {
                 return Ok(true);
             }
             if rows == 1 {
                 return Err(PersistenceError::ResourcePressure(
-                    "one replay reclamation unit exceeds the configured WAL window".to_owned(),
+                    "one replay floor exceeds its original WAL admission".to_owned(),
                 ));
             }
             rows /= 2;
         }
+    }
+
+    fn commit_replay_floors(
+        &mut self,
+        changes: Vec<ReplayFloor>,
+    ) -> Result<bool, PersistenceError> {
+        let witness = MaintenanceWitness::Runs(changes.iter().map(|change| change.id).collect());
+        match self.commit_maintenance_batch(witness, |connection| {
+            apply_replay_floors(connection, &changes)
+        }) {
+            Ok(committed) => {
+                if committed {
+                    publish_replay_floors(&mut self.packed, &changes)?;
+                }
+                Ok(committed)
+            }
+            Err(error) => {
+                if let Some(unresolved) = self.unresolved.as_mut() {
+                    unresolved.settlement = MaintenanceSettlement::ReplayFloors(changes);
+                }
+                Err(error)
+            }
+        }
+    }
+
+    fn resolve_replay_floors(
+        &self,
+        floors: HashMap<u64, u64>,
+    ) -> Result<Vec<ReplayFloor>, PersistenceError> {
+        let mut owner = self
+            .connection
+            .prepare_cached("SELECT retained_run_id FROM replay_owners WHERE owner_slot=?1")
+            .map_err(|error| PersistenceError::database_at(&self.connection, error))?;
+        floors
+            .into_iter()
+            .map(|(slot, through)| {
+                let id: String = owner
+                    .query_row([i64::try_from(slot).expect("SQLite owner slot")], |row| {
+                        row.get(0)
+                    })
+                    .map_err(|error| PersistenceError::database_at(&self.connection, error))?;
+                let id = id.parse().map_err(|_| {
+                    PersistenceError::Corrupt("invalid replay owner Run".to_owned())
+                })?;
+                Ok(ReplayFloor { id, slot, through })
+            })
+            .collect()
     }
 
     fn finish_transaction(&self) -> Result<(), PersistenceError> {
@@ -8149,97 +8346,145 @@ impl StateStore {
         &mut self,
         error: &PersistenceError,
     ) -> Result<bool, PersistenceError> {
-        if !error.is_disk_full() || !self.connection.is_autocommit() {
+        if !error.is_disk_full()
+            || !self.connection.is_autocommit()
+            || error
+                .storage_failure()
+                .and_then(|failure| failure.system_errno)
+                .is_some_and(|errno| {
+                    [rustix::io::Errno::NOSPC, rustix::io::Errno::DQUOT]
+                        .iter()
+                        .any(|kind| kind.raw_os_error() == errno)
+                })
+        {
             return Ok(false);
         }
         let capacity = self.database_capacity()?;
-        if matches!(capacity, PersistenceError::DatabaseCapacity { pages, free_pages, page_limit }
-            if pages < page_limit || free_pages > 0)
+        if matches!(capacity, PersistenceError::DatabaseCapacity { pages, page_limit, .. }
+            if pages < page_limit)
         {
-            // FULL is also a physical-storage result. Do not erase confirmed
-            // history when SQLite still has funded reusable or growth pages.
-            // Return the original proven-old FULL to the caller's physical
-            // capacity classifier instead of inventing exhausted SQLite pages.
+            // A coordinate group can require several pages. With room to grow,
+            // FULL is physical pressure and does not authorize history removal.
+            // At the page cap, even a nonempty freelist can be insufficient.
             return Ok(false);
         }
-        if self.detached_replay_due.is_some() {
-            if self.reclaim_detached_replay()? {
-                return Ok(true);
-            }
-            if self.detached_replay_due.is_some() {
-                return Err(PersistenceError::PendingPressure(
-                    "detached replay reclamation is waiting for WAL funding".to_owned(),
-                ));
-            }
+        if self.detached_replay_due.is_some() && self.reclaim_detached_replay()? {
+            return Ok(true);
         }
-        let mut rows =
+        let mut row_limit =
             usize::try_from(self.admission_limits.resources.wal_checkpoint_bytes / WAL_FRAME_BYTES)
                 .expect("validated WAL funding fits usize")
                 .max(1);
         loop {
-            let candidates = {
-                let mut query = self
-                    .connection
-                    .prepare(
-                        "SELECT ordinal, run_id, data_bytes FROM replay_chunks
-                     WHERE EXISTS(SELECT 1 FROM runs WHERE runs.id=replay_chunks.run_id)
-                     ORDER BY ordinal LIMIT ?1",
-                    )
-                    .map_err(|error| PersistenceError::database_at(&self.connection, error))?;
-                query
-                    .query_map(
-                        [i64::try_from(rows).expect("WAL row funding fits SQLite")],
-                        |row| {
-                            Ok((
-                                row.get::<_, i64>(0)?,
-                                row.get::<_, String>(1)?,
-                                row.get::<_, i64>(2)?,
-                            ))
-                        },
-                    )
-                    .map_err(|error| PersistenceError::database_at(&self.connection, error))?
-                    .collect::<Result<Vec<_>, _>>()
-                    .map_err(|error| PersistenceError::database_at(&self.connection, error))?
-            };
-            if candidates.is_empty() {
+            let DatabaseReplayReclamation {
+                originals,
+                floors,
+                payload_bytes,
+            } = self.plan_database_replay_reclamation(row_limit)?;
+            let Some((first, _)) = originals.first() else {
                 return Err(capacity);
+            };
+            if originals
+                .iter()
+                .any(|(group, _)| group.generation == self.replay_file)
+            {
+                self.publish_replay_generation()?;
             }
-            if self.commit_maintenance_batch(
-                MaintenanceWitness::ReplayChunk(candidates[0].0),
-                |connection| {
-                    let mut retired = HashMap::new();
-                    for (ordinal, id, bytes) in &candidates {
-                        connection
-                            .execute("DELETE FROM replay_chunks WHERE ordinal=?1", [ordinal])
-                            .map_err(|error| PersistenceError::database_at(connection, error))?;
-                        *retired.entry(id).or_insert(0_i64) += *bytes;
+            let floors = self.resolve_replay_floors(floors)?;
+            let witness = MaintenanceWitness::ReplayGroup {
+                ordinal: first.ordinal,
+                rows: floors.iter().map(|change| change.id).collect(),
+            };
+            match self.commit_maintenance_batch(witness, |connection| {
+                // Real group removal precedes window metadata so released pages
+                // can fund the floor write inside the same atomic transaction.
+                for (group, _) in &originals {
+                    replay_groups::replace(connection, group, None)?;
+                }
+                apply_replay_floors(connection, &floors)
+            }) {
+                Ok(true) => {
+                    publish_replay_floors(&mut self.packed, &floors)?;
+                    publish_replay_group_removals(&mut self.packed, &originals)?;
+                    self.replay_cleanup_needed = true;
+                    #[cfg(test)]
+                    self.test_hooks
+                        .database_capacity_reclaims
+                        .fetch_add(1, Ordering::AcqRel);
+                    let observed = self.database_capacity()?;
+                    let _ = crate::diagnostics::record(format_args!(
+                        "ctxmux retired {} confirmed replay groups ({payload_bytes} bytes) after {error}; {observed}",
+                        originals.len(),
+                    ));
+                    return Ok(true);
+                }
+                Ok(false) if row_limit > 1 => row_limit /= 2,
+                Ok(false) => {
+                    return Err(PersistenceError::PendingPressure(
+                        "one confirmed replay group removal exceeds its original WAL admission"
+                            .to_owned(),
+                    ));
+                }
+                Err(error) => {
+                    if let Some(unresolved) = self.unresolved.as_mut() {
+                        unresolved.settlement =
+                            MaintenanceSettlement::ReplayRetirement { floors, originals };
                     }
-                    // Metadata may itself need a page. Retire the admitted
-                    // prefix first, then update each window once, atomically.
-                    for (id, bytes) in retired {
-                        shed_run_bytes(connection, id, bytes)?;
-                    }
-                    Ok(())
-                },
-            )? {
-                #[cfg(test)]
-                self.test_hooks
-                    .database_capacity_reclaims
-                    .fetch_add(1, Ordering::AcqRel);
-                let _ = crate::diagnostics::record(format_args!(
-                    "ctxmux retired {} confirmed replay extents after {error}; {capacity}",
-                    candidates.len()
-                ));
-                return Ok(true);
+                    return Err(error);
+                }
             }
-            if rows == 1 {
-                return Err(PersistenceError::PendingPressure(
-                    "one confirmed replay reclamation unit exceeds the configured WAL window"
-                        .to_owned(),
-                ));
-            }
-            rows /= 2;
         }
+    }
+
+    fn plan_database_replay_reclamation(
+        &self,
+        row_limit: usize,
+    ) -> Result<DatabaseReplayReclamation, PersistenceError> {
+        let mut originals = Vec::new();
+        let mut floors = HashMap::<u64, u64>::new();
+        let mut cursor = 0;
+        let mut payload_bytes = 0;
+        for _ in 0..row_limit {
+            let Some(group) = replay_groups::next_group(&self.connection, cursor)? else {
+                break;
+            };
+            let bytes = group.payload_bytes()?;
+            if !originals.is_empty() && payload_bytes + bytes > MAX_TRANSACTION_PAYLOAD_BYTES as u64
+            {
+                break;
+            }
+            cursor = group.ordinal;
+            payload_bytes += bytes;
+            let positions =
+                replay_coordinates::decode(&group.coordinates, group.physical_end, |slot| {
+                    self.packed.has_reference(slot)
+                })
+                .map_err(|error| {
+                    PersistenceError::Corrupt(format!(
+                        "invalid page-reclamation group {cursor}: {error:?}"
+                    ))
+                })?;
+            let mut slots = Vec::with_capacity(positions.len());
+            for position in positions {
+                let slot = position.logical.slot;
+                slots.push(slot);
+                if let Some((_, floor, _)) = self.packed.window(slot) {
+                    let end = position.logical.start + position.logical.bytes;
+                    if end > floor {
+                        floors
+                            .entry(slot)
+                            .and_modify(|current| *current = (*current).max(end))
+                            .or_insert(end);
+                    }
+                }
+            }
+            originals.push((group, slots));
+        }
+        Ok(DatabaseReplayReclamation {
+            originals,
+            floors,
+            payload_bytes,
+        })
     }
 
     fn validate_files(&self) -> Result<(), PersistenceError> {
@@ -8341,9 +8586,11 @@ impl StateStore {
     fn normalize_replay_files(&self) -> Result<bool, PersistenceError> {
         let referenced = self
             .connection
-            .prepare("SELECT data_file, max(data_offset + data_bytes) FROM replay_chunks GROUP BY data_file")
+            .prepare("SELECT data_file, max(physical_end) FROM replay_groups GROUP BY data_file")
             .map_err(|error| PersistenceError::database_at(&self.connection, error))?
-            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)))
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })
             .map_err(|error| PersistenceError::database_at(&self.connection, error))?
             .collect::<Result<HashMap<_, _>, _>>()
             .map_err(|error| PersistenceError::database_at(&self.connection, error))?
@@ -8752,16 +8999,16 @@ impl StateStore {
 
     fn compact_replay_step(&mut self) -> Result<(), PersistenceError> {
         let result = self.observe_storage_funding(0).and_then(|funding| {
+            // A detached Run's bytes can be reclaimed when the actor is idle.
+            // Ordinary appends need not move a live file for a small Remove.
+            if !self.compaction_pending
+                && self.detached_replay_due.is_some()
+                && self.packed.has_detached_references()
+            {
+                self.force_compaction = true;
+            }
             let aggregate = self.effective_storage_policy().durable_replay_bytes;
-            let retained: i64 = self
-                .connection
-                .query_row(
-                    "SELECT replay_bytes FROM temp.persistence_accounting WHERE singleton=1",
-                    [],
-                    |row| row.get(0),
-                )
-                .map_err(|error| PersistenceError::database_at(&self.connection, error))?;
-            let retained = nonnegative_u64(retained, "confirmed replay funding")?;
+            let retained = self.packed.index.retained_bytes();
             if funding.compact && retained > aggregate {
                 if self.reclaim_confirmed_prefix(retained - aggregate, None)? {
                     // Prefix retirement is its own bounded owner turn. Sample
@@ -8821,88 +9068,18 @@ impl StateStore {
                 self.compaction_pending = false;
                 return Ok(());
             }
-            let indexed: i64 = self
-                .connection
-                .query_row(
-                    "SELECT coalesce(sum(chunk.data_bytes), 0) FROM replay_chunks AS chunk
-                     JOIN replay_owners AS owner ON owner.id=chunk.run_id
-                     WHERE chunk.data_file=?1 AND owner.retained_run_id IS NOT NULL",
-                    [&self.replay_file],
-                    |row| row.get(0),
-                )
-                .map_err(|error| PersistenceError::database_at(&self.connection, error))?;
+            let indexed = self.packed.index.retained_bytes();
             // Compaction must reclaim meaningful space. A small test/operator
             // trigger can sit below the retained window; copying that same
             // live window on every append would spend I/O without reclaiming it.
             if !self.force_compaction
-                && file_len(&old_path)?
-                    .saturating_sub(nonnegative_u64(indexed, "indexed replay bytes")?)
+                && file_len(&old_path)?.saturating_sub(indexed)
                     < self.replay_compaction_trigger_bytes() / 2
             {
                 self.compaction_pending = false;
                 return Ok(());
             }
-            self.upgrade_audit.cancel(true);
-            let new_file = format!("replay-{}.bin", Uuid::new_v4());
-            let new_path = self.replay_dir.join(&new_file);
-            let mut generation = ReplayGenerationGuard::new(new_path.clone());
-            let output = OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .mode(0o600)
-                .open(&new_path)
-                .map_err(|source| PersistenceError::io(&new_path, source))?;
-            output
-                .sync_all()
-                .map_err(|source| PersistenceError::io(&new_path, source))?;
-            sync_directory(&self.replay_dir)?;
-            let new_identity = path_identity(&new_path)?;
-            let sources: VecDeque<_> = self.compaction_sources_for(&new_file)?.into();
-            #[cfg(test)]
-            crash_replay_compaction_if_armed("before_commit");
-            let result =
-                self.commit_maintenance_batch(MaintenanceWitness::ActiveReplay, |connection| {
-                    connection
-                        .execute(
-                            "UPDATE runtime_meta SET replay_file = ?1 WHERE singleton = 1",
-                            [&new_file],
-                        )
-                        .map_err(|error| PersistenceError::database_at(connection, error))?;
-                    Ok(())
-                });
-            if let Some(unresolved) = self.unresolved.as_mut() {
-                unresolved.settlement = MaintenanceSettlement::ReplayPublication {
-                    name: new_file.clone(),
-                    identity: new_identity,
-                    sources: sources.clone(),
-                };
-            }
-            // A COMMIT error can still have published the destination name.
-            // Preserve it on every error; recovery removes it if unreferenced.
-            if (matches!(&result, Ok(true))
-                || result
-                    .as_ref()
-                    .is_err_and(PersistenceError::requires_reconciliation))
-            {
-                generation.commit();
-            }
-            if !result? {
-                return Err(PersistenceError::ResourcePressure(
-                    "active replay publication cannot fit wal_checkpoint_bytes; increase the policy".to_owned(),
-                ));
-            }
-            self.recovery_identity[3] = new_identity;
-            self.replay_file = new_file;
-            self.compaction_pending = true;
-            self.compaction_sources_pending = sources;
-            self.compaction_cursor = i64::MIN;
-            // An empty old generation has no indexed sources to migrate.
-            if self.compaction_sources_pending.is_empty() {
-                if fs::remove_file(&old_path).is_err() {
-                    self.replay_cleanup_needed = true;
-                }
-                self.compaction_pending = false;
-            }
+            self.publish_replay_generation()?;
         }
         if self.replay_cleanup_needed {
             self.replay_cleanup_needed = !self.normalize_replay_files()?;
@@ -8926,13 +9103,81 @@ impl StateStore {
         Ok(())
     }
 
+    fn publish_replay_generation(&mut self) -> Result<(), PersistenceError> {
+        let old_path = self.replay_dir.join(&self.replay_file);
+        self.upgrade_audit.cancel(true);
+        let new_file = format!("replay-{}.bin", Uuid::new_v4());
+        let new_path = self.replay_dir.join(&new_file);
+        let mut generation = ReplayGenerationGuard::new(new_path.clone());
+        let output = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&new_path)
+            .map_err(|source| PersistenceError::io(&new_path, source))?;
+        output
+            .sync_all()
+            .map_err(|source| PersistenceError::io(&new_path, source))?;
+        sync_directory(&self.replay_dir)?;
+        let new_identity = path_identity(&new_path)?;
+        let sources: VecDeque<_> = self.compaction_sources_for(&new_file)?.into();
+        #[cfg(test)]
+        crash_replay_compaction_if_armed("before_commit");
+        let result =
+            self.commit_maintenance_batch(MaintenanceWitness::ActiveReplay, |connection| {
+                connection
+                    .execute(
+                        "UPDATE runtime_meta SET replay_file = ?1 WHERE singleton = 1",
+                        [&new_file],
+                    )
+                    .map_err(|error| PersistenceError::database_at(connection, error))?;
+                Ok(())
+            });
+        if let Some(unresolved) = self.unresolved.as_mut() {
+            unresolved.settlement = MaintenanceSettlement::ReplayPublication {
+                name: new_file.clone(),
+                identity: new_identity,
+                sources: sources.clone(),
+            };
+        }
+        // A COMMIT error can still have published the destination name.
+        // Preserve it on every error; recovery removes it if unreferenced.
+        if (matches!(&result, Ok(true))
+            || result
+                .as_ref()
+                .is_err_and(PersistenceError::requires_reconciliation))
+        {
+            generation.commit();
+        }
+        if !result? {
+            return Err(PersistenceError::ResourcePressure(
+                "active replay publication cannot fit wal_checkpoint_bytes; increase the policy"
+                    .to_owned(),
+            ));
+        }
+        self.recovery_identity[3] = new_identity;
+        self.packed.physical_ends.insert(new_file.clone(), 0);
+        self.replay_file = new_file;
+        self.compaction_pending = true;
+        self.compaction_sources_pending = sources;
+        self.compaction_cursor = i64::MIN;
+        // An empty old generation has no indexed sources to migrate.
+        if self.compaction_sources_pending.is_empty() {
+            if fs::remove_file(&old_path).is_err() {
+                self.replay_cleanup_needed = true;
+            }
+            self.compaction_pending = false;
+        }
+        Ok(())
+    }
+
     fn compaction_sources(&self) -> Result<Vec<String>, PersistenceError> {
         self.compaction_sources_for(&self.replay_file)
     }
 
     fn compaction_sources_for(&self, active: &str) -> Result<Vec<String>, PersistenceError> {
         self.connection
-            .prepare("SELECT DISTINCT data_file FROM replay_chunks WHERE data_file != ?1")
+            .prepare("SELECT DISTINCT data_file FROM replay_groups WHERE data_file != ?1")
             .map_err(|error| PersistenceError::database_at(&self.connection, error))?
             .query_map([active], |row| row.get(0))
             .map_err(|error| PersistenceError::database_at(&self.connection, error))?
@@ -8951,225 +9196,145 @@ impl StateStore {
     ) -> Result<bool, PersistenceError> {
         let source_path = self.replay_dir.join(source);
         let target_path = self.replay_dir.join(&self.replay_file);
+        validate_optional_state_file(&source_path)?;
         let mut input = match File::open(&source_path) {
-            Ok(file) => std::io::BufReader::new(file),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                let referenced: bool = self
-                    .connection
-                    .query_row(
-                        "SELECT EXISTS(SELECT 1 FROM replay_chunks WHERE data_file=?1)",
-                        [source],
-                        |row| row.get(0),
-                    )
-                    .map_err(|error| PersistenceError::database_at(&self.connection, error))?;
-                if referenced {
-                    return Err(PersistenceError::io(&source_path, error));
-                }
-                // Normalization already retired this queued generation.
+            Ok(file) => BufReader::new(file),
+            Err(error)
+                if error.kind() == io::ErrorKind::NotFound
+                    && replay_groups::next_source(&self.connection, source, 0)?.is_none() =>
+            {
                 return Ok(true);
             }
             Err(error) => return Err(PersistenceError::io(&source_path, error)),
         };
-        let mut output = std::io::BufWriter::new(
-            OpenOptions::new()
-                .append(true)
-                .open(&target_path)
-                .map_err(|source| PersistenceError::io(&target_path, source))?,
-        );
-        // Row count bounds only the metadata working set. Admission uses actual
-        // cached pages, not a guessed number of rows or payload bytes.
+        let mut input_offset = 0;
+        let mut buffer = [0_u8; 8192];
         let mut row_limit =
             usize::try_from(self.admission_limits.resources.wal_checkpoint_bytes / WAL_FRAME_BYTES)
                 .expect("frame count fits usize")
                 .max(1);
-        let mut after_ordinal = self.compaction_cursor;
         let mut committed_batches = 0;
-        let mut input_offset = 0_u64;
-        let mut buffer = [0_u8; 8192];
         loop {
-            let rows = self
-                .connection
-                .prepare(
-                    "SELECT chunk.ordinal, chunk.data_offset, chunk.data_bytes,
-                        owner.id IS NOT NULL, owner.retained_run_id IS NULL
-                 FROM replay_chunks AS chunk LEFT JOIN replay_owners AS owner ON owner.id=chunk.run_id
-                 WHERE chunk.ordinal > ?1 AND chunk.data_file = ?2 ORDER BY chunk.ordinal LIMIT ?3",
-                )
-                .map_err(|error| PersistenceError::database_at(&self.connection, error))?
-                .query_map(
-                    params![
-                        after_ordinal,
-                        source,
-                        i64::try_from(row_limit).expect("row count fits SQLite")
-                    ],
-                    |row| {
-                        Ok((
-                            row.get::<_, i64>(0)?,
-                            row.get::<_, i64>(1)?,
-                            row.get::<_, i64>(2)?,
-                            row.get::<_, bool>(3)?,
-                            row.get::<_, bool>(4)?,
-                        ))
-                    },
-                )
-                .map_err(|error| PersistenceError::database_at(&self.connection, error))?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|error| PersistenceError::database_at(&self.connection, error))?;
-            if rows.is_empty() {
-                break;
-            }
-            let start = file_len(&target_path)?;
-            let mut offset = start;
+            let mut writer = ReplayFileWriter::open(&self.replay_dir, &self.replay_file)?;
+            let before = writer.next_offset;
+            let mut through = self.compaction_cursor;
             let mut moves = Vec::new();
-            for (ordinal, old_offset, bytes, bound, detached) in rows {
-                if !bound {
-                    return Err(PersistenceError::Corrupt(
-                        "compaction extent has no physical owner".to_owned(),
-                    ));
+            let staged = (|| {
+                for _ in 0..row_limit {
+                    let Some(group) =
+                        replay_groups::next_source(&self.connection, source, through)?
+                    else {
+                        break;
+                    };
+                    if !moves.is_empty()
+                        && writer.next_offset - before + group.payload_bytes()?
+                            > MAX_TRANSACTION_PAYLOAD_BYTES as u64
+                    {
+                        break;
+                    }
+                    through = group.ordinal;
+                    moves.push(replay_compact::GroupMove::copy(
+                        group,
+                        &self.packed,
+                        &source_path,
+                        &mut input,
+                        &mut input_offset,
+                        &mut writer,
+                        &mut buffer,
+                    )?);
                 }
-                if detached {
-                    moves.push((ordinal, None));
-                    continue;
-                }
-                let old_offset = nonnegative_u64(old_offset, "compaction source offset")?;
-                let bytes = nonnegative_u64(bytes, "compaction length")?;
-                if !moves.is_empty()
-                    && offset - start + bytes > MAX_TRANSACTION_PAYLOAD_BYTES as u64
-                {
-                    break;
-                }
-                if input_offset != old_offset {
-                    input
-                        .seek(SeekFrom::Start(old_offset))
-                        .map_err(|source| PersistenceError::io(&source_path, source))?;
-                }
-                let mut left = bytes;
-                while left != 0 {
-                    let count = usize::try_from(left.min(buffer.len() as u64))
-                        .expect("buffer size fits usize");
-                    input
-                        .read_exact(&mut buffer[..count])
-                        .map_err(|source| PersistenceError::io(&source_path, source))?;
-                    output
-                        .write_all(&buffer[..count])
-                        .map_err(|source| PersistenceError::io(&target_path, source))?;
-                    left -= count as u64;
-                }
-                input_offset = old_offset.checked_add(bytes).ok_or_else(|| {
-                    PersistenceError::Corrupt("compaction source range overflow".to_owned())
-                })?;
-                moves.push((
-                    ordinal,
-                    Some(i64::try_from(offset).map_err(|_| {
-                        PersistenceError::Mutation("compaction offset overflow".to_owned())
-                    })?),
-                ));
-                offset = offset.checked_add(bytes).ok_or_else(|| {
-                    PersistenceError::Mutation("compaction extent overflow".to_owned())
-                })?;
+                writer.sync()
+            })();
+            let copied_tail_start =
+                (writer.next_offset > before || staged.is_err()).then_some(before);
+            drop(writer);
+            if let Err(error) = staged {
+                truncate_replay_tail(&target_path, before)?;
+                return Err(error);
             }
-            let copied_tail_start = (offset > start).then_some(start);
-            if copied_tail_start.is_some() {
-                output
-                    .flush()
-                    .map_err(|error| PersistenceError::io(&target_path, error))?;
-                output
-                    .get_ref()
-                    .sync_data()
-                    .map_err(|error| PersistenceError::io(&target_path, error))?;
-            }
-            let target_name = self.replay_file.clone();
+            let Some(first) = moves.first() else {
+                break;
+            };
+            #[cfg(test)]
+            crash_replay_compaction_if_armed("after_copy");
             #[cfg(test)]
             let test_hooks = Arc::clone(&self.test_hooks);
-            let commit_result = self.commit_maintenance_batch(MaintenanceWitness::ReplayChunk(moves[0].0), |connection| {
-                let mut update = connection.prepare_cached(
-                    "UPDATE replay_chunks SET data_file = ?2, data_offset = ?3 WHERE ordinal = ?1 AND data_file = ?4")
-                    .map_err(|error| PersistenceError::database_at(connection, error))?;
-                let mut delete = connection.prepare_cached(
-                    "DELETE FROM replay_chunks WHERE ordinal=?1 AND data_file=?2
-                     AND EXISTS(SELECT 1 FROM replay_owners
-                                WHERE id=replay_chunks.run_id AND retained_run_id IS NULL)")
-                    .map_err(|error| PersistenceError::database_at(connection, error))?;
-                for (ordinal, offset) in &moves {
-                    let changed = if let Some(offset) = offset {
-                        update.execute(params![ordinal, &target_name, offset, source])
-                    } else {
-                        delete.execute(params![ordinal, source])
-                    }.map_err(|error| PersistenceError::database_at(connection, error))?;
-                    if changed != 1 {
-                        return Err(PersistenceError::Mutation("compaction coordinate owner changed".to_owned()));
-                    }
+            let witness = MaintenanceWitness::ReplayGroup {
+                ordinal: first.ordinal(),
+                rows: Vec::new(),
+            };
+            let committed = self.commit_maintenance_batch(witness, |connection| {
+                for moved in &moves {
+                    moved.apply(connection)?;
                 }
                 #[cfg(test)]
                 {
-                    // Controlled external write shape, after actual payload
-                    // copy/sync and coordinate staging, before any COMMIT.
-                    test_hooks.compaction_storage_attempts.fetch_add(1, Ordering::AcqRel);
-                    if test_hooks.force_compaction_storage_full.load(Ordering::Acquire) {
-                        if test_hooks.compaction_storage_full_as_database.load(Ordering::Acquire) {
+                    test_hooks
+                        .compaction_storage_attempts
+                        .fetch_add(1, Ordering::AcqRel);
+                    if test_hooks
+                        .force_compaction_storage_full
+                        .load(Ordering::Acquire)
+                    {
+                        if test_hooks
+                            .compaction_storage_full_as_database
+                            .load(Ordering::Acquire)
+                        {
                             return Err(PersistenceError::injected_disk_full());
                         }
-                        return Err(PersistenceError::io(&target_path, io::Error::new(
-                            io::ErrorKind::StorageFull, "controlled compaction write FULL",
-                        )));
+                        return Err(PersistenceError::io(
+                            &target_path,
+                            io::Error::new(
+                                io::ErrorKind::StorageFull,
+                                "controlled compaction write FULL",
+                            ),
+                        ));
                     }
                 }
                 Ok(())
             });
-            let committed = match commit_result {
-                Ok(committed) => committed,
+            match committed {
+                Ok(true) => {
+                    for moved in &moves {
+                        moved.publish(&mut self.packed)?;
+                    }
+                    self.compaction_cursor = through;
+                    #[cfg(test)]
+                    crash_replay_compaction_if_armed("after_commit");
+                    committed_batches += 1;
+                    if batches.is_some_and(|limit| committed_batches >= limit) {
+                        return Ok(false);
+                    }
+                }
+                Ok(false) => {
+                    if let Some(start) = copied_tail_start {
+                        truncate_replay_tail(&target_path, start)?;
+                    }
+                    if row_limit == 1 {
+                        return Err(PersistenceError::ResourcePressure(
+                            "one compaction group exceeds its original WAL admission".to_owned(),
+                        ));
+                    }
+                    row_limit = (row_limit / 2).max(1);
+                }
                 Err(error) => {
                     if let Some(unresolved) = self.unresolved.as_mut() {
                         unresolved.settlement = MaintenanceSettlement::ReplayMove {
-                            path: target_path.clone(),
+                            path: target_path,
                             identity: self.recovery_identity[3],
                             copied_tail_start,
-                            through: moves.last().expect("nonempty coordinate batch").0,
+                            through,
+                            moves,
                         };
-                    }
-                    // Only a proved rollback or pre-commit refusal permits
-                    // dropping this copied, unindexed tail. Unknown/New keeps
-                    // every possibly referenced byte for exact recovery.
-                    if !error.requires_reconciliation()
-                        && let Some(start) = copied_tail_start
-                    {
-                        output
-                            .get_ref()
-                            .set_len(start)
-                            .map_err(|source| PersistenceError::io(&target_path, source))?;
+                    } else if let Some(start) = copied_tail_start {
+                        truncate_replay_tail(&target_path, start)?;
                     }
                     return Err(error);
                 }
-            };
-            if !committed {
-                if let Some(start) = copied_tail_start {
-                    output
-                        .get_ref()
-                        .set_len(start)
-                        .map_err(|error| PersistenceError::io(&target_path, error))?;
-                }
-                if row_limit == 1 {
-                    return Err(PersistenceError::ResourcePressure(
-                        "one compaction extent cannot fit wal_checkpoint_bytes; increase the policy".to_owned(),
-                    ));
-                }
-                row_limit = (row_limit / 2).max(1);
-                continue;
-            }
-            after_ordinal = moves.last().expect("nonempty compaction batch").0;
-            self.compaction_cursor = after_ordinal;
-            #[cfg(test)]
-            {
-                crash_replay_compaction_if_armed("after_copy");
-                crash_replay_compaction_if_armed("after_commit");
-            }
-            committed_batches += 1;
-            if batches.is_some_and(|limit| committed_batches >= limit) {
-                return Ok(false);
             }
         }
         drop(input);
-        drop(output);
+        self.packed.physical_ends.remove(source);
         if fs::remove_file(&source_path).is_err() {
             self.replay_cleanup_needed = true;
         }
@@ -9327,31 +9492,22 @@ fn initialize_transaction_accounting(connection: &Connection) -> Result<(), Pers
         "CREATE TEMP TABLE persistence_accounting (
             singleton INTEGER PRIMARY KEY CHECK(singleton=1),
             records INTEGER NOT NULL CHECK(typeof(records)='integer' AND records>=0),
-            metadata_bytes INTEGER NOT NULL CHECK(typeof(metadata_bytes)='integer' AND metadata_bytes>=0),
-            replay_bytes INTEGER NOT NULL CHECK(typeof(replay_bytes)='integer' AND replay_bytes>=0),
-            replay_runs INTEGER NOT NULL CHECK(typeof(replay_runs)='integer' AND replay_runs>=0)
+            metadata_bytes INTEGER NOT NULL CHECK(typeof(metadata_bytes)='integer' AND metadata_bytes>=0)
          );
          INSERT INTO temp.persistence_accounting
-         SELECT 1, count(*), coalesce(sum(metadata_bytes),0),
-                coalesce(sum(replay_bytes),0), coalesce(sum(replay_bytes>0),0) FROM main.runs;
+         SELECT 1,count(*),coalesce(sum(metadata_bytes),0) FROM main.runs;
          CREATE TEMP TRIGGER persistence_account_insert AFTER INSERT ON main.runs BEGIN
             UPDATE persistence_accounting SET records=records+1,
-                metadata_bytes=metadata_bytes+NEW.metadata_bytes,
-                replay_bytes=replay_bytes+NEW.replay_bytes,
-                replay_runs=replay_runs+(NEW.replay_bytes>0) WHERE singleton=1;
+                metadata_bytes=metadata_bytes+NEW.metadata_bytes WHERE singleton=1;
          END;
          CREATE TEMP TRIGGER persistence_account_delete AFTER DELETE ON main.runs BEGIN
             UPDATE persistence_accounting SET records=records-1,
-                metadata_bytes=metadata_bytes-OLD.metadata_bytes,
-                replay_bytes=replay_bytes-OLD.replay_bytes,
-                replay_runs=replay_runs-(OLD.replay_bytes>0) WHERE singleton=1;
+                metadata_bytes=metadata_bytes-OLD.metadata_bytes WHERE singleton=1;
          END;
          CREATE TEMP TRIGGER persistence_account_update
-         AFTER UPDATE OF metadata_bytes,replay_bytes ON main.runs BEGIN
+         AFTER UPDATE OF metadata_bytes ON main.runs BEGIN
             UPDATE persistence_accounting SET
-                metadata_bytes=metadata_bytes-OLD.metadata_bytes+NEW.metadata_bytes,
-                replay_bytes=replay_bytes-OLD.replay_bytes+NEW.replay_bytes,
-                replay_runs=replay_runs-(OLD.replay_bytes>0)+(NEW.replay_bytes>0) WHERE singleton=1;
+                metadata_bytes=metadata_bytes-OLD.metadata_bytes+NEW.metadata_bytes WHERE singleton=1;
          END;"
     ).map_err(|error| PersistenceError::database_at(connection, error))?;
     if validate_creation_retirement_domain(connection)? {
@@ -9451,8 +9607,6 @@ fn create_schema(
                 source_epoch TEXT NOT NULL,
                 pid INTEGER,
                 durable_first_available_byte INTEGER NOT NULL CHECK (durable_first_available_byte >= 0),
-                durable_output_bytes INTEGER NOT NULL CHECK (durable_output_bytes >= 0),
-                replay_bytes INTEGER NOT NULL CHECK (replay_bytes >= 0),
                 replay_truncated INTEGER NOT NULL CHECK (replay_truncated IN (0, 1)),
                 metadata_bytes INTEGER NOT NULL CHECK (metadata_bytes >= 0),
                 created_at_ms INTEGER NOT NULL,
@@ -9461,21 +9615,14 @@ fn create_schema(
              );
              CREATE UNIQUE INDEX runs_creation_key ON runs(creation_key);
              CREATE TABLE replay_owners (
-                id TEXT PRIMARY KEY NOT NULL,
+                owner_slot INTEGER PRIMARY KEY CHECK (owner_slot > 0),
+                id TEXT UNIQUE NOT NULL,
                 retained_run_id TEXT REFERENCES runs(id) ON DELETE SET NULL,
                 CHECK (retained_run_id IS NULL OR retained_run_id = id)
-             ) WITHOUT ROWID;
+             );
              CREATE INDEX replay_owners_retained ON replay_owners(retained_run_id, id);
-             CREATE TABLE replay_chunks (
-                ordinal INTEGER PRIMARY KEY AUTOINCREMENT,
-                run_id TEXT NOT NULL REFERENCES replay_owners(id) ON DELETE RESTRICT,
-                start_byte INTEGER NOT NULL CHECK (start_byte >= 0),
-                end_byte INTEGER NOT NULL CHECK (end_byte > start_byte),
-                data_file TEXT NOT NULL,
-                data_offset INTEGER NOT NULL CHECK (data_offset >= 0),
-                data_bytes INTEGER NOT NULL CHECK (data_bytes > 0),
-                UNIQUE(run_id, start_byte)
-             );"
+             {}",
+             replay_groups::SCHEMA,
         ))
         .map_err(|error| PersistenceError::database_at(connection, error))?;
     connection
@@ -9537,7 +9684,7 @@ fn validate_existing_schema(connection: &Connection) -> Result<RuntimeId, Persis
         ("index".to_owned(), "runs_creation_key".to_owned()),
         ("index".to_owned(), "replay_owners_retained".to_owned()),
         ("table".to_owned(), "replay_owners".to_owned()),
-        ("table".to_owned(), "replay_chunks".to_owned()),
+        ("table".to_owned(), "replay_groups".to_owned()),
         ("table".to_owned(), "runs".to_owned()),
         ("table".to_owned(), "runtime_meta".to_owned()),
     ]);
@@ -9574,8 +9721,6 @@ fn validate_existing_schema(connection: &Connection) -> Result<RuntimeId, Persis
             "source_epoch",
             "pid",
             "durable_first_available_byte",
-            "durable_output_bytes",
-            "replay_bytes",
             "replay_truncated",
             "metadata_bytes",
             "created_at_ms",
@@ -9585,18 +9730,14 @@ fn validate_existing_schema(connection: &Connection) -> Result<RuntimeId, Persis
     )?;
     validate_table_columns(
         connection,
-        "replay_chunks",
-        &[
-            "ordinal",
-            "run_id",
-            "start_byte",
-            "end_byte",
-            "data_file",
-            "data_offset",
-            "data_bytes",
-        ],
+        "replay_groups",
+        &["ordinal", "data_file", "physical_end", "coordinates"],
     )?;
-    validate_table_columns(connection, "replay_owners", &["id", "retained_run_id"])?;
+    validate_table_columns(
+        connection,
+        "replay_owners",
+        &["owner_slot", "id", "retained_run_id"],
+    )?;
     reclaim::validate_owner_schema(connection)?;
     validate_creation_key_index(connection)?;
     validate_database_format_pragmas(connection)?;
@@ -9723,6 +9864,7 @@ fn read_data_version(connection: &Connection) -> Result<i64, PersistenceError> {
         .map_err(|error| PersistenceError::database_at(connection, error))
 }
 
+#[cfg(test)]
 fn validate_application_state_with_replay_files(
     connection: &Connection,
     replay_dir: &Path,
@@ -9737,22 +9879,34 @@ fn validate_application_state_cancellable(
     active_replay_file: &str,
     cancellation: Option<&UpgradeAuditControl>,
 ) -> Result<ValidatedReplayFiles, PersistenceError> {
+    validate_packed_state(connection, replay_dir, active_replay_file, cancellation)
+        .map(|(files, _)| files)
+}
+
+fn validate_packed_state(
+    connection: &Connection,
+    replay_dir: &Path,
+    active_replay_file: &str,
+    cancellation: Option<&UpgradeAuditControl>,
+) -> Result<(ValidatedReplayFiles, packed_replay::PackedReplay), PersistenceError> {
     let data_version = read_data_version(connection)?;
     reclaim::validate_owner_bindings(connection)?;
-    reclaim::validate_extent_owners(connection)?;
-    validate_run_records(connection, replay_dir, cancellation)?;
-    let referenced =
-        validate_replay_extents(connection, replay_dir, active_replay_file, cancellation)?;
-    Ok(ValidatedReplayFiles {
+    let replay =
+        packed_replay::recover_checked(connection, replay_dir, active_replay_file, || {
+            cancellation.map_or(Ok(()), UpgradeAuditControl::check)
+        })?;
+    validate_run_records(connection, &replay, cancellation)?;
+    let files = ValidatedReplayFiles {
         data_version,
-        referenced,
-    })
+        referenced: replay.physical_ends.clone(),
+    };
+    Ok((files, replay))
 }
 
 #[allow(clippy::too_many_lines)]
 fn validate_run_records(
     connection: &Connection,
-    replay_dir: &Path,
+    replay: &packed_replay::PackedReplay,
     cancellation: Option<&UpgradeAuditControl>,
 ) -> Result<(), PersistenceError> {
     if validate_creation_retirement_domain(connection)? {
@@ -9783,9 +9937,10 @@ fn validate_run_records(
 
     let mut statement = connection
         .prepare(
-            "SELECT id, creation_key, spec_json, lineage_json, state_kind, state_json, source_epoch, pid,
-                    durable_first_available_byte, durable_output_bytes, replay_bytes, replay_truncated,
-                    metadata_bytes FROM runs ORDER BY id",
+            "SELECT run.id, creation_key, spec_json, lineage_json, state_kind, state_json, source_epoch, pid,
+                    owner.owner_slot, metadata_bytes
+             FROM runs AS run JOIN replay_owners AS owner ON owner.retained_run_id=run.id
+             ORDER BY run.id",
         )
         .map_err(|error| PersistenceError::database_at(connection, error))?;
     let mut rows = statement
@@ -9859,32 +10014,17 @@ fn validate_run_records(
                 "interrupted Run {id} retains a PID"
             )));
         }
-        let oldest = nonnegative_u64(
+        let slot = nonnegative_u64(
             row.get(8)
                 .map_err(|error| PersistenceError::database_at(connection, error))?,
-            "oldest",
+            "replay owner slot",
         )?;
-        let head = nonnegative_u64(
-            row.get(9)
-                .map_err(|error| PersistenceError::database_at(connection, error))?,
-            "head",
-        )?;
+        let (head, _, _) = replay.window(slot).ok_or_else(|| {
+            PersistenceError::Corrupt(format!("Run {id} has no replay owner slot"))
+        })?;
         let _ = source_gap_fact(&state_json, head)?;
-        let replay_bytes = nonnegative_u64(
-            row.get(10)
-                .map_err(|error| PersistenceError::database_at(connection, error))?,
-            "replay bytes",
-        )?;
-        let truncated: i64 = row
-            .get(11)
-            .map_err(|error| PersistenceError::database_at(connection, error))?;
-        if !matches!(truncated, 0 | 1) {
-            return Err(PersistenceError::Corrupt(format!(
-                "Run {id} has invalid replay truncation flag"
-            )));
-        }
         let stored_metadata = nonnegative_u64(
-            row.get(12)
+            row.get(9)
                 .map_err(|error| PersistenceError::database_at(connection, error))?,
             "metadata bytes",
         )?;
@@ -9901,15 +10041,6 @@ fn validate_run_records(
                 "Run {id} metadata accounting does not match"
             )));
         }
-        validate_replay_window_in(
-            connection,
-            replay_dir,
-            id,
-            oldest,
-            head,
-            replay_bytes,
-            truncated != 0,
-        )?;
     }
     Ok(())
 }
@@ -9918,87 +10049,6 @@ fn validate_run_records(
 thread_local! {
     static REPLAY_GEOMETRY_VALIDATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static STORAGE_FUNDING_OBSERVATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-/// Every durable extent is produced by the single append-only writer. A
-/// repeated or cross-generation range therefore means the `SQLite` index and
-/// payload file no longer describe one store, even when each individual Run's
-/// cursor still looks contiguous. Reject that corruption before serving any
-/// recovered replay.
-fn validate_replay_extents(
-    connection: &Connection,
-    replay_dir: &Path,
-    active_replay_file: &str,
-    cancellation: Option<&UpgradeAuditControl>,
-) -> Result<HashMap<String, u64>, PersistenceError> {
-    #[cfg(test)]
-    REPLAY_GEOMETRY_VALIDATIONS.set(REPLAY_GEOMETRY_VALIDATIONS.get() + 1);
-    validate_state_file(&replay_dir.join(active_replay_file))?;
-    let mut referenced = HashMap::new();
-    let mut file_size = 0_u64;
-    let mut current_file = String::new();
-    let mut statement = connection
-        .prepare(
-            "SELECT data_file, data_offset, data_bytes
-             FROM replay_chunks ORDER BY data_file, data_offset, ordinal",
-        )
-        .map_err(|error| PersistenceError::database_at(connection, error))?;
-    let mut rows = statement
-        .query([])
-        .map_err(|error| PersistenceError::database_at(connection, error))?;
-    let mut previous_end = 0_u64;
-    let mut has_previous = false;
-    while let Some(row) = rows
-        .next()
-        .map_err(|error| PersistenceError::database_at(connection, error))?
-    {
-        if let Some(cancel) = cancellation {
-            cancel.check()?;
-        }
-        let data_file: String = row
-            .get(0)
-            .map_err(|error| PersistenceError::database_at(connection, error))?;
-        if data_file != current_file {
-            if has_previous {
-                referenced.insert(current_file.clone(), previous_end);
-            }
-            validate_replay_file_name(&data_file)?;
-            let path = replay_dir.join(&data_file);
-            validate_state_file(&path)?;
-            file_size = file_len(&path)?;
-            current_file = data_file;
-            has_previous = false;
-        }
-        let offset = nonnegative_u64(
-            row.get(1)
-                .map_err(|error| PersistenceError::database_at(connection, error))?,
-            "replay file offset",
-        )?;
-        let length = nonnegative_u64(
-            row.get(2)
-                .map_err(|error| PersistenceError::database_at(connection, error))?,
-            "replay segment length",
-        )?;
-        let end = offset.checked_add(length).ok_or_else(|| {
-            PersistenceError::Corrupt("replay extent range overflows the file offset".to_owned())
-        })?;
-        if end > file_size {
-            return Err(PersistenceError::Corrupt(
-                "replay extent exceeds its active generation file".to_owned(),
-            ));
-        }
-        if has_previous && offset < previous_end {
-            return Err(PersistenceError::Corrupt(
-                "replay extents overlap in the active generation".to_owned(),
-            ));
-        }
-        previous_end = end;
-        has_previous = true;
-    }
-    if has_previous {
-        referenced.insert(current_file, previous_end);
-    }
-    Ok(referenced)
 }
 
 fn decode_unique_creation_key(
@@ -10019,116 +10069,6 @@ fn decode_unique_creation_key(
     Ok(creation_key)
 }
 
-#[cfg(test)]
-fn validate_replay_window(
-    connection: &Connection,
-    id: RunId,
-    oldest: u64,
-    head: u64,
-    replay_bytes: u64,
-    truncated: bool,
-) -> Result<(), PersistenceError> {
-    validate_replay_window_in(
-        connection,
-        test_replay_dir(),
-        id,
-        oldest,
-        head,
-        replay_bytes,
-        truncated,
-    )
-}
-
-fn validate_replay_window_in(
-    connection: &Connection,
-    replay_dir: &Path,
-    id: RunId,
-    oldest: u64,
-    head: u64,
-    replay_bytes: u64,
-    truncated: bool,
-) -> Result<(), PersistenceError> {
-    let mut statement = connection
-        .prepare(
-            "SELECT start_byte, end_byte, data_file, data_offset, data_bytes
-             FROM replay_chunks WHERE run_id = ?1 ORDER BY start_byte",
-        )
-        .map_err(|error| PersistenceError::database_at(connection, error))?;
-    let mut rows = statement
-        .query([id.to_string()])
-        .map_err(|error| PersistenceError::database_at(connection, error))?;
-    let mut any = false;
-    let mut file_sizes = HashMap::<String, u64>::new();
-    let mut expected = oldest;
-    let mut bytes = 0_u64;
-    while let Some(row) = rows
-        .next()
-        .map_err(|error| PersistenceError::database_at(connection, error))?
-    {
-        any = true;
-        let start_byte: i64 = row
-            .get(0)
-            .map_err(|error| PersistenceError::database_at(connection, error))?;
-        let end_byte: i64 = row
-            .get(1)
-            .map_err(|error| PersistenceError::database_at(connection, error))?;
-        let data_file: String = row
-            .get(2)
-            .map_err(|error| PersistenceError::database_at(connection, error))?;
-        let data_offset: i64 = row
-            .get(3)
-            .map_err(|error| PersistenceError::database_at(connection, error))?;
-        let data_bytes: i64 = row
-            .get(4)
-            .map_err(|error| PersistenceError::database_at(connection, error))?;
-        let start_byte = nonnegative_u64(start_byte, "chunk start byte")?;
-        let end_byte = nonnegative_u64(end_byte, "chunk end byte")?;
-        let len = nonnegative_u64(data_bytes, "chunk length")?;
-        let offset = nonnegative_u64(data_offset, "chunk file offset")?;
-        validate_replay_file_name(&data_file)?;
-        let end = offset
-            .checked_add(len)
-            .ok_or_else(|| PersistenceError::Corrupt("replay extent overflows".to_owned()))?;
-        let file_bytes = match file_sizes.entry(data_file.clone()) {
-            std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                *entry.insert(file_len(&replay_dir.join(&data_file))?)
-            }
-        };
-        if end > file_bytes {
-            return Err(PersistenceError::Corrupt(format!(
-                "Run {id} replay exceeds its payload file"
-            )));
-        }
-        if start_byte != expected || end_byte <= start_byte || end_byte - start_byte != len {
-            return Err(PersistenceError::Corrupt(format!(
-                "Run {id} replay range [{start_byte}, {end_byte}) is invalid or not contiguous at {expected}"
-            )));
-        }
-        expected = end_byte;
-        bytes = bytes.saturating_add(len);
-    }
-    if !any {
-        if oldest != head || replay_bytes != 0 || (head > 0 && !truncated) {
-            return Err(PersistenceError::Corrupt(format!(
-                "Run {id} has empty replay with non-empty cursors"
-            )));
-        }
-        return Ok(());
-    }
-    if expected != head || bytes != replay_bytes {
-        return Err(PersistenceError::Corrupt(format!(
-            "Run {id} replay cursors or bytes do not match chunks"
-        )));
-    }
-    if oldest > 0 && !truncated {
-        return Err(PersistenceError::Corrupt(format!(
-            "Run {id} pruned replay is not marked truncated"
-        )));
-    }
-    Ok(())
-}
-
 fn truncate_replay_tail(path: &Path, length: u64) -> Result<(), PersistenceError> {
     OpenOptions::new()
         .write(true)
@@ -10138,6 +10078,7 @@ fn truncate_replay_tail(path: &Path, length: u64) -> Result<(), PersistenceError
         .map_err(|error| PersistenceError::io(path, error))
 }
 
+#[cfg(test)]
 fn read_replay_segment(
     replay_dir: &Path,
     file_name: &str,
@@ -10178,9 +10119,12 @@ fn load_recovered(
     connection: &Connection,
     replay_dir: &Path,
 ) -> Result<Vec<RecoveredRun>, PersistenceError> {
+    let active = read_replay_file_name(connection)?;
+    let replay = packed_replay::recover(connection, replay_dir, &active)?;
     load_recovered_bounded(
         connection,
         replay_dir,
+        &replay,
         ResourceLimits {
             hot_output_bytes: u64::MAX,
             run_output_bytes: usize::MAX,
@@ -10192,14 +10136,14 @@ fn load_recovered(
 fn load_recovered_bounded(
     connection: &Connection,
     replay_dir: &Path,
+    replay: &packed_replay::PackedReplay,
     resources: ResourceLimits,
 ) -> Result<Vec<RecoveredRun>, PersistenceError> {
     let mut statement = connection
         .prepare(
-            "SELECT id, creation_key, spec_json, lineage_json, state_json, pid, durable_first_available_byte,
-                    durable_output_bytes, replay_truncated, metadata_bytes
-             FROM runs
-             ORDER BY coalesce(terminal_at_ms, updated_at_ms) DESC, created_at_ms DESC, id DESC",
+            "SELECT run.id, creation_key, spec_json, lineage_json, state_json, pid, owner.owner_slot, metadata_bytes
+             FROM runs AS run JOIN replay_owners AS owner ON owner.retained_run_id=run.id
+             ORDER BY coalesce(terminal_at_ms, updated_at_ms) DESC, created_at_ms DESC, run.id DESC",
         )
         .map_err(|error| PersistenceError::database_at(connection, error))?;
     let mut rows = statement
@@ -10214,6 +10158,7 @@ fn load_recovered_bounded(
         let run = decode_recovered_row(
             connection,
             replay_dir,
+            replay,
             row,
             available.min(resources.run_output_bytes as u64),
         )?;
@@ -10233,6 +10178,7 @@ fn load_recovered_bounded(
 fn decode_recovered_row(
     connection: &Connection,
     replay_dir: &Path,
+    replay: &packed_replay::PackedReplay,
     row: &rusqlite::Row<'_>,
     cache_bytes: u64,
 ) -> Result<RecoveredRun, PersistenceError> {
@@ -10272,25 +10218,23 @@ fn decode_recovered_row(
         .map(u32::try_from)
         .transpose()
         .map_err(|_| PersistenceError::Corrupt("invalid recovered PID".to_owned()))?;
-    let first_available_byte = nonnegative_u64(
+    let slot = nonnegative_u64(
         row.get(6)
             .map_err(|error| PersistenceError::database_at(connection, error))?,
-        "recovered oldest",
+        "replay owner slot",
     )?;
-    let latest_output_bytes = nonnegative_u64(
-        row.get(7)
-            .map_err(|error| PersistenceError::database_at(connection, error))?,
-        "recovered head",
-    )?;
-    let truncated = row
-        .get::<_, i64>(8)
-        .map_err(|error| PersistenceError::database_at(connection, error))?
-        != 0;
+    let (latest_output_bytes, first_available_byte, truncated) =
+        replay.window(slot).ok_or_else(|| {
+            PersistenceError::Corrupt(format!("Run {id} has no recovered replay owner"))
+        })?;
     let metadata_bytes = nonnegative_u64(
-        row.get(9)
+        row.get(7)
             .map_err(|error| PersistenceError::database_at(connection, error))?,
         "recovered metadata bytes",
     )?;
+    let cached_from = latest_output_bytes
+        .saturating_sub(cache_bytes)
+        .max(first_available_byte);
     let source_gap_after_byte = source_gap_fact(
         &row.get::<_, String>(4)
             .map_err(|error| PersistenceError::database_at(connection, error))?,
@@ -10319,18 +10263,8 @@ fn decode_recovered_row(
             native_service: None,
         },
         replay: OutputReplay {
-            chunks: load_replay_chunks_range(
-                connection,
-                replay_dir,
-                &id_text,
-                latest_output_bytes
-                    .saturating_sub(cache_bytes)
-                    .max(first_available_byte),
-                latest_output_bytes,
-            )?,
-            first_available_byte: latest_output_bytes
-                .saturating_sub(cache_bytes)
-                .max(first_available_byte),
+            chunks: replay.read_chunks(replay_dir, slot, cached_from, latest_output_bytes)?,
+            first_available_byte: cached_from,
             latest_output_bytes,
             truncated,
         },
@@ -10362,49 +10296,8 @@ fn source_gap_fact(state_json: &str, head: u64) -> Result<Option<u64>, Persisten
 // 64 KiB leaves room for worst-case JSON byte-array inflation under the 1 MiB frame.
 const REPLAY_PAGE_BYTES: u64 = 64 * 1024;
 
-fn load_replay_page(
-    connection: &Connection,
-    replay_dir: &Path,
-    id: RunId,
-    after: u64,
-    through: u64,
-) -> Result<OutputReplay, PersistenceError> {
-    let (oldest, head, truncated, state_json): (i64, i64, bool, String) = connection.query_row(
-        "SELECT durable_first_available_byte, durable_output_bytes, replay_truncated, state_json FROM runs WHERE id = ?1",
-        [id.to_string()], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))
-        .map_err(|error| PersistenceError::database_at(connection, error))?;
-    let oldest = nonnegative_u64(oldest, "replay floor")?;
-    let head = nonnegative_u64(head, "replay head")?;
-    let from = after.max(oldest);
-    let to = through
-        .min(head)
-        .min(from.saturating_add(REPLAY_PAGE_BYTES));
-    Ok(OutputReplay {
-        chunks: load_replay_chunks_range(connection, replay_dir, &id.to_string(), from, to)?,
-        first_available_byte: oldest,
-        latest_output_bytes: head,
-        truncated: after < oldest
-            || source_gap_fact(&state_json, head)?.is_some_and(|cursor| after <= cursor)
-            || (truncated && oldest == 0),
-    })
-}
-
-// The first overlapping extent may begin before `from`. Seek to its predecessor
-// through the existing Run/start index, then scan only the requested range.
-// `end_byte > from` alone is a residual filter and walks the entire old prefix.
-const REPLAY_RANGE_SQL: &str = "SELECT start_byte, end_byte, data_file, data_offset
-    FROM replay_chunks
-    WHERE run_id = ?1
-      AND start_byte >= COALESCE((
-        SELECT start_byte FROM replay_chunks
-        WHERE run_id = ?1 AND start_byte <= ?2
-        ORDER BY start_byte DESC LIMIT 1
-      ), ?2)
-      AND end_byte > ?2 AND start_byte < ?3
-    ORDER BY start_byte";
-
 /// Reads raw slices named by a committed index. Reuse one descriptor while
-/// consecutive extents share a generation, regardless of the index format.
+/// consecutive extents share a generation.
 struct ReplayRangeReader<'a> {
     directory: &'a Path,
     opened: Option<(String, BufReader<File>, u64)>,
@@ -10473,59 +10366,6 @@ impl<'a> ReplayRangeReader<'a> {
         }
         Ok(())
     }
-}
-
-fn load_replay_chunks_range(
-    connection: &Connection,
-    replay_dir: &Path,
-    id: &str,
-    from: u64,
-    to: u64,
-) -> Result<Vec<OutputChunk>, PersistenceError> {
-    if from >= to {
-        return Ok(Vec::new());
-    }
-    let mut statement = connection
-        .prepare(REPLAY_RANGE_SQL)
-        .map_err(|error| PersistenceError::database_at(connection, error))?;
-    let mut rows = statement
-        .query(params![
-            id,
-            i64::try_from(from).map_err(|_| PersistenceError::ResourcePressure(
-                "replay cursor exceeds SQLite range".to_owned()
-            ))?,
-            i64::try_from(to).map_err(|_| PersistenceError::ResourcePressure(
-                "replay cursor exceeds SQLite range".to_owned()
-            ))?
-        ])
-        .map_err(|error| PersistenceError::database_at(connection, error))?;
-    let mut reader = ReplayRangeReader::new(replay_dir);
-    while let Some(row) = rows
-        .next()
-        .map_err(|error| PersistenceError::database_at(connection, error))?
-    {
-        let start = nonnegative_u64(
-            row.get(0)
-                .map_err(|error| PersistenceError::database_at(connection, error))?,
-            "replay start",
-        )?;
-        let end = nonnegative_u64(
-            row.get(1)
-                .map_err(|error| PersistenceError::database_at(connection, error))?,
-            "replay end",
-        )?;
-        let name: String = row
-            .get(2)
-            .map_err(|error| PersistenceError::database_at(connection, error))?;
-        let offset = nonnegative_u64(
-            row.get(3)
-                .map_err(|error| PersistenceError::database_at(connection, error))?,
-            "replay offset",
-        )?;
-        let first = start.max(from);
-        reader.append(&name, offset + first - start, first, end.min(to))?;
-    }
-    Ok(reader.chunks)
 }
 
 fn validate_persistent_start(info: &RunInfo) -> Result<&RunSpec, PersistenceError> {
@@ -10606,193 +10446,6 @@ fn coalesce_batch(
         }
     }
     merged
-}
-
-/// Drop everything below `new_floor` and report the surviving byte count.
-///
-/// The durable log is a single contiguous
-/// `[durable_first_available_byte, durable_output_bytes)` range, and
-/// `validate_replay_window` re-walks it on every open with no fallback for
-/// `Corrupt` — an interior hole is not a degraded read, it is a daemon that
-/// will not start. So when a gap the producer proves unrecoverable moves the
-/// floor, the prefix the gap made unreachable goes with it, exactly as every
-/// other retention path here does.
-///
-/// The count is re-read from the table rather than adjusted arithmetically, so
-/// it cannot drift from what was actually deleted.
-fn reset_window_to(
-    transaction: &Connection,
-    id_text: &str,
-    new_floor: i64,
-) -> Result<i64, PersistenceError> {
-    transaction
-        .execute(
-            "DELETE FROM replay_chunks WHERE run_id = ?1 AND start_byte < ?2",
-            params![id_text, new_floor],
-        )
-        .map_err(|error| PersistenceError::database_at(transaction, error))?;
-    transaction
-        .query_row(
-            "SELECT coalesce(sum(data_bytes), 0) FROM replay_chunks WHERE run_id = ?1",
-            [id_text],
-            |row| row.get(0),
-        )
-        .map_err(|error| PersistenceError::database_at(transaction, error))
-}
-
-/// Whether `[start_byte, end_byte)` is already stored with exactly these bytes.
-///
-/// A row now spans many appends, so a re-sent range is normally a SLICE of one
-/// rather than a row keyed at its own start byte: the lookup finds the row that
-/// CONTAINS the range and compares the overlapping bytes. Looking up by exact
-/// `start_byte` instead finds nothing for any interior range, which reports
-/// honest durable bytes as lost and latches persistence off daemon-wide.
-///
-fn stored_range_matches_in(
-    transaction: &Connection,
-    replay_dir: &Path,
-    id_text: &str,
-    start_byte: i64,
-    end_byte: i64,
-    expected: &[u8],
-) -> Result<bool, PersistenceError> {
-    let mut statement = transaction
-        .prepare_cached(REPLAY_RANGE_SQL)
-        .map_err(|error| PersistenceError::database_at(transaction, error))?;
-    let mut rows = statement
-        .query(params![id_text, start_byte, end_byte])
-        .map_err(|error| PersistenceError::database_at(transaction, error))?;
-    let mut cursor = start_byte;
-    while cursor < end_byte {
-        let Some(row) = rows
-            .next()
-            .map_err(|error| PersistenceError::database_at(transaction, error))?
-        else {
-            return Ok(false);
-        };
-        let row_start: i64 = row
-            .get(0)
-            .map_err(|error| PersistenceError::database_at(transaction, error))?;
-        let row_end: i64 = row
-            .get(1)
-            .map_err(|error| PersistenceError::database_at(transaction, error))?;
-        let file: String = row
-            .get(2)
-            .map_err(|error| PersistenceError::database_at(transaction, error))?;
-        let offset: i64 = row
-            .get(3)
-            .map_err(|error| PersistenceError::database_at(transaction, error))?;
-        if row_start > cursor || row_end <= cursor {
-            return Ok(false);
-        }
-        let through = row_end.min(end_byte);
-        let data = read_replay_segment(
-            replay_dir,
-            &file,
-            nonnegative_u64(offset + cursor - row_start, "replay offset")?,
-            nonnegative_u64(through - cursor, "replay length")?,
-        )?;
-        let from = usize::try_from(cursor - start_byte).unwrap_or(usize::MAX);
-        let to = usize::try_from(through - start_byte).unwrap_or(usize::MAX);
-        if expected.get(from..to) != Some(data.as_slice()) {
-            return Ok(false);
-        }
-        cursor = through;
-    }
-    Ok(true)
-}
-
-/// A Run's durable replay cursors plus the row currently being packed.
-///
-/// The window cursors and the pending row have to move together: buffering a
-/// chunk advances `durable_head` before the bytes are a row, so anything that
-/// reads the table mid-loop must flush first. Keeping them in one value is what
-/// makes that coupling visible rather than a rule to remember.
-struct ReplayCursors<'writer> {
-    durable_oldest: i64,
-    durable_head: i64,
-    replay_bytes: i64,
-    pending: Vec<u8>,
-    pending_start: i64,
-    writer: &'writer mut ReplayFileWriter,
-}
-
-fn flush_pending_row_for_cursors(
-    transaction: &Connection,
-    id_text: &str,
-    cursors: &mut ReplayCursors<'_>,
-) -> Result<(), PersistenceError> {
-    if cursors.pending.is_empty() {
-        return Ok(());
-    }
-    let len = i64::try_from(cursors.pending.len())
-        .map_err(|_| PersistenceError::Mutation("coalesced row is too large".to_owned()))?;
-    let end_byte = cursors.pending_start.checked_add(len).ok_or_else(|| {
-        PersistenceError::Mutation("coalesced row end byte exceeds SQLite".to_owned())
-    })?;
-    let offset = cursors.writer.append(&cursors.pending)?;
-    let offset = i64::try_from(offset).unwrap_or(i64::MAX);
-    // Only the global tail can extend: preserving its ordinal must not move
-    // new bytes ahead of another Run's more recently inserted extent. File
-    // adjacency alone is insufficient after compaction moves older ordinals.
-    let latest: Option<(i64, String, i64, String, i64, i64)> = transaction
-        .prepare_cached(
-            "SELECT ordinal, run_id, end_byte, data_file, data_offset, data_bytes
-             FROM replay_chunks ORDER BY ordinal DESC LIMIT 1",
-        )
-        .and_then(|mut statement| {
-            statement
-                .query_row([], |row| {
-                    Ok((
-                        row.get(0)?,
-                        row.get(1)?,
-                        row.get(2)?,
-                        row.get(3)?,
-                        row.get(4)?,
-                        row.get(5)?,
-                    ))
-                })
-                .optional()
-        })
-        .map_err(|error| PersistenceError::database_at(transaction, error))?;
-    if let Some((ordinal, run_id, previous_end, file, previous_offset, bytes)) = latest
-        && run_id == id_text
-        && previous_end == cursors.pending_start
-        && file == cursors.writer.file_name
-        && previous_offset.checked_add(bytes) == Some(offset)
-        && bytes.checked_add(len).is_some_and(|total| {
-            total <= i64::try_from(COALESCE_ROW_BYTES).expect("packing target fits SQLite")
-        })
-    {
-        transaction
-            .prepare_cached(
-                "UPDATE replay_chunks SET end_byte = ?2, data_bytes = data_bytes + ?3
-                 WHERE ordinal = ?1",
-            )
-            .and_then(|mut statement| statement.execute(params![ordinal, end_byte, len]))
-            .map_err(|error| PersistenceError::database_at(transaction, error))?;
-        cursors.pending.clear();
-        return Ok(());
-    }
-    transaction
-        .prepare_cached(
-            "INSERT INTO replay_chunks(run_id, start_byte, end_byte, data_file,
-             data_offset, data_bytes)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        )
-        .and_then(|mut statement| {
-            statement.execute(params![
-                id_text,
-                cursors.pending_start,
-                end_byte,
-                &cursors.writer.file_name,
-                offset,
-                len,
-            ])
-        })
-        .map_err(|error| PersistenceError::database_at(transaction, error))?;
-    cursors.pending.clear();
-    Ok(())
 }
 
 /// Append-only payload owner for one persistence transaction.
@@ -10918,585 +10571,15 @@ impl ReplayFileWriter {
         Ok(())
     }
 
+    fn rollback_to(&self, offset: u64) -> Result<(), PersistenceError> {
+        self.file
+            .set_len(offset)
+            .map_err(|error| PersistenceError::io(self.path(), error))
+    }
+
     fn path(&self) -> PathBuf {
         self.dir.join(&self.file_name)
     }
-}
-
-#[derive(Clone, Copy)]
-enum ReplayPlacement {
-    Overlap { prefix_bytes: usize },
-    Verify,
-    Append,
-    AdvanceFloor,
-}
-
-fn place_replay_chunk(
-    id: RunId,
-    replay: &OutputReplay,
-    chunk: &OutputChunk,
-    floor: i64,
-    head: i64,
-) -> Result<(i64, i64, ReplayPlacement), PersistenceError> {
-    let data_len = u64::try_from(chunk.data.len())
-        .map_err(|_| PersistenceError::Mutation("output chunk is too large".to_owned()))?;
-    if chunk.end_byte <= chunk.start_byte || chunk.end_byte - chunk.start_byte != data_len {
-        return Err(PersistenceError::Mutation(format!(
-            "Run {id} replay range [{}, {}) does not match its bytes",
-            chunk.start_byte, chunk.end_byte
-        )));
-    }
-    let start = i64::try_from(chunk.start_byte)
-        .map_err(|_| PersistenceError::Mutation("output start byte exceeds SQLite".to_owned()))?;
-    let end = i64::try_from(chunk.end_byte)
-        .map_err(|_| PersistenceError::Mutation("output end byte exceeds SQLite".to_owned()))?;
-    let placement = if start < head && end > head {
-        ReplayPlacement::Overlap {
-            prefix_bytes: usize::try_from(head - start).map_err(|_| {
-                PersistenceError::Mutation("overlap length exceeds memory".to_owned())
-            })?,
-        }
-    } else if end <= head {
-        if start < floor {
-            return Err(PersistenceError::Mutation(format!(
-                "Run {id} cannot verify evicted replay range [{}, {})",
-                chunk.start_byte, chunk.end_byte
-            )));
-        }
-        ReplayPlacement::Verify
-    } else if start == head {
-        ReplayPlacement::Append
-    } else if replay.truncated && chunk.start_byte == replay.first_available_byte {
-        // The producer proves that its missing prefix was retired.
-        ReplayPlacement::AdvanceFloor
-    } else {
-        return Err(PersistenceError::Mutation(format!(
-            "Run {id} durable replay gap: got {start}, expected {head}"
-        )));
-    };
-    Ok((start, end, placement))
-}
-
-/// Commit one chunk against the durable window: verify it, jump the floor for
-/// a proven-unrecoverable gap, or buffer it into the row being packed.
-fn apply_replay_chunk(
-    transaction: &Connection,
-    id: RunId,
-    id_text: &str,
-    replay: &OutputReplay,
-    chunk: &OutputChunk,
-    cursors: &mut ReplayCursors<'_>,
-) -> Result<(), PersistenceError> {
-    let (start_byte, end_byte, placement) = place_replay_chunk(
-        id,
-        replay,
-        chunk,
-        cursors.durable_oldest,
-        cursors.durable_head,
-    )?;
-    // Reconcile the already committed prefix before advancing its fresh suffix.
-    if let ReplayPlacement::Overlap { prefix_bytes } = placement {
-        apply_replay_chunk(
-            transaction,
-            id,
-            id_text,
-            replay,
-            &OutputChunk {
-                start_byte: chunk.start_byte,
-                end_byte: nonnegative_u64(cursors.durable_head, "overlap replay head")?,
-                data: chunk.data[..prefix_bytes].to_vec(),
-            },
-            cursors,
-        )?;
-        return apply_replay_chunk(
-            transaction,
-            id,
-            id_text,
-            replay,
-            &OutputChunk {
-                start_byte: chunk.start_byte + prefix_bytes as u64,
-                end_byte: chunk.end_byte,
-                data: chunk.data[prefix_bytes..].to_vec(),
-            },
-            cursors,
-        );
-    }
-    if matches!(placement, ReplayPlacement::Verify) {
-        // This range is already durable, so it is compared against storage
-        // rather than written. Any buffered bytes must land first: they are
-        // durable by `durable_head` but not yet a row, and the lookup would
-        // otherwise miss them and report honest bytes as lost.
-        flush_pending_row_for_cursors(transaction, id_text, cursors)?;
-        if !stored_range_matches_in(
-            transaction,
-            cursors.writer.dir.as_path(),
-            id_text,
-            start_byte,
-            end_byte,
-            &chunk.data,
-        )? {
-            return Err(PersistenceError::Mutation(format!(
-                "Run {id} replay range [{}, {}) is missing or changed bytes",
-                chunk.start_byte, chunk.end_byte
-            )));
-        }
-        return Ok(());
-    }
-
-    if matches!(placement, ReplayPlacement::AdvanceFloor) {
-        // Buffered bytes must become rows before that call: they are below the
-        // new floor's predecessor and belong either in the prefix being dropped
-        // or in the surviving sum, and the re-`SELECT` only sees rows.
-        flush_pending_row_for_cursors(transaction, id_text, cursors)?;
-        cursors.replay_bytes = reset_window_to(transaction, id_text, start_byte)?;
-        cursors.durable_oldest = start_byte;
-        cursors.durable_head = start_byte;
-    }
-    if cursors.durable_head == 0 {
-        cursors.durable_oldest = start_byte;
-    }
-
-    // Buffer instead of inserting. Every byte that reaches here is the immediate
-    // successor of the previous one (`start_byte == durable_head` is the only
-    // surviving path), so the buffer is always one contiguous range starting at
-    // `pending_start` -- exactly the shape of one row.
-    if cursors.pending.is_empty() {
-        cursors.pending_start = start_byte;
-    }
-    cursors.pending.extend_from_slice(&chunk.data);
-    if cursors.pending.len() >= COALESCE_ROW_BYTES {
-        flush_pending_row_for_cursors(transaction, id_text, cursors)?;
-    }
-    cursors.durable_head = end_byte;
-    cursors.replay_bytes = cursors.replay_bytes.saturating_add(
-        i64::try_from(chunk.data.len())
-            .map_err(|_| PersistenceError::Mutation("output chunk is too large".to_owned()))?,
-    );
-    Ok(())
-}
-
-#[cfg(test)]
-fn append_replay(
-    transaction: &Connection,
-    id: RunId,
-    replay: &OutputReplay,
-) -> Result<bool, PersistenceError> {
-    let replay_file: String = transaction
-        .query_row(
-            "SELECT replay_file FROM runtime_meta WHERE singleton = 1",
-            [],
-            |row| row.get(0),
-        )
-        .map_err(|error| PersistenceError::database_at(transaction, error))?;
-    append_replay_external(transaction, id, replay, test_replay_dir(), &replay_file)
-}
-
-#[cfg(test)]
-fn append_replay_external(
-    transaction: &Connection,
-    id: RunId,
-    replay: &OutputReplay,
-    replay_dir: &Path,
-    replay_file: &str,
-) -> Result<bool, PersistenceError> {
-    let path = replay_dir.join(replay_file);
-    OpenOptions::new()
-        .create(true)
-        .append(true)
-        .mode(0o600)
-        .open(&path)
-        .map_err(|source| PersistenceError::io(&path, source))?;
-    let mut writer = ReplayFileWriter::open(replay_dir, replay_file)?;
-    let evicted = append_replay_with_storage(
-        transaction,
-        id,
-        replay,
-        &mut writer,
-        PER_RUN_REPLAY_BYTES,
-        None,
-    )?;
-    writer.sync()?;
-    Ok(evicted)
-}
-
-fn append_replay_with_storage(
-    transaction: &Connection,
-    id: RunId,
-    replay: &OutputReplay,
-    writer: &mut ReplayFileWriter,
-    replay_limit: u64,
-    reviewed_recovery_through: Option<u64>,
-) -> Result<bool, PersistenceError> {
-    let id_text = id.to_string();
-    let (durable_oldest, durable_head, replay_bytes, state_kind): (
-        i64,
-        i64,
-        i64,
-        String,
-    ) = transaction
-        .prepare_cached(
-            "SELECT durable_first_available_byte, durable_output_bytes, replay_bytes, state_kind
-             FROM runs WHERE id = ?1",
-        )
-        .and_then(|mut statement| {
-            statement.query_row([&id_text], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-            })
-        })
-        .map_err(|error| PersistenceError::database_at(transaction, error))?;
-    let durable_head_unsigned = nonnegative_u64(durable_head, "durable head")?;
-    if state_kind != "running"
-        && replay.chunks.iter().any(|chunk| {
-            chunk.end_byte > durable_head_unsigned.max(reviewed_recovery_through.unwrap_or(0))
-        })
-    {
-        return Err(PersistenceError::Mutation(format!(
-            "cannot advance replay for terminal Run {id}"
-        )));
-    }
-    // `durable_head` advances as bytes are buffered, so between a buffered byte
-    // and its flush the table is BEHIND the cursors. Every branch inside
-    // `apply_replay_chunk` that reads the table flushes first, and the loop's
-    // exit below flushes unconditionally.
-    let mut cursors = ReplayCursors {
-        durable_oldest,
-        durable_head,
-        replay_bytes,
-        pending: Vec::new(),
-        pending_start: 0,
-        writer,
-    };
-    for chunk in &replay.chunks {
-        apply_replay_chunk(transaction, id, &id_text, replay, chunk, &mut cursors)?;
-    }
-    // Every reader below -- the pruner's index walk, and `validate_replay_window`
-    // on the next open -- sees rows, not the buffer, so it must land first.
-    flush_pending_row_for_cursors(transaction, &id_text, &mut cursors)?;
-    let ReplayCursors {
-        mut durable_oldest,
-        durable_head,
-        mut replay_bytes,
-        pending: _,
-        pending_start: _,
-        writer: _,
-    } = cursors;
-    let evicted = prune_run_replay_to(
-        transaction,
-        id,
-        &id_text,
-        &mut durable_oldest,
-        &mut replay_bytes,
-        replay_limit,
-    )?;
-    let truncated = replay.truncated || durable_oldest > 0;
-    transaction
-        .prepare_cached(
-            "UPDATE runs SET durable_first_available_byte = ?2, durable_output_bytes = ?3,
-             replay_bytes = ?4, replay_truncated = ?5, updated_at_ms = ?6 WHERE id = ?1",
-        )
-        .and_then(|mut statement| {
-            statement.execute(params![
-                &id_text,
-                durable_oldest,
-                durable_head,
-                replay_bytes,
-                i64::from(truncated),
-                now_millis(),
-            ])
-        })
-        .map_err(|error| PersistenceError::database_at(transaction, error))?;
-    Ok(evicted)
-}
-
-/// Evict the oldest chunks until the Run is back inside `replay_limit`.
-///
-/// One range `DELETE` rather than a row at a time. The old shape ran three
-/// statements per evicted chunk — find the oldest, delete it, then re-`SELECT
-/// min(start_byte)` to recompute a floor the loop already knew — so shedding
-/// the ~128 chunks a 1 MiB transaction admits cost ~384 statements against
-/// ~128 inserts. Measured on the farm host, batching the eviction is worth
-/// 1.79x of the SQL layer's CPU on its own.
-///
-/// Clip the exact contiguous prefix using indexed coordinates. Payload is
-/// never loaded, and a large extent does not discard its funded suffix.
-fn prune_run_replay_to(
-    transaction: &Connection,
-    id: RunId,
-    id_text: &str,
-    durable_oldest: &mut i64,
-    replay_bytes: &mut i64,
-    replay_limit: u64,
-) -> Result<bool, PersistenceError> {
-    if u64::try_from(*replay_bytes).unwrap_or(u64::MAX) <= replay_limit {
-        return Ok(false);
-    }
-    let shed = replay_bytes.saturating_sub(i64::try_from(replay_limit).unwrap_or(i64::MAX));
-    let surviving_front = durable_oldest
-        .checked_add(shed)
-        .ok_or_else(|| PersistenceError::Corrupt(format!("Run {id} replay floor overflows")))?;
-    // Retained coordinates are contiguous. Clip a crossing extent before
-    // deleting complete prefix extents; payload stays in the synced file.
-    // Chunk boundaries must not discard bytes the configured window funds.
-    transaction
-        .execute(
-            "UPDATE replay_chunks SET data_offset = data_offset + ?2 - start_byte,
-         data_bytes = end_byte - ?2, start_byte = ?2
-         WHERE run_id = ?1 AND start_byte < ?2 AND end_byte > ?2",
-            params![id_text, surviving_front],
-        )
-        .map_err(|error| PersistenceError::database_at(transaction, error))?;
-    transaction
-        .execute(
-            "DELETE FROM replay_chunks
-             WHERE run_id = ?1 AND start_byte < ?2 AND end_byte <= ?2",
-            params![id_text, surviving_front],
-        )
-        .map_err(|error| PersistenceError::database_at(transaction, error))?;
-    *replay_bytes -= shed;
-    *durable_oldest = surviving_front;
-    Ok(true)
-}
-
-/// Shed bytes across Runs until the daemon-wide replay total fits.
-///
-/// Eviction is by row in ordinal order — oldest bytes daemon-wide first — and a
-/// Run's LAST row is never dropped, so no Run is emptied to serve another's
-/// pressure.
-///
-/// Coalescing made that "never drop the last row" rule load-bearing in a way it
-/// was not before. A Run used to hold hundreds of small rows, so there was
-/// almost always one to drop; now a Run commonly holds a single 64 KiB row, and
-/// if every Run holds one, no candidate exists at all and the ceiling cannot be
-/// enforced. So the last row is not skipped, it is TRIMMED: its front is cut
-/// back in place, which sheds exactly the bytes needed and keeps the Run's
-/// window contiguous. A row is only ever shortened from the front, never
-/// emptied, which is what preserves the invariant the skip was there to protect.
-const GLOBAL_REPLAY_CANDIDATE_SQL: &str = "SELECT chunk.ordinal, chunk.run_id, chunk.start_byte, chunk.data_bytes
-                 FROM replay_chunks AS chunk
-                 WHERE chunk.ordinal > ?1
-                   AND EXISTS(SELECT 1 FROM runs WHERE id = chunk.run_id)
-                   AND EXISTS(SELECT 1 FROM replay_chunks AS retained
-                        WHERE retained.run_id = chunk.run_id AND retained.start_byte > chunk.start_byte)
-                 ORDER BY chunk.ordinal LIMIT 1";
-
-#[cfg(test)]
-fn prune_global_replay_to(
-    transaction: &Connection,
-    replay_limit: u64,
-) -> Result<bool, PersistenceError> {
-    let total: i64 = transaction
-        .query_row(
-            "SELECT replay_bytes FROM temp.persistence_accounting WHERE singleton=1",
-            [],
-            |row| row.get(0),
-        )
-        .map_err(|error| PersistenceError::database_at(transaction, error))?;
-    prune_global_replay_with_row_funding(transaction, replay_limit, usize::MAX)?;
-    Ok(nonnegative_u64(total, "global replay bytes")? > replay_limit)
-}
-
-/// Return whether the exact global quota was reached within this transaction's
-/// already configured page funding; false requires rollback of its fresh output.
-fn prune_global_replay_with_row_funding(
-    transaction: &Connection,
-    replay_limit: u64,
-    mut rows: usize,
-) -> Result<bool, PersistenceError> {
-    // This apply only retires extents. A skipped singleton cannot acquire a
-    // successor, so its ordinal never needs revisiting in this transaction.
-    // The cursor is discarded with the apply, including every rollback.
-    let mut after_ordinal = i64::MIN;
-    loop {
-        let total: i64 = transaction
-            .prepare_cached(
-                "SELECT replay_bytes FROM temp.persistence_accounting WHERE singleton=1",
-            )
-            .and_then(|mut statement| statement.query_row([], |row| row.get(0)))
-            .map_err(|error| PersistenceError::database_at(transaction, error))?;
-        if nonnegative_u64(total, "global replay bytes")? <= replay_limit {
-            return Ok(true);
-        }
-        if rows == 0 {
-            return Ok(false);
-        }
-        rows -= 1;
-        let candidate: Option<(i64, String, i64, i64)> = transaction
-            .prepare_cached(GLOBAL_REPLAY_CANDIDATE_SQL)
-            .and_then(|mut statement| {
-                statement.query_row([after_ordinal], |row| {
-                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-                })
-            })
-            .optional()
-            .map_err(|error| PersistenceError::database_at(transaction, error))?;
-        let Some((ordinal, run_id, _start_byte, bytes)) = candidate else {
-            // Every Run is down to one row. Trim the globally-oldest row's
-            // front in place instead of dropping it: the ceiling still has to
-            // be met, and shortening a row sheds bytes without emptying a Run.
-            return trim_oldest_row(transaction, replay_limit, rows);
-        };
-        after_ordinal = ordinal;
-        let needed = total - i64::try_from(replay_limit).unwrap_or(i64::MAX);
-        let shed = bytes.min(needed);
-        if shed == bytes {
-            transaction
-                .execute("DELETE FROM replay_chunks WHERE ordinal = ?1", [ordinal])
-                .map_err(|error| PersistenceError::database_at(transaction, error))?;
-        } else {
-            transaction
-                .execute(
-                    "UPDATE replay_chunks SET start_byte=start_byte+?2,
-                data_offset=data_offset+?2, data_bytes=data_bytes-?2 WHERE ordinal=?1",
-                    params![ordinal, shed],
-                )
-                .map_err(|error| PersistenceError::database_at(transaction, error))?;
-        }
-        shed_run_bytes(transaction, &run_id, shed)?;
-    }
-}
-
-/// Cut the front off the largest Run's row until the daemon-wide total fits.
-///
-/// The last resort for [`prune_global_replay_with_row_funding`], reached when every Run holds
-/// exactly one row and dropping any of them would empty a Run. Trimming in
-/// place sheds the same bytes without that cost: the row keeps its tail, the
-/// Run's window stays a single contiguous range, and `replay_truncated` records
-/// the loss the same way every other eviction path does.
-///
-/// This orders by SIZE where the whole-row path orders by `ordinal`, and the
-/// difference is forced rather than chosen. `ordinal` is an insertion counter,
-/// so it ranks rows by age only as long as rows are whole; an in-place trim
-/// leaves the ordinal untouched, so the row just trimmed still sorts oldest and
-/// the next pass trims it again. Following age here therefore does not shed the
-/// oldest bytes daemon-wide — it empties one Run's scrollback while every other
-/// Run keeps all of its own.
-///
-/// Shedding the largest Run down to an equal share of the limit is the
-/// max-min-fair alternative, and it terminates for the same reason it is fair:
-/// the share is rounded DOWN, so whenever the total is over the limit the
-/// largest Run is strictly above the share and every pass sheds at least one
-/// byte. A row is never trimmed to nothing.
-fn trim_oldest_row(
-    transaction: &Connection,
-    replay_limit: u64,
-    rows: usize,
-) -> Result<bool, PersistenceError> {
-    // Every Run has one extent here. Once a candidate reaches the fair share,
-    // it cannot be largest again while the total is still over quota. If the
-    // share is zero it is removed, and the remaining order is unchanged. Read
-    // this turn's funded candidates once instead of sorting the fleet per row.
-    let candidates = transaction
-        .prepare(
-            "SELECT chunk.ordinal, chunk.run_id, chunk.start_byte, chunk.data_bytes,
-                    chunk.data_offset
-             FROM replay_chunks AS chunk
-             JOIN runs ON runs.id = chunk.run_id
-             ORDER BY runs.replay_bytes DESC, chunk.ordinal LIMIT ?1",
-        )
-        .and_then(|mut statement| {
-            statement
-                .query_map([i64::try_from(rows).unwrap_or(i64::MAX)], |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, i64>(2)?,
-                        row.get::<_, i64>(3)?,
-                        row.get::<_, i64>(4)?,
-                    ))
-                })?
-                .collect::<Result<Vec<_>, _>>()
-        })
-        .map_err(|error| PersistenceError::database_at(transaction, error))?;
-    let found_candidates = !candidates.is_empty();
-    for (ordinal, run_id, start_byte, bytes, data_offset) in candidates {
-        let (total, runs): (i64, i64) = transaction
-            .prepare_cached(
-                "SELECT replay_bytes, replay_runs FROM temp.persistence_accounting WHERE singleton=1",
-            )
-            .and_then(|mut statement| statement.query_row([], |row| Ok((row.get(0)?, row.get(1)?))))
-            .map_err(|error| PersistenceError::database_at(transaction, error))?;
-        if nonnegative_u64(total, "global replay bytes")? <= replay_limit || runs == 0 {
-            return Ok(true);
-        }
-        // Fair shares may be empty when the aggregate policy funds fewer
-        // bytes than Runs. No hidden one-byte floor can defeat the budget.
-        let share =
-            i64::try_from(replay_limit / nonnegative_u64(runs, "run count")?).unwrap_or(i64::MAX);
-        let shed = (bytes - share)
-            .min(bytes)
-            .min(total - i64::try_from(replay_limit).unwrap_or(i64::MAX));
-        if shed <= 0 {
-            // Every Run is already at or below its share and still cannot be
-            // trimmed further without emptying one. Stop rather than spin.
-            return Ok(false);
-        }
-        if data_offset < 0 {
-            return Err(PersistenceError::Corrupt(
-                "replay row has no external offset".to_owned(),
-            ));
-        }
-        if shed == bytes {
-            transaction
-                .execute("DELETE FROM replay_chunks WHERE ordinal = ?1", [ordinal])
-                .map_err(|error| PersistenceError::database_at(transaction, error))?;
-        } else {
-            transaction
-                .execute(
-                    "UPDATE replay_chunks SET start_byte = ?2, data_offset = ?3,
-                 data_bytes = ?4 WHERE ordinal = ?1",
-                    params![ordinal, start_byte + shed, data_offset + shed, bytes - shed],
-                )
-                .map_err(|error| PersistenceError::database_at(transaction, error))?;
-        }
-        shed_run_bytes(transaction, &run_id, shed)?;
-    }
-    let total: i64 = transaction
-        .query_row(
-            "SELECT replay_bytes FROM temp.persistence_accounting WHERE singleton=1",
-            [],
-            |row| row.get(0),
-        )
-        .map_err(|error| PersistenceError::database_at(transaction, error))?;
-    let within_limit = nonnegative_u64(total, "global replay bytes")? <= replay_limit;
-    if !within_limit && !found_candidates && rows > 0 {
-        return Err(PersistenceError::Corrupt(
-            "global replay accounting has no chunks".to_owned(),
-        ));
-    }
-    Ok(within_limit)
-}
-
-/// Shed `shed` bytes from a Run's replay accounting after its stored bytes were
-/// trimmed, and slide `durable_first_available_byte` up to the new oldest chunk.
-///
-/// This single statement is what keeps the durable window one contiguous range:
-/// both eviction paths (whole-row drop in [`prune_global_replay_with_row_funding`] and
-/// in-place front trim in [`trim_oldest_row`]) must apply it identically, so it
-/// lives here rather than being copied. `coalesce(..., 0)` handles the Run that
-/// just lost its last chunk.
-fn shed_run_bytes(
-    transaction: &Connection,
-    run_id: &str,
-    shed: i64,
-) -> Result<(), PersistenceError> {
-    transaction
-        .execute(
-            "UPDATE runs SET replay_bytes = replay_bytes - ?2, replay_truncated = 1,
-             durable_first_available_byte = coalesce(
-               (SELECT min(start_byte) FROM replay_chunks WHERE run_id = ?1), durable_output_bytes
-             ) WHERE id = ?1",
-            params![run_id, shed],
-        )
-        .map_err(|error| PersistenceError::database_at(transaction, error))?;
-    Ok(())
-}
-
-fn read_run_head(transaction: &Connection, id: RunId) -> Result<u64, PersistenceError> {
-    let value: i64 = transaction
-        .prepare_cached("SELECT durable_output_bytes FROM runs WHERE id = ?1")
-        .and_then(|mut statement| statement.query_row([id.to_string()], |row| row.get(0)))
-        .map_err(|error| PersistenceError::database_at(transaction, error))?;
-    nonnegative_u64(value, "durable head")
 }
 
 fn encoded_state(state: &RunState) -> Result<(&'static str, String), PersistenceError> {
@@ -11705,19 +10788,6 @@ fn mutex_lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 #[cfg(test)]
-fn test_replay_dir() -> &'static Path {
-    static DIR: OnceLock<PathBuf> = OnceLock::new();
-    DIR.get_or_init(|| {
-        let path = std::env::temp_dir().join(format!("ctxmux-replay-tests-{}", std::process::id()));
-        fs::create_dir_all(&path).expect("create test replay directory");
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o700))
-            .expect("protect test replay directory");
-        path
-    })
-    .as_path()
-}
-
-#[cfg(test)]
 fn controlled_capacity_funding(
     store: &StateStore,
     action: CapacityTestAction,
@@ -11790,7 +10860,7 @@ fn controlled_capacity_funding(
 #[cfg(test)]
 mod tests {
     use std::{
-        collections::{BTreeMap, HashSet},
+        collections::{BTreeMap, HashMap, HashSet},
         env,
         fs::{self, OpenOptions},
         io,
@@ -11827,11 +10897,10 @@ mod tests {
         REPLAY_COMPACTION_CRASH_PHASE, REPLAY_DIR, SHM_MAX_BYTES, STATE_FILES_MAX_BYTES,
         StartCommitCrashPhase, StartDisposition, StartReceipt, StartupBatch,
         StartupBatchDisposition, StateLockGuard, StateStore, WAL_CHECKPOINT_BYTES,
-        WAL_CHECKPOINT_MAX_RETRIES, WAL_IDLE_FOLD_FLOOR_BYTES, WAL_MAX_BYTES, append_replay,
-        append_replay_external, create_schema, directory_file_len, file_len, idle_fold_wal,
-        load_recovered, metadata_size, mutex_lock, nonnegative_u64, prune_global_replay_to,
+        WAL_CHECKPOINT_MAX_RETRIES, WAL_IDLE_FOLD_FLOOR_BYTES, WAL_MAX_BYTES, create_schema,
+        directory_file_len, file_len, idle_fold_wal, load_recovered, metadata_size, mutex_lock,
         read_replay_segment, retry_transient_storage, retry_wal_checkpoint,
-        validate_existing_schema, validate_replay_window, wal_charge_for_cache,
+        validate_existing_schema, wal_charge_for_cache,
     };
     use crate::resources::ResourceLimits;
 
@@ -12632,7 +11701,86 @@ mod tests {
         assert_eq!(stored, epoch);
     }
 
+    const STARTUP_FIXTURE_FROZEN: &str = "replay-summary-other.bin";
+
+    fn insert_startup_fixture_owner(
+        connection: &Connection,
+        id: RunId,
+        state: &RunState,
+    ) -> PersistentCandidate {
+        let spec_json = serde_json::to_string(&running_info(id).spec.unwrap()).unwrap();
+        let (kind, state_json) = super::encoded_state(state).unwrap();
+        let epoch = uuid::Uuid::new_v4().to_string();
+        let key = test_operation_key(id);
+        let metadata = metadata_size(
+            &id.to_string(),
+            key.as_str(),
+            &spec_json,
+            None,
+            &state_json,
+            &epoch,
+        )
+        .unwrap();
+        connection
+            .execute(
+                "INSERT INTO runs (
+                id,creation_key,spec_json,lineage_json,state_kind,state_json,source_epoch,pid,
+                durable_first_available_byte,replay_truncated,metadata_bytes,
+                created_at_ms,updated_at_ms,terminal_at_ms
+             ) VALUES (?1,?2,?3,NULL,?4,?5,?6,NULL,0,0,?7,1,1,?8)",
+                params![
+                    id.to_string(),
+                    key.as_str(),
+                    spec_json,
+                    kind,
+                    state_json,
+                    epoch,
+                    i64::try_from(metadata).unwrap(),
+                    (!state.is_running()).then_some(1_i64),
+                ],
+            )
+            .unwrap();
+        connection
+            .execute(
+                super::reclaim::INSERT_RETAINED_REPLAY_OWNER,
+                [id.to_string()],
+            )
+            .unwrap();
+        PersistentCandidate::new(id, key, metadata)
+    }
+
+    fn write_startup_fixture_group(
+        connection: &Connection,
+        generation: &str,
+        slot: u64,
+        start: u64,
+        offset: u64,
+    ) {
+        let extent = super::replay_coordinates::Extent {
+            slot,
+            start,
+            bytes: 4,
+        };
+        let coordinates = super::replay_coordinates::encode(offset, [extent]).unwrap();
+        let group = super::replay_groups::Group {
+            ordinal: super::replay_groups::next_ordinal(connection).unwrap(),
+            generation: generation.to_owned(),
+            physical_end: offset + extent.bytes,
+            coordinates,
+        };
+        super::replay_groups::insert(connection, &group).unwrap();
+    }
+
     fn startup_replay_summary_fixture(state_dir: &Path, count: i64) -> StateStore {
+        seed_startup_replay_summary(state_dir, count, 0, true)
+    }
+
+    fn seed_startup_replay_summary(
+        state_dir: &Path,
+        retained: i64,
+        retired: i64,
+        include_frozen: bool,
+    ) -> StateStore {
         let (mut store, _) = StateStore::open(
             state_dir,
             &AdmissionLimits::OPERATIONAL,
@@ -12640,49 +11788,81 @@ mod tests {
             Arc::new(PersistenceTestHooks::default()),
         )
         .unwrap();
-        let other_file = "replay-summary-other.bin";
-        for name in [&store.replay_file, other_file] {
+        let mut generations = vec![(store.replay_file.as_str(), 4, b'x', retired)];
+        if include_frozen {
+            generations.push((STARTUP_FIXTURE_FROZEN, 8, b'y', 0));
+        }
+        let transaction = store.connection.transaction().unwrap();
+        for (generation, stride, byte, retired) in generations {
+            let count = u64::try_from(retained + retired).unwrap();
+            let stride = u64::try_from(stride).unwrap();
+            let mut raw = vec![b'#'; usize::try_from(count * stride + 4).unwrap()];
+            for index in 0..count {
+                let offset = usize::try_from(index * stride + stride - 4).unwrap();
+                raw[offset..offset + 4].fill(byte);
+            }
             let mut file = OpenOptions::new()
                 .write(true)
                 .create(true)
                 .truncate(true)
                 .mode(0o600)
-                .open(store.replay_dir.join(name))
+                .open(store.replay_dir.join(generation))
                 .unwrap();
-            // A physical hole before each extent is legitimate; unindexed
-            // final bytes are abandoned append data, not a durable gap.
-            std::io::Write::write_all(
-                &mut file,
-                &vec![b'x'; usize::try_from(count * 8 + 4).unwrap()],
-            )
-            .unwrap();
+            std::io::Write::write_all(&mut file, &raw).unwrap();
             file.sync_all().unwrap();
-        }
-        let transaction = store.connection.transaction().unwrap();
-        for name in [&store.replay_file, other_file] {
             let id = RunId::new();
-            let metadata = insert_test_run(&transaction, id, "exited", 0);
-            for ordinal in 0..count {
+            insert_startup_fixture_owner(&transaction, id, &exited_state());
+            let slot: i64 = transaction
+                .query_row(
+                    "SELECT owner_slot FROM replay_owners WHERE id=?1",
+                    [id.to_string()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let slot = u64::try_from(slot).unwrap();
+            for index in 0..count {
+                let offset = index * stride + stride - 4;
+                write_startup_fixture_group(&transaction, generation, slot, index * 4, offset);
+            }
+            if retired != 0 {
                 transaction.execute(
-                    "INSERT INTO replay_chunks (run_id,start_byte,end_byte,data_file,data_offset,data_bytes)
-                     VALUES (?1,?2,?2+4,?3,?4,4)",
-                    params![id.to_string(), ordinal * 4, name, ordinal * 8 + 4],
+                    "UPDATE runs SET durable_first_available_byte=?2,replay_truncated=1 WHERE id=?1",
+                    params![id.to_string(), retired * 4],
                 ).unwrap();
             }
-            transaction.execute(
-                "UPDATE runs SET durable_output_bytes=?2,replay_bytes=?2,metadata_bytes=?3 WHERE id=?1",
-                params![id.to_string(), count * 4, metadata],
-            ).unwrap();
         }
         transaction.commit().unwrap();
+        store.packed =
+            super::packed_replay::recover(&store.connection, &store.replay_dir, &store.replay_file)
+                .unwrap();
         store
     }
 
-    fn replay_coordinates(store: &StateStore) -> Vec<(i64, String, i64, i64, String, i64, i64)> {
-        store.connection.prepare(
-            "SELECT ordinal, run_id, start_byte, end_byte, data_file, data_offset, data_bytes FROM replay_chunks ORDER BY ordinal",
-        ).unwrap().query_map([], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?,row.get(6)?)))
-            .unwrap().collect::<Result<Vec<_>, _>>().unwrap()
+    fn replay_coordinates(store: &StateStore) -> Vec<super::replay_groups::Group> {
+        let mut rows = Vec::new();
+        let mut ordinal = 0;
+        while let Some(group) =
+            super::replay_groups::next_group(&store.connection, ordinal).unwrap()
+        {
+            ordinal = group.ordinal;
+            rows.push(group);
+        }
+        rows
+    }
+
+    fn first_startup_fixture_candidate(store: &StateStore) -> PersistentCandidate {
+        let (id, metadata): (String, i64) = store
+            .connection
+            .query_row(
+                "SELECT run.id,run.metadata_bytes FROM runs AS run
+             JOIN replay_owners AS owner ON owner.retained_run_id=run.id
+             ORDER BY owner.owner_slot LIMIT 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        let id = id.parse().unwrap();
+        PersistentCandidate::new(id, test_operation_key(id), u64::try_from(metadata).unwrap())
     }
 
     #[test]
@@ -12701,6 +11881,43 @@ mod tests {
         );
         drop(audit);
         assert_eq!(store.detached_replay_deadline(now), Some(now));
+    }
+
+    #[test]
+    fn original_replay_owner_slot_survives_detach_and_cold_open() {
+        let temp = TempDir::new().unwrap();
+        let dir = temp.path().join("state");
+        let store = startup_replay_summary_fixture(&dir, 1);
+        let (slot, id): (i64, String) = store
+            .connection
+            .query_row("SELECT owner_slot,id FROM replay_owners", [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .unwrap();
+        assert!(slot > 0);
+        store
+            .connection
+            .execute("DELETE FROM runs WHERE id=?1", [&id])
+            .unwrap();
+        drop(store);
+        let (recovered, runs) = StateStore::open(
+            &dir,
+            &AdmissionLimits::from(ResourceLimits::DEFAULT),
+            None,
+            Arc::new(PersistenceTestHooks::default()),
+        )
+        .unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_ne!(runs[0].info.id.to_string(), id);
+        let owner: (String, Option<String>) = recovered
+            .connection
+            .query_row(
+                "SELECT id,retained_run_id FROM replay_owners WHERE owner_slot=?1",
+                [slot],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(owner, (id, None));
     }
 
     #[test]
@@ -12727,11 +11944,16 @@ mod tests {
     }
 
     #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one fixture checks the same detached owner across a busy WAL reader, restart, and bounded reclamation"
+    )]
     fn detached_replay_reclaims_after_cold_reopen_at_the_original_wal_budget() {
         let temp = TempDir::new().unwrap();
         let dir = temp.path().join("state");
         let extents = 4096_i64;
         let mut store = startup_replay_summary_fixture(&dir, extents);
+        let active = store.replay_file.clone();
         let resources = ResourceLimits {
             wal_checkpoint_bytes: 128 * 1024,
             ..ResourceLimits::DEFAULT
@@ -12739,44 +11961,57 @@ mod tests {
         let limits = AdmissionLimits::from(resources);
         store.admission_limits = limits;
         store.truncate_wal_to_zero().unwrap();
-        let (raw_id, metadata, first): (String, i64, i64) = store
+
+        let candidate = first_startup_fixture_candidate(&store);
+        let id = candidate.id;
+        let slot: i64 = store
             .connection
             .query_row(
-                "SELECT runs.id,runs.metadata_bytes,min(chunk.ordinal)
-             FROM runs JOIN replay_chunks AS chunk ON chunk.run_id=runs.id
-             WHERE chunk.data_file=?1 GROUP BY runs.id",
-                [&store.replay_file],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                "SELECT owner_slot FROM replay_owners WHERE id=?1",
+                [id.to_string()],
+                |row| row.get(0),
             )
             .unwrap();
-        let id = raw_id.parse().unwrap();
-        // The legacy write shape attempts to delete all extents at once.
-        // Its original page proof must roll the transaction back.
+        let slot = u64::try_from(slot).unwrap();
+        // A generation may hold multiple owners after compaction. Count the
+        // target's persisted extents even after the binding itself is absent.
+        let count = |store: &StateStore| {
+            replay_coordinates(store)
+                .into_iter()
+                .flat_map(|group| {
+                    super::replay_coordinates::decode(
+                        &group.coordinates,
+                        group.physical_end,
+                        |_| true,
+                    )
+                    .unwrap()
+                })
+                .filter(|position| position.logical.slot == slot)
+                .count()
+        };
+        let expected_extents = usize::try_from(extents).unwrap();
+        let first = super::replay_groups::next_group(&store.connection, 0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.generation, active);
+
+        // A whole-file coordinate deletion cannot bypass the original WAL bound.
+        let witness = MaintenanceWitness::ReplayGroup {
+            ordinal: first.ordinal,
+            rows: Vec::new(),
+        };
         assert!(
             !store
-                .commit_maintenance_batch(MaintenanceWitness::ReplayChunk(first), |connection| {
+                .commit_maintenance_batch(witness, |connection| {
                     connection
-                        .execute("DELETE FROM replay_chunks WHERE run_id=?1", [&raw_id])
+                        .execute("DELETE FROM replay_groups WHERE data_file=?1", [&active])
                         .map_err(PersistenceError::database)?;
                     Ok(())
                 })
                 .unwrap()
         );
-        let count = |connection: &Connection| -> i64 {
-            connection
-                .query_row(
-                    "SELECT count(*) FROM replay_chunks WHERE run_id=?1",
-                    [&raw_id],
-                    |row| row.get(0),
-                )
-                .unwrap()
-        };
-        assert_eq!(count(&store.connection), extents);
-        let candidate = PersistentCandidate {
-            id,
-            operation_key: test_operation_key(id),
-            metadata_bytes: u64::try_from(metadata).unwrap(),
-        };
+        assert_eq!(count(&store), expected_extents);
+
         assert!(matches!(
             store.remove_terminal_once(&candidate, None).unwrap(),
             super::RemovalDisposition::Removed
@@ -12785,8 +12020,9 @@ mod tests {
             super::reclaim::owner_binding(&store.connection, id).unwrap(),
             super::reclaim::ReplayBinding::Detached
         );
-        assert_eq!(count(&store.connection), extents);
-        assert!(super::load_replay_page(&store.connection, &store.replay_dir, id, 0, 4).is_err());
+        assert_eq!(count(&store), expected_extents);
+        assert!(store.read_packed_page(id, 0, 4).is_err());
+
         let reader = Connection::open(&store.database_path).unwrap();
         reader.execute_batch("BEGIN").unwrap();
         assert_eq!(
@@ -12795,21 +12031,26 @@ mod tests {
                 .unwrap(),
             1
         );
-        // This private fixture supplies enough committed WAL frames to exercise a
-        // held-reader checkpoint. No recovery action may erase either owner.
         for _ in 0..=resources.wal_checkpoint_bytes / super::WAL_FRAME_BYTES {
             store
                 .connection
                 .execute("UPDATE runs SET updated_at_ms=updated_at_ms+1", [])
                 .unwrap();
         }
-        let busy = store.reclaim_detached_replay().unwrap_err();
-        assert!(matches!(
-            busy,
-            PersistenceError::WalCheckpointBusy { attempts: 1, .. }
-        ));
+        // A bound owner still in a group leaves its physical cleanup to compaction.
+        // That turn must respect the original held-reader WAL fence as well.
+        let busy = match store.reclaim_detached_replay() {
+            Ok(false) => store.compact_replay_step().unwrap_err(),
+            Err(error) => error,
+            Ok(true) => panic!("a held reader must prevent this replay reclamation"),
+        };
+        assert!(matches!(busy, PersistenceError::WalCheckpointBusy { .. }));
         assert!(busy.requires_owner_recheck());
-        assert_eq!(count(&store.connection), extents);
+        assert_eq!(count(&store), expected_extents);
+        assert_eq!(
+            super::reclaim::owner_binding(&store.connection, id).unwrap(),
+            super::reclaim::ReplayBinding::Detached
+        );
         drop(reader);
         drop(store);
 
@@ -12823,46 +12064,50 @@ mod tests {
         assert_eq!(recovered.len(), 1);
         assert_ne!(recovered[0].info.id, id);
         assert!(store.detached_replay_due.is_some());
-        assert_eq!(count(&store.connection), extents);
+        assert_eq!(count(&store), expected_extents);
         let mut turns = 0;
-        while store.reclaim_detached_replay().unwrap() {
+        while store.detached_replay_due.is_some() {
+            if !store.reclaim_detached_replay().unwrap()
+                && (store.compaction_pending || store.packed.has_detached_references())
+            {
+                store.compact_replay_step().unwrap();
+            }
             turns += 1;
             assert!(turns <= extents);
             assert!(file_len(&store.wal_path).unwrap() <= resources.wal_bytes());
         }
         assert!(turns > 1);
-        assert_eq!(count(&store.connection), 0);
+        assert_eq!(count(&store), 0);
         assert_eq!(
             super::reclaim::owner_binding(&store.connection, id).unwrap(),
             super::reclaim::ReplayBinding::Missing
         );
-        assert!(store.detached_replay_due.is_none());
+        assert!(store.read_packed_page(id, 0, 4).is_err());
+        while store.compaction_pending {
+            store.compact_replay_step().unwrap();
+            turns += 1;
+            assert!(turns <= extents);
+            assert!(file_len(&store.wal_path).unwrap() <= resources.wal_bytes());
+        }
+        assert!(!store.replay_dir.join(&active).exists());
+        assert!(!store.replay_dir.join(STARTUP_FIXTURE_FROZEN).exists());
         let remaining = load_recovered(&store.connection, &store.replay_dir).unwrap();
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].info.id, recovered[0].info.id);
         assert_eq!(remaining[0].replay, recovered[0].replay);
+        assert_eq!(
+            ctxmux_client::replay_bytes(&remaining[0].replay.chunks),
+            vec![b'y'; usize::try_from(extents * 4).unwrap()]
+        );
     }
 
     #[test]
     fn compaction_drops_detached_extents_without_copying_them() {
         let temp = TempDir::new().unwrap();
         let mut store = startup_replay_summary_fixture(&temp.path().join("state"), 1024);
-        let (id, metadata): (String, i64) = store
-            .connection
-            .query_row(
-                "SELECT runs.id,runs.metadata_bytes
-             FROM runs JOIN replay_chunks AS chunk ON chunk.run_id=runs.id
-             WHERE chunk.data_file=?1 LIMIT 1",
-                [&store.replay_file],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .unwrap();
-        let id: RunId = id.parse().unwrap();
-        let candidate = PersistentCandidate {
-            id,
-            operation_key: test_operation_key(id),
-            metadata_bytes: u64::try_from(metadata).unwrap(),
-        };
+        let candidate = first_startup_fixture_candidate(&store);
+        let id = candidate.id;
+        let source = store.replay_file.clone();
         assert!(matches!(
             store.remove_terminal_once(&candidate, None).unwrap(),
             super::RemovalDisposition::Removed
@@ -12872,7 +12117,7 @@ mod tests {
             .pop()
             .unwrap();
         let before = replay_coordinates(&store);
-        assert!(before.iter().any(|(_, owner, ..)| *owner == id.to_string()));
+        assert!(before.iter().any(|group| group.generation == source));
         store.force_compaction = true;
         store.compact_replay_step().unwrap();
         while store.compaction_pending {
@@ -12921,13 +12166,16 @@ mod tests {
             "startup must not migrate or retire indexed bytes"
         );
         assert_eq!(recovered.len(), 2);
-        assert!(recovered.iter().all(|run| {
-            run.replay
-                .chunks
-                .iter()
-                .flat_map(|chunk| &chunk.data)
-                .all(|byte| *byte == b'x')
-        }));
+        let mut payloads = recovered
+            .iter()
+            .map(|run| {
+                assert_eq!(run.replay.first_available_byte, 0);
+                assert_eq!(run.replay.latest_output_bytes, 16_384);
+                ctxmux_client::replay_bytes(&run.replay.chunks)
+            })
+            .collect::<Vec<_>>();
+        payloads.sort();
+        assert_eq!(payloads, [vec![b'x'; 16_384], vec![b'y'; 16_384]]);
         assert_eq!(hooks.compaction_storage_attempts.load(Ordering::Acquire), 0);
         assert!(store.compaction_pending);
         while store.compaction_pending {
@@ -12952,22 +12200,11 @@ mod tests {
     fn startup_schedules_fragmented_single_generation_without_moving_it() {
         let temp = TempDir::new().unwrap();
         let state_dir = temp.path().join("state");
-        let seeded = startup_replay_summary_fixture(&state_dir, 1024);
-        seeded.connection.execute("DELETE FROM runs WHERE id IN (SELECT run_id FROM replay_chunks WHERE data_file != ?1)", [&seeded.replay_file]).unwrap();
-        seeded
-            .connection
-            .execute(
-                "DELETE FROM replay_chunks WHERE data_file != ?1",
-                [&seeded.replay_file],
-            )
-            .unwrap();
-        seeded
-            .connection
-            .execute(
-                "DELETE FROM replay_owners WHERE retained_run_id IS NULL",
-                [],
-            )
-            .unwrap();
+        let seeded = seed_startup_replay_summary(&state_dir, 1024, 1024, false);
+        assert_eq!(
+            file_len(&seeded.replay_dir.join(&seeded.replay_file)).unwrap(),
+            8196
+        );
         let before = replay_coordinates(&seeded);
         drop(seeded);
         let (mut store, recovered) = StateStore::open(
@@ -12978,6 +12215,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].replay.first_available_byte, 4096);
+        assert_eq!(recovered[0].replay.latest_output_bytes, 8192);
+        assert!(recovered[0].replay.truncated);
+        assert_eq!(
+            ctxmux_client::replay_bytes(&recovered[0].replay.chunks),
+            vec![b'x'; 4096]
+        );
         assert_eq!(replay_coordinates(&store), before);
         assert!(
             store.compaction_pending,
@@ -13006,7 +12250,15 @@ mod tests {
             Arc::new(PersistenceTestHooks::default()),
         )
         .unwrap();
-        let ids = insert_valid_replay_test_runs(&mut store);
+        let ids = [RunId::new(), RunId::new()];
+        let transaction = store.connection.transaction().unwrap();
+        for id in ids {
+            insert_startup_fixture_owner(&transaction, id, &RunState::Running);
+        }
+        transaction.commit().unwrap();
+        store.packed =
+            super::packed_replay::recover(&store.connection, &store.replay_dir, &store.replay_file)
+                .unwrap();
         super::STORAGE_FUNDING_OBSERVATIONS.set(0);
         store
             .append_batch(&[(
@@ -13035,32 +12287,7 @@ mod tests {
     fn startup_idle_hint_clears_when_live_bytes_need_no_compaction() {
         let temp = TempDir::new().unwrap();
         let state_dir = temp.path().join("state");
-        let seeded = startup_replay_summary_fixture(&state_dir, 1024);
-        seeded.connection.execute("DELETE FROM runs WHERE id IN (SELECT run_id FROM replay_chunks WHERE data_file != ?1)", [&seeded.replay_file]).unwrap();
-        seeded
-            .connection
-            .execute(
-                "DELETE FROM replay_chunks WHERE data_file != ?1",
-                [&seeded.replay_file],
-            )
-            .unwrap();
-        seeded
-            .connection
-            .execute(
-                "DELETE FROM replay_owners WHERE retained_run_id IS NULL",
-                [],
-            )
-            .unwrap();
-        seeded
-            .connection
-            .execute("UPDATE replay_chunks SET data_offset=start_byte", [])
-            .unwrap();
-        OpenOptions::new()
-            .write(true)
-            .open(seeded.replay_dir.join(&seeded.replay_file))
-            .unwrap()
-            .set_len(4096)
-            .unwrap();
+        let seeded = seed_startup_replay_summary(&state_dir, 1024, 0, false);
         let before = replay_coordinates(&seeded);
         drop(seeded);
         let hooks = Arc::new(PersistenceTestHooks::default());
@@ -13101,13 +12328,21 @@ mod tests {
         let external = Connection::open(&store.database_path).unwrap();
         external
             .execute(
-                "UPDATE replay_chunks SET data_file=?1 WHERE data_file != ?1",
+                "UPDATE replay_groups SET data_file=?1 WHERE data_file != ?1",
                 [&store.replay_file],
             )
             .unwrap();
         // Both logical Run windows still pass. Only the first geometry proof's
         // version fence can prevent an external writer from borrowing it.
-        super::validate_run_records(&store.connection, &store.replay_dir, None).unwrap();
+        super::validate_run_records(&store.connection, &store.packed, None).unwrap();
+        assert!(matches!(
+            super::validate_application_state_with_replay_files(
+                &store.connection,
+                &store.replay_dir,
+                &store.replay_file,
+            ),
+            Err(PersistenceError::Corrupt(_))
+        ));
         let error = store.validate_normalized_startup(version).unwrap_err();
         assert!(
             error
@@ -13115,6 +12350,41 @@ mod tests {
                 .contains("changed during startup normalization")
         );
         assert!(store.connection.is_autocommit());
+    }
+
+    #[test]
+    fn startup_geometry_rejects_a_hole_in_the_active_generation() {
+        let temp = TempDir::new().unwrap();
+        let dir = temp.path().join("state");
+        let store = seed_startup_replay_summary(&dir, 1, 0, false);
+        let slot: i64 = store
+            .connection
+            .query_row("SELECT owner_slot FROM replay_owners", [], |row| row.get(0))
+            .unwrap();
+        let extent = super::replay_coordinates::Extent {
+            slot: u64::try_from(slot).unwrap(),
+            start: 0,
+            bytes: 4,
+        };
+        let coords = super::replay_coordinates::encode(4, [extent]).unwrap();
+        store
+            .connection
+            .execute(
+                "UPDATE replay_groups SET physical_end=8, coordinates=?1",
+                [coords],
+            )
+            .unwrap();
+        let path = store.replay_dir.join(&store.replay_file);
+        let original = fs::read(&path).unwrap();
+        drop(store);
+        let result = StateStore::open(
+            &dir,
+            &AdmissionLimits::OPERATIONAL,
+            None,
+            Arc::new(PersistenceTestHooks::default()),
+        );
+        assert!(matches!(result, Err(PersistenceError::Corrupt(_))));
+        assert_eq!(fs::read(path).unwrap(), original);
     }
 
     #[test]
@@ -13132,9 +12402,11 @@ mod tests {
         store.normalize_startup().unwrap();
         store
             .connection
-            .execute("UPDATE runs SET replay_bytes=replay_bytes+1", [])
+            .execute("UPDATE runs SET metadata_bytes=metadata_bytes+1", [])
             .unwrap();
-        assert!(store.validate_normalized_startup(version).is_err());
+        let error = store.validate_normalized_startup(version).unwrap_err();
+        assert!(matches!(error, PersistenceError::Corrupt(message)
+            if message.contains("metadata accounting does not match")));
         assert!(store.connection.is_autocommit());
     }
 
@@ -13150,12 +12422,10 @@ mod tests {
             )
             .unwrap();
             assert_eq!(validated.referenced.len(), 2);
-            assert!(
-                validated
-                    .referenced
-                    .values()
-                    .all(|end| *end == u64::try_from(count * 8).unwrap())
-            );
+            let active_end = u64::try_from(count * 4).unwrap();
+            let frozen_end = u64::try_from(count * 8).unwrap();
+            assert_eq!(validated.referenced[&store.replay_file], active_end);
+            assert_eq!(validated.referenced[STARTUP_FIXTURE_FROZEN], frozen_end);
             let orphan = store.replay_dir.join("replay-unreferenced.bin");
             fs::write(&orphan, b"unreferenced").unwrap();
             let wal_before = file_len(&store.wal_path).unwrap();
@@ -13187,12 +12457,14 @@ mod tests {
                 "cleanup publishes no SQL writes"
             );
             assert!(!orphan.exists());
-            for name in [&store.replay_file, "replay-summary-other.bin"] {
-                assert_eq!(
-                    file_len(&store.replay_dir.join(name)).unwrap(),
-                    u64::try_from(count * 8).unwrap()
-                );
-            }
+            assert_eq!(
+                file_len(&store.replay_dir.join(&store.replay_file)).unwrap(),
+                active_end
+            );
+            assert_eq!(
+                file_len(&store.replay_dir.join(STARTUP_FIXTURE_FROZEN)).unwrap(),
+                frozen_end
+            );
             super::validate_application_state_with_replay_files(
                 &store.connection,
                 &store.replay_dir,
@@ -13220,7 +12492,10 @@ mod tests {
             &store.replay_file,
         )
         .unwrap();
-        assert!(validated.referenced.is_empty());
+        assert_eq!(
+            validated.referenced,
+            std::collections::HashMap::from([(store.replay_file.clone(), 0)])
+        );
         assert!(store.normalize_validated_replay_files(validated).unwrap());
         assert_eq!(fs::read(&path).unwrap(), b"");
     }
@@ -13238,6 +12513,8 @@ mod tests {
         let active = store.replay_dir.join(&store.replay_file);
         let new_file = "replay-new-commit.bin";
         let mut payload = OpenOptions::new().append(true).open(&active).unwrap();
+        let old_end = validated.referenced[&store.replay_file];
+        payload.set_len(old_end).unwrap();
         std::io::Write::write_all(&mut payload, b"new!").unwrap();
         payload.sync_all().unwrap();
         let mut new_payload = OpenOptions::new()
@@ -13251,16 +12528,17 @@ mod tests {
         let mut writer = Connection::open(&store.database_path).unwrap();
         let transaction = writer.transaction().unwrap();
         let id = RunId::new();
-        let metadata = insert_test_run(&transaction, id, "exited", 0);
-        transaction.execute(
-            "INSERT INTO replay_chunks (run_id,start_byte,end_byte,data_file,data_offset,data_bytes)
-             VALUES (?1,0,4,?2,36,4),(?1,4,8,?3,0,4)",
-            params![id.to_string(), &store.replay_file, new_file],
-        ).unwrap();
-        transaction.execute(
-            "UPDATE runs SET durable_output_bytes=8,replay_bytes=8,metadata_bytes=?2 WHERE id=?1",
-            params![id.to_string(), metadata],
-        ).unwrap();
+        insert_startup_fixture_owner(&transaction, id, &exited_state());
+        let slot: i64 = transaction
+            .query_row(
+                "SELECT owner_slot FROM replay_owners WHERE id=?1",
+                [id.to_string()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let slot = u64::try_from(slot).unwrap();
+        write_startup_fixture_group(&transaction, &store.replay_file, slot, 0, old_end);
+        write_startup_fixture_group(&transaction, new_file, slot, 4, 0);
         transaction.commit().unwrap();
         let before = fs::read(&active).unwrap();
         let error = store
@@ -13717,44 +12995,53 @@ mod tests {
         drop(reopened);
     }
 
+    fn retire_replay_to(store: &mut StateStore, limit: u64) {
+        let selected = store
+            .packed
+            .index
+            .select_aggregate_retirement(limit, usize::MAX, &[]);
+        assert_eq!(selected.remaining_excess, 0);
+        let changes = store.resolve_replay_floors(selected.floors).unwrap();
+        assert!(store.commit_replay_floors(changes).unwrap());
+        assert_eq!(store.packed.index.retained_bytes(), limit);
+    }
+
     #[test]
     fn global_replay_pruning_evicts_oldest_chunks_and_preserves_each_tail() {
-        let mut connection = test_connection();
-        let first = RunId::new();
-        let second = RunId::new();
-        let transaction = connection.transaction().expect("start replay transaction");
-        insert_test_run(&transaction, first, "running", 1);
-        insert_test_run(&transaction, second, "running", 1);
-        append_replay(
-            &transaction,
-            first,
-            &replay(vec![chunk(0, b"aaa"), chunk(3, b"bbb")]),
+        let temp = TempDir::new().unwrap();
+        let (mut store, _) = StateStore::open(
+            &temp.path().join("state"),
+            &AdmissionLimits::OPERATIONAL,
+            None,
+            Arc::new(PersistenceTestHooks::default()),
         )
-        .expect("append first replay");
-        append_replay(
-            &transaction,
-            second,
-            &replay(vec![chunk(0, b"ccc"), chunk(3, b"ddd")]),
-        )
-        .expect("append second replay");
-        assert!(prune_global_replay_to(&transaction, 7).expect("prune global replay"));
-        for id in [first, second] {
-            let (oldest, head, bytes, truncated): (i64, i64, i64, i64) = transaction
-                .query_row(
-                    "SELECT durable_first_available_byte, durable_output_bytes, replay_bytes,
-                            replay_truncated FROM runs WHERE id = ?1",
-                    [id.to_string()],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-                )
-                .expect("read pruned replay accounting");
-            let expected = if id == first {
-                (3, 6, 3, 1)
-            } else {
-                (2, 6, 4, 1)
-            };
-            assert_eq!((oldest, head, bytes, truncated), expected);
+        .unwrap();
+        let [first, second] = insert_valid_replay_test_runs(&mut store);
+        for (id, after, data) in [
+            (first, 0, b"aaa"),
+            (first, 3, b"bbb"),
+            (second, 0, b"ccc"),
+            (second, 3, b"ddd"),
+        ] {
+            store
+                .append_batch(&[(
+                    id,
+                    replay(vec![chunk(after, data)]),
+                    Arc::new(AtomicU64::new(after)),
+                )])
+                .unwrap();
         }
-        transaction.commit().expect("commit replay pruning");
+        retire_replay_to(&mut store, 7);
+        assert_eq!(store.replay_window(first).unwrap(), (6, 3, true));
+        assert_eq!(store.replay_window(second).unwrap(), (6, 2, true));
+        assert_eq!(
+            ctxmux_client::replay_bytes(&store.read_packed_page(first, 0, 6).unwrap().chunks),
+            b"bbb"
+        );
+        assert_eq!(
+            ctxmux_client::replay_bytes(&store.read_packed_page(second, 0, 6).unwrap().chunks),
+            b"cddd"
+        );
     }
 
     #[test]
@@ -13772,54 +13059,35 @@ mod tests {
             Arc::new(PersistenceTestHooks::default()),
         )
         .unwrap();
-        let totals = |connection: &Connection| -> (i64, i64, i64, i64) {
-            connection
-                .query_row(
-                    "SELECT records, metadata_bytes, replay_bytes, replay_runs
-                 FROM temp.persistence_accounting WHERE singleton=1",
-                    [],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-                )
-                .unwrap()
+        let totals = |connection: &Connection| -> (i64, i64) {
+            connection.query_row(
+                "SELECT records, metadata_bytes FROM temp.persistence_accounting WHERE singleton=1",
+                [], |row| Ok((row.get(0)?, row.get(1)?)),
+            ).unwrap()
         };
-        assert_eq!(totals(&store.connection), (0, 0, 0, 0));
+        assert_eq!(totals(&store.connection), (0, 0));
         let ids = insert_valid_replay_test_runs(&mut store);
         let original = totals(&store.connection);
-        assert_eq!((original.0, original.2, original.3), (2, 0, 0));
+        assert_eq!(original.0, 2);
         assert!(original.1 > 0);
         {
             let transaction = store.connection.transaction().unwrap();
             insert_test_run(&transaction, RunId::new(), "running", 7);
             transaction
                 .execute(
-                    "UPDATE runs SET metadata_bytes=metadata_bytes+9, replay_bytes=11 WHERE id=?1",
+                    "UPDATE runs SET metadata_bytes=metadata_bytes+9 WHERE id=?1",
                     [ids[0].to_string()],
                 )
                 .unwrap();
             transaction
                 .execute("DELETE FROM runs WHERE id=?1", [ids[1].to_string()])
                 .unwrap();
-            assert_eq!(
-                (
-                    totals(&transaction).0,
-                    totals(&transaction).2,
-                    totals(&transaction).3
-                ),
-                (2, 11, 1)
-            );
+            assert_eq!(totals(&transaction).0, 2);
+            assert_ne!(totals(&transaction).1, original.1);
             transaction.rollback().unwrap();
         }
-        assert_eq!(
-            totals(&store.connection),
-            original,
-            "all three canonical triggers share the rollback"
-        );
-        let legacy = "SELECT coalesce(sum(replay_bytes), 0) FROM runs";
-        store
-            .connection
-            .prepare_cached(legacy)
-            .unwrap()
-            .reset_status(rusqlite::StatementStatus::FullscanStep);
+        assert_eq!(totals(&store.connection), original);
+
         let heads = [Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0))];
         store
             .append_batch(&[
@@ -13831,45 +13099,16 @@ mod tests {
                 (ids[1], replay(vec![chunk(0, b"xy")]), Arc::clone(&heads[1])),
             ])
             .unwrap();
-        assert_eq!(
-            (totals(&store.connection).2, totals(&store.connection).3),
-            (8, 2)
-        );
-        let transaction = store.connection.transaction().unwrap();
-        assert!(prune_global_replay_to(&transaction, 5).unwrap());
-        transaction.commit().unwrap();
-        assert_eq!(
-            (totals(&store.connection).2, totals(&store.connection).3),
-            (5, 2)
-        );
-        assert_eq!(
-            store
-                .connection
-                .prepare_cached(legacy)
-                .unwrap()
-                .get_status(rusqlite::StatementStatus::FullscanStep),
-            0,
-            "real append and retention must not execute the unrelated-history SUM"
-        );
-        assert_eq!(
-            heads[0].load(Ordering::Acquire),
-            6,
-            "retention never rewinds the committed head"
-        );
-        store
-            .connection
-            .execute("DELETE FROM runs WHERE id=?1", [ids[1].to_string()])
-            .unwrap();
-        assert_eq!(
-            (
-                totals(&store.connection).0,
-                totals(&store.connection).2,
-                totals(&store.connection).3
-            ),
-            (1, 3, 1)
-        );
-        store.truncate_wal_to_zero().unwrap();
+        assert_eq!(store.packed.index.retained_bytes(), 8);
+        assert_eq!(totals(&store.connection), original);
+        let slot = store.replay_owner_slot(ids[0]).unwrap();
+        assert!(store.reclaim_confirmed_prefix(3, Some(slot)).unwrap());
+        assert_eq!(store.packed.index.retained_bytes(), 5);
+        assert_eq!(heads[0].load(Ordering::Acquire), 6);
+        let chunks = store.read_packed_page(ids[0], 0, 6).unwrap().chunks;
+        assert_eq!(ctxmux_client::replay_bytes(&chunks), b"def");
         drop(store);
+
         let (reopened, recovered) = StateStore::open(
             &state_dir,
             &AdmissionLimits::OPERATIONAL,
@@ -13877,237 +13116,121 @@ mod tests {
             Arc::new(PersistenceTestHooks::default()),
         )
         .unwrap();
-        assert_eq!(recovered.len(), 1);
-        assert_eq!(recovered[0].info.id, ids[0]);
-        assert_eq!(recovered[0].operation_key, test_operation_key(ids[0]));
-        assert_eq!(recovered[0].info.durable_output_bytes, Some(6));
-        assert_eq!(recovered[0].replay.first_available_byte, 3);
-        assert!(recovered[0].replay.truncated);
-        assert_eq!(
-            recovered[0]
-                .replay
-                .chunks
-                .iter()
-                .flat_map(|chunk| chunk.data.iter().copied())
-                .collect::<Vec<_>>(),
-            b"def"
-        );
-        let rebuilt = totals(&reopened.connection);
-        assert_eq!((rebuilt.0, rebuilt.2, rebuilt.3), (1, 3, 1));
-        let canonical: i64 = reopened
-            .connection
-            .query_row("SELECT sum(metadata_bytes) FROM runs", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(
-            rebuilt.1, canonical,
-            "cold reconciliation updates the same derived transaction total"
-        );
-        validate_existing_schema(&reopened.connection).unwrap();
+        assert_eq!(totals(&reopened.connection).0, 2);
+        assert_eq!(reopened.packed.index.retained_bytes(), 5);
+        let first = recovered.iter().find(|run| run.info.id == ids[0]).unwrap();
+        assert_eq!(first.replay.first_available_byte, 3);
+        assert_eq!(first.replay.latest_output_bytes, 6);
     }
 
-    /// The daemon-wide ceiling must still be enforceable when every Run holds
-    /// exactly one row, and must not be paid by a single Run.
-    ///
-    /// Coalescing made this the ordinary case. The whole-row evictor skips a
-    /// Run's last row so no Run is emptied for another's pressure — with one
-    /// row per Run that leaves no candidate at all, and the ceiling silently
-    /// stops being enforced (it returned `Corrupt`).
-    ///
-    /// Two assertions, and the second is the one that bites: the total must
-    /// come under the limit, AND no Run may be gutted to get there. Trimming
-    /// the globally-oldest row looks right and fails the second — `ordinal` is
-    /// an insertion counter that an in-place trim does not change, so the same
-    /// row stays "oldest" and is trimmed again and again down to one byte while
-    /// its neighbour keeps everything.
     #[test]
     fn the_global_ceiling_is_met_without_gutting_one_run() {
-        let mut connection = test_connection();
-        let first = RunId::new();
-        let second = RunId::new();
-        let transaction = connection.transaction().expect("start replay transaction");
-        insert_test_run(&transaction, first, "running", 1);
-        insert_test_run(&transaction, second, "running", 1);
-        // One row each: 600 B, well inside COALESCE_ROW_BYTES.
-        let payload = [b'z'; 600];
-        for id in [first, second] {
-            append_replay(&transaction, id, &replay(vec![chunk(0, &payload)]))
-                .expect("append single coalesced row");
+        let temp = TempDir::new().unwrap();
+        let (mut store, _) = StateStore::open(
+            &temp.path().join("state"),
+            &AdmissionLimits::OPERATIONAL,
+            None,
+            Arc::new(PersistenceTestHooks::default()),
+        )
+        .unwrap();
+        let ids = insert_valid_replay_test_runs(&mut store);
+        for (id, byte) in ids.into_iter().zip([b'x', b'y']) {
+            store
+                .append_batch(&[(
+                    id,
+                    replay(vec![chunk(0, &[byte; 600])]),
+                    Arc::new(AtomicU64::new(0)),
+                )])
+                .unwrap();
         }
-        let rows: i64 = transaction
-            .query_row("SELECT count(*) FROM replay_chunks", [], |row| row.get(0))
-            .expect("count rows");
-        assert_eq!(rows, 2, "the fixture must be one row per Run");
-
-        assert!(prune_global_replay_to(&transaction, 800).expect("prune under the ceiling"));
-
-        let total: i64 = transaction
-            .query_row(
-                "SELECT coalesce(sum(replay_bytes), 0) FROM runs",
-                [],
-                |row| row.get(0),
-            )
-            .expect("read global total");
-        assert!(total <= 800, "the ceiling must be met, got {total}");
-        for id in [first, second] {
-            let (oldest, head, bytes, truncated): (i64, i64, i64, i64) = transaction
-                .query_row(
-                    "SELECT durable_first_available_byte, durable_output_bytes, replay_bytes,
-                            replay_truncated FROM runs WHERE id = ?1",
-                    [id.to_string()],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-                )
-                .expect("read trimmed accounting");
-            assert!(
-                bytes >= 300,
-                "shedding must be shared, but one Run was cut to {bytes} B"
+        retire_replay_to(&mut store, 800);
+        for (id, byte) in ids.into_iter().zip([b'x', b'y']) {
+            assert_eq!(store.replay_window(id).unwrap(), (600, 200, true));
+            assert_eq!(
+                ctxmux_client::replay_bytes(&store.read_packed_page(id, 0, 600).unwrap().chunks),
+                [byte; 400]
             );
-            assert_eq!(head, 600, "trimming the front must not move the head");
-            assert_eq!(oldest, 600 - bytes, "the window floor must follow the trim");
-            assert_eq!(truncated, 1, "a trimmed Run must be marked truncated");
         }
-        transaction.commit().expect("commit the trim");
     }
 
     #[test]
     fn a_gap_the_producer_proves_unrecoverable_is_recorded_rather_than_refused() {
-        // REGRESSION GUARD for a daemon-wide persistence latch reproduced on a
-        // farm host: `durable replay gap: got 18451664, expected 17087786`,
-        // hit by EVERY create once a chatty 32-Run fleet was running.
-        //
-        // Root cause: `OutputLog::trim_front` sheds a Run's oldest chunks to
-        // hold the frozen per-Run retention ceiling, and the daemon-wide
-        // reclaimer aims it at OTHER Runs under memory pressure. If it evicts
-        // bytes a Run still owes as a catch-up, no replay can ever reproduce
-        // them -- so refusing the offer loses exactly the same bytes AND
-        // latches persistence off for every Run in the daemon.
-        //
-        // Holding the bytes instead (a floor on eviction) was rejected: the
-        // per-Run retention ceiling is a frozen reliability contract, and a
-        // lagging actor would push retention straight through it.
-        let mut connection = test_connection();
-        let id = RunId::new();
-        let transaction = connection.transaction().expect("start replay transaction");
-        insert_test_run(&transaction, id, "running", 1);
-        append_replay(&transaction, id, &replay(vec![chunk(0, b"aaa")]))
-            .expect("seed the durable head");
-
-        // The reclaimer ate [3, 9) while it was still owed. What survives
-        // starts at 9, and the producer says so: the offer begins exactly at
-        // its log's surviving front, and it is marked truncated.
-        let evicted = OutputReplay {
+        let temp = TempDir::new().unwrap();
+        let dir = temp.path().join("state");
+        let hooks = Arc::new(PersistenceTestHooks::default());
+        let (mut store, _) = StateStore::open(
+            &dir,
+            &AdmissionLimits::OPERATIONAL,
+            None,
+            Arc::clone(&hooks),
+        )
+        .unwrap();
+        let [id, neighbor] = insert_valid_replay_test_runs(&mut store);
+        let head = Arc::new(AtomicU64::new(0));
+        let other = Arc::new(AtomicU64::new(0));
+        store
+            .append_batch(&[
+                (id, replay(vec![chunk(0, b"aaa")]), Arc::clone(&head)),
+                (neighbor, replay(vec![chunk(0, b"original")]), other),
+            ])
+            .unwrap();
+        let survived = OutputReplay {
             chunks: vec![chunk(9, b"ddd")],
             first_available_byte: 9,
             latest_output_bytes: 12,
             truncated: true,
         };
-        append_replay(&transaction, id, &evicted).expect("an unrecoverable gap must be admitted");
+        store
+            .append_batch(&[(id, survived, Arc::clone(&head))])
+            .unwrap();
+        assert_eq!(head.load(Ordering::Acquire), 12);
+        assert_eq!(store.replay_window(id).unwrap(), (12, 9, true));
+        drop(store);
 
-        let (oldest, head, truncated): (i64, i64, i64) = transaction
-            .query_row(
-                "SELECT durable_first_available_byte, durable_output_bytes, replay_truncated
-                 FROM runs WHERE id = ?1",
-                [id.to_string()],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .expect("read accounting after the admitted gap");
+        let (store, recovered) =
+            StateStore::open(&dir, &AdmissionLimits::OPERATIONAL, None, hooks).unwrap();
+        assert_eq!(recovered.len(), 2);
+        let result = store.read_packed_page(id, 0, 12).unwrap();
+        assert!(result.truncated);
+        assert_eq!(ctxmux_client::replay_bytes(&result.chunks), b"ddd");
         assert_eq!(
-            head, 12,
-            "the head must follow the surviving bytes; leaving it behind makes \
-             every later offer look like a gap too"
+            ctxmux_client::replay_bytes(&store.read_packed_page(neighbor, 0, 8).unwrap().chunks),
+            b"original"
         );
-        assert_eq!(
-            truncated, 1,
-            "an admitted gap MUST be recorded -- a reader that cannot tell this \
-             from continuous output is worse than the refusal this replaced"
-        );
-        assert_eq!(
-            oldest, 9,
-            "admitting the gap must move the floor to the surviving front: the \
-             bytes below it are unreachable, and leaving them behind puts an \
-             interior hole in a window the recovery validator requires to be \
-             contiguous"
-        );
-
-        // The half that the immediate row state cannot show: a daemon restart
-        // must still accept this state. `validate_replay_window` walks the
-        // chunks demanding strict contiguity from `oldest`, and `open()` has no
-        // fallback for `Corrupt` -- an interior hole here is not a degraded
-        // read, it is a daemon that will not start.
-        let (oldest, head, replay_bytes, truncated): (i64, i64, i64, i64) = transaction
-            .query_row(
-                "SELECT durable_first_available_byte, durable_output_bytes, replay_bytes,
-                        replay_truncated FROM runs WHERE id = ?1",
-                [id.to_string()],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-            )
-            .expect("re-read accounting for the recovery check");
-        transaction.commit().expect("commit the admitted gap");
-        validate_replay_window(
-            &connection,
-            id,
-            nonnegative_u64(oldest, "oldest").expect("oldest fits"),
-            nonnegative_u64(head, "head").expect("head fits"),
-            nonnegative_u64(replay_bytes, "replay bytes").expect("bytes fit"),
-            truncated != 0,
-        )
-        .expect("an admitted gap must survive a restart's replay validation");
     }
 
     #[test]
     fn a_gap_the_producer_could_still_close_is_refused() {
-        // The other half of the rule above, and the one that keeps it honest.
-        //
-        // Admitting a gap is safe ONLY because the producer proves the bytes
-        // are gone: the offer starts exactly at its log's surviving front. A
-        // chunk starting ABOVE `first_available_byte` means the producer STILL
-        // HOLDS the missing bytes and simply failed to send them -- a real
-        // contiguity bug. That must keep failing loudly, or the fix above
-        // degrades into "accept any gap" and silently masks data loss.
-        let mut connection = test_connection();
-        let id = RunId::new();
-        let transaction = connection.transaction().expect("start replay transaction");
-        insert_test_run(&transaction, id, "running", 1);
-        append_replay(&transaction, id, &replay(vec![chunk(0, b"aaa")]))
-            .expect("seed the durable head");
-
+        let temp = TempDir::new().unwrap();
+        let (mut store, _) = StateStore::open(
+            &temp.path().join("state"),
+            &AdmissionLimits::OPERATIONAL,
+            None,
+            Arc::new(PersistenceTestHooks::default()),
+        )
+        .unwrap();
+        let [id, _] = insert_valid_replay_test_runs(&mut store);
+        let head = Arc::new(AtomicU64::new(0));
+        store
+            .append_batch(&[(id, replay(vec![chunk(0, b"aaa")]), Arc::clone(&head))])
+            .unwrap();
         let still_holds_them = OutputReplay {
             chunks: vec![chunk(9, b"ddd")],
-            // The log still retains from byte 3 -- [3, 9) is recoverable.
             first_available_byte: 3,
             latest_output_bytes: 12,
             truncated: true,
         };
-        let Err(error) = append_replay(&transaction, id, &still_holds_them) else {
-            panic!("a recoverable gap must still be refused");
-        };
+        let error = store
+            .append_batch(&[(id, still_holds_them, head)])
+            .unwrap_err();
         assert!(
-            matches!(error, PersistenceError::Mutation(message)
-                if message.contains("durable replay gap")),
-            "the refusal must stay the contiguity error, not a new one"
+            matches!(error, PersistenceError::Mutation(message) if message.contains("durable replay gap"))
         );
+        assert_eq!(store.replay_window(id).unwrap(), (3, 0, false));
     }
 
-    /// An empty replay rides along in the open transaction instead of splitting it.
-    ///
-    /// Every create ends in `activate_persistence_after_publication`, which
-    /// appends `replay(0)` unconditionally. On a Run that has produced nothing
-    /// -- the common case, since activation happens microseconds after spawn --
-    /// that replay is empty.
-    ///
-    /// The empty COMMIT itself is cheap and was measured so: 0.043 ms against
-    /// 0.303 ms for the same path carrying three bytes. That measurement is
-    /// what rejected guarding the CALL SITE, and it still holds. What it did
-    /// not price is the arm that used to handle the empty replay HERE: it
-    /// flushed whatever was already collected before opening its own
-    /// transaction, so an empty replay arriving mid-drain split the surrounding
-    /// appends into separate fsyncs. Those carry real output -- 1.5-2.9 ms each
-    /// at `synchronous=FULL` on the farm -- so the cost was never the empty
-    /// commit, it was the split.
-    ///
-    /// Both halves are asserted: the empty replay alone still reaches exactly
-    /// one commit (it is not skipped -- its `truncated` and
-    /// `first_available_byte` still have to land), and an empty replay BETWEEN
-    /// two appends no longer multiplies the commit count.
+    /// Empty, untruncated output consumes neither a file nor a transaction.
+    /// An empty offer between real appends still shares their admission turn.
     #[test]
     fn an_empty_replay_joins_the_open_transaction() {
         let temp = TempDir::new().expect("create empty-append fixture");
@@ -14139,9 +13262,8 @@ mod tests {
 
         assert_eq!(
             hooks.append_transaction_commits.load(Ordering::Acquire),
-            1,
-            "an empty replay reaches a real COMMIT (measured cheap: 0.043 ms \
-             vs 0.303 ms carrying bytes)"
+            0,
+            "an empty replay has no durable effects"
         );
         assert_eq!(head.load(Ordering::Acquire), 0, "no bytes became durable");
         assert_eq!(hooks.replay_payload_syncs.load(Ordering::Acquire), 0);
@@ -14242,17 +13364,9 @@ mod tests {
         );
         assert_eq!(first_head.load(Ordering::Acquire), 6);
         assert_eq!(second_head.load(Ordering::Acquire), 3);
-        for (id, expected) in [(first, (0_i64, 6_i64, 6_i64)), (second, (0, 3, 3))] {
-            let actual = store
-                .connection
-                .query_row(
-                    "SELECT durable_first_available_byte, durable_output_bytes, replay_bytes FROM runs WHERE id = ?1",
-                    [id.to_string()],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                )
-                .expect("read append-batch durable tuple");
-            assert_eq!(actual, expected);
-        }
+        assert_eq!(store.replay_window(first).unwrap(), (6, 0, false));
+        assert_eq!(store.replay_window(second).unwrap(), (3, 0, false));
+        assert_eq!(store.packed.index.retained_bytes(), 9);
     }
 
     fn insert_valid_replay_test_runs(store: &mut StateStore) -> [RunId; 2] {
@@ -14302,8 +13416,7 @@ mod tests {
             128 * 1024,
             "explicit database quota must remain the actual SQLite page ceiling"
         );
-        let retained =
-            super::load_replay_page(&store.connection, &store.replay_dir, ids[0], 0, 6000).unwrap();
+        let retained = store.read_packed_page(ids[0], 0, 6000).unwrap();
         assert_eq!(
             retained.first_available_byte,
             6000 - 4096,
@@ -14359,17 +13472,9 @@ mod tests {
             )])
             .unwrap();
         assert_eq!(head.load(Ordering::Acquire), expected);
-        let retained: i64 = store
-            .connection
-            .query_row(
-                "SELECT replay_bytes FROM runs WHERE id=?1",
-                [ids[0].to_string()],
-                |row| row.get(0),
-            )
-            .unwrap();
         assert_eq!(
-            retained,
-            i64::try_from(expected).unwrap(),
+            store.replay_window(ids[0]).unwrap(),
+            (expected, 0, false),
             "default resource policy must preserve the actual 257 MiB funded history"
         );
         assert!(store.effective_storage_policy().database_bytes > 384 * 1024 * 1024);
@@ -14488,7 +13593,8 @@ mod tests {
             Err(PersistenceError::FilesystemCapacity { .. })
         ));
         assert_eq!(
-            super::load_replay_page(&reopened.connection, &reopened.replay_dir, ids[0], 0, 24)
+            reopened
+                .read_packed_page(ids[0], 0, 24)
                 .unwrap()
                 .latest_output_bytes,
             24
@@ -14532,12 +13638,10 @@ mod tests {
             after < before,
             "indexed deletion alone cannot pass this physical release oracle"
         );
-        let (floor, durable_head, bytes, truncated): (i64, i64, i64, bool) = store.connection.query_row(
-            "SELECT durable_first_available_byte,durable_output_bytes,replay_bytes,replay_truncated FROM runs WHERE id=?1",
-            [ids[0].to_string()], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?))).unwrap();
+        let (durable_head, floor, truncated) = store.replay_window(ids[0]).unwrap();
         assert!(floor > 0 && truncated);
-        assert_eq!(u64::try_from(durable_head).unwrap(), original_head);
-        assert_eq!(bytes, durable_head - floor);
+        assert_eq!(durable_head, original_head);
+        assert_eq!(store.packed.index.retained_bytes(), durable_head - floor);
         assert_eq!(head.load(Ordering::Acquire), original_head);
         let rows: i64 = store
             .connection
@@ -14560,6 +13664,103 @@ mod tests {
                 .unwrap(),
             old
         );
+    }
+
+    #[test]
+    fn packed_append_verifies_overlap_and_atomically_saves_a_retained_floor() {
+        use super::{packed_replay, replay_append::RunAppend, replay_write::ReplayCommit};
+
+        let temp = TempDir::new().unwrap();
+        let (mut store, _) = StateStore::open(
+            &temp.path().join("state"),
+            &AdmissionLimits::OPERATIONAL,
+            None,
+            Arc::new(PersistenceTestHooks::default()),
+        )
+        .unwrap();
+        let [first, second] = insert_valid_replay_test_runs(&mut store);
+        let slot = |id: RunId| {
+            store
+                .connection
+                .query_row(
+                    "SELECT owner_slot FROM replay_owners WHERE id=?1",
+                    [id.to_string()],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap()
+        };
+        let [first_slot, second_slot] =
+            [slot(first), slot(second)].map(|value| u64::try_from(value).unwrap());
+        let mut view =
+            packed_replay::recover(&store.connection, &store.replay_dir, &store.replay_file)
+                .unwrap();
+        let mut writer =
+            super::ReplayFileWriter::open(&store.replay_dir, &store.replay_file).unwrap();
+
+        let first_output = replay(vec![chunk(0, b"a\x00bc")]);
+        let second_output = replay(vec![chunk(0, b"x\xffy")]);
+        let mut plans = [
+            RunAppend::new(first, first_slot, 0, 0, false),
+            RunAppend::new(second, second_slot, 0, 0, false),
+        ];
+        plans[0]
+            .offer(&first_output, |_, _| panic!("fresh write reads no history"))
+            .unwrap();
+        plans[1]
+            .offer(&second_output, |_, _| {
+                panic!("fresh write reads no history")
+            })
+            .unwrap();
+        let first_batch = ReplayCommit::prepare(1, &writer, &plans).unwrap();
+        assert_eq!(first_batch.group_ordinal(), Some(1));
+        assert_eq!(first_batch.changed_runs().count(), 0);
+        assert!(
+            store
+                .commit_maintenance_batch(
+                    super::MaintenanceWitness::Runs(Vec::new()),
+                    |transaction| { first_batch.apply(transaction, &mut writer, &plans) }
+                )
+                .unwrap()
+        );
+        assert_eq!(view.window(first_slot), Some((0, 0, false)));
+        first_batch.publish(&mut view).unwrap();
+        assert_eq!(view.window(first_slot), Some((4, 0, false)));
+
+        let wrong = replay(vec![chunk(1, b"xyzd")]);
+        let mut plan = RunAppend::new(first, first_slot, 4, 0, false);
+        let read = |lo, hi| view.read_chunks(&store.replay_dir, first_slot, lo, hi);
+        assert!(plan.offer(&wrong, read).is_err());
+        let retry = replay(vec![chunk(1, b"\x00bcd")]);
+        plan.offer(&retry, read).unwrap();
+        assert_eq!(plan.slices[0].data, b"d");
+        plan.limit(4);
+        let plans = [plan];
+        let second_batch = ReplayCommit::prepare(2, &writer, &plans).unwrap();
+        assert_eq!(second_batch.changed_runs().collect::<Vec<_>>(), [first]);
+        assert!(
+            store
+                .commit_maintenance_batch(super::MaintenanceWitness::Run(first), |transaction| {
+                    second_batch.apply(transaction, &mut writer, &plans)
+                })
+                .unwrap()
+        );
+        second_batch.publish(&mut view).unwrap();
+        assert_eq!(view.window(first_slot), Some((5, 1, true)));
+        assert_eq!(view.window(second_slot), Some((3, 0, false)));
+        assert_eq!(std::fs::read(writer.path()).unwrap(), b"a\x00bcx\xffyd");
+
+        let replay_dir = store.replay_dir.clone();
+        let active = store.replay_file.clone();
+        let db = store.database_path.clone();
+        drop(writer);
+        drop(store);
+        let reopened = Connection::open(db).unwrap();
+        let cold = packed_replay::recover(&reopened, &replay_dir, &active).unwrap();
+        assert_eq!(cold.window(first_slot), view.window(first_slot));
+        let actual = cold.read_chunks(&replay_dir, first_slot, 1, 5).unwrap();
+        assert_eq!(ctxmux_client::replay_bytes(&actual), b"\x00bcd");
+        let neighbor = cold.read_chunks(&replay_dir, second_slot, 0, 3).unwrap();
+        assert_eq!(ctxmux_client::replay_bytes(&neighbor), b"x\xffy");
     }
 
     #[test]
@@ -14610,13 +13811,21 @@ mod tests {
         for (head, bytes) in heads.iter().zip([&first, &second]) {
             assert_eq!(head.load(Ordering::Acquire), bytes.len() as u64);
         }
-        let rows: i64 = store
-            .connection
-            .query_row("SELECT count(*) FROM replay_chunks", [], |row| row.get(0))
+        let group = super::replay_groups::read_exact(&store.connection, 1)
+            .unwrap()
             .unwrap();
+        let positions =
+            super::replay_coordinates::decode(&group.coordinates, group.physical_end, |_| true)
+                .unwrap();
+        assert_eq!(
+            positions.len(),
+            4,
+            "all source extents share one sync and one coordinate record"
+        );
         assert!(
-            rows > 2,
-            "the test must exercise multiple payload rows per Run"
+            super::replay_groups::read_exact(&store.connection, 2)
+                .unwrap()
+                .is_none()
         );
         drop(store);
         let (_, recovered) = StateStore::open(
@@ -14683,7 +13892,7 @@ mod tests {
             .connection
             .execute_batch(
                 "CREATE TEMP TRIGGER abort_replay
-            BEFORE INSERT ON replay_chunks BEGIN
+            BEFORE INSERT ON replay_groups BEGIN
                 SELECT RAISE(ROLLBACK, 'injected automatic rollback'); END",
             )
             .unwrap();
@@ -15101,76 +14310,108 @@ mod tests {
         assert!(!persistence.is_failed());
     }
 
-    fn replay_range_fixture(extents: usize) -> (TempDir, Connection, RunId, u64, Vec<u8>) {
-        use std::io::Write;
-
-        let directory = TempDir::new().unwrap();
-        let mut connection = test_connection();
-        let id = RunId::new();
-        let floor = 100_u64;
+    fn replay_range_fixture(extents: usize) -> (TempDir, StateStore, RunId, u64, Vec<u8>) {
+        let temp = TempDir::new().unwrap();
+        let (mut store, _) = StateStore::open(
+            &temp.path().join("state"),
+            &AdmissionLimits::OPERATIONAL,
+            None,
+            Arc::new(PersistenceTestHooks::default()),
+        )
+        .unwrap();
+        let [id, neighbor] = insert_valid_replay_test_runs(&mut store);
+        let floor = 100;
         let bytes: Vec<u8> = (0..extents * 8)
             .map(|index| b'a' + u8::try_from(index % 26).unwrap())
             .collect();
+        let tx = store.connection.transaction().unwrap();
+        tx.execute(
+            "UPDATE runs SET durable_first_available_byte=?2,replay_truncated=1 WHERE id=?1",
+            params![id.to_string(), i64::try_from(floor).unwrap()],
+        )
+        .unwrap();
+        let slot: i64 = tx
+            .query_row(
+                "SELECT owner_slot FROM replay_owners WHERE retained_run_id=?1",
+                [id.to_string()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let neighbor_slot: i64 = tx
+            .query_row(
+                "SELECT owner_slot FROM replay_owners WHERE retained_run_id=?1",
+                [neighbor.to_string()],
+                |row| row.get(0),
+            )
+            .unwrap();
         let split = extents / 2;
-        let names = [
-            format!("replay-{}.bin", uuid::Uuid::new_v4()),
-            format!("replay-{}.bin", uuid::Uuid::new_v4()),
-            format!("replay-{}.bin", uuid::Uuid::new_v4()),
+        let frozen = format!("replay-{}.bin", uuid::Uuid::new_v4());
+        let files = [
+            (&frozen, 0..split),
+            (&store.replay_file, split..extents - 1),
+            (&store.replay_file, extents - 1..extents),
         ];
-        for (name, payload) in
-            names
-                .iter()
-                .zip([&bytes[..split * 8], &bytes[split * 8..], b"zz".as_slice()])
-        {
-            OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .mode(0o600)
-                .open(directory.path().join(name))
-                .unwrap()
-                .write_all(payload)
-                .unwrap();
-        }
-        let transaction = connection.transaction().unwrap();
-        insert_test_run(&transaction, id, "exited", 1);
-        {
-            let mut insert = transaction.prepare(
-                "INSERT INTO replay_chunks (run_id,start_byte,end_byte,data_file,data_offset,data_bytes)
-                 VALUES (?1,?2,?2+8,?3,?4,8)",
-            ).unwrap();
-            for index in 0..extents {
-                let (file, offset) = if index < split {
-                    (&names[0], index * 8)
-                } else {
-                    (&names[1], (index - split) * 8)
-                };
-                insert
-                    .execute(params![
-                        id.to_string(),
-                        i64::try_from(floor).unwrap() + i64::try_from(index * 8).unwrap(),
-                        file,
-                        i64::try_from(offset).unwrap(),
-                    ])
+        for (index, (name, range)) in files.into_iter().enumerate() {
+            let start = if index == 2 {
+                u64::try_from((extents - split - 1) * 8).unwrap()
+            } else {
+                0
+            };
+            let mut positions: Vec<_> = range
+                .clone()
+                .map(|extent| super::replay_coordinates::Extent {
+                    slot: u64::try_from(slot).unwrap(),
+                    start: floor + u64::try_from(extent * 8).unwrap(),
+                    bytes: 8,
+                })
+                .collect();
+            let input = &bytes[range.start * 8..range.end * 8];
+            let file_path = store.replay_dir.join(name);
+            if index == 2 {
+                use std::io::Write;
+                let mut output = OpenOptions::new().append(true).open(file_path).unwrap();
+                output.write_all(input).unwrap();
+                output.write_all(b"zz").unwrap();
+                positions.push(super::replay_coordinates::Extent {
+                    slot: u64::try_from(neighbor_slot).unwrap(),
+                    start: 0,
+                    bytes: 2,
+                });
+            } else {
+                use std::io::Write;
+                OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .mode(0o600)
+                    .open(file_path)
+                    .unwrap()
+                    .write_all(input)
                     .unwrap();
             }
+            let physical_end =
+                start + u64::try_from(input.len()).unwrap() + if index == 2 { 2 } else { 0 };
+            super::replay_groups::insert(
+                &tx,
+                &super::replay_groups::Group {
+                    ordinal: i64::try_from(index + 1).unwrap(),
+                    generation: name.clone(),
+                    physical_end,
+                    coordinates: super::replay_coordinates::encode(start, positions).unwrap(),
+                },
+            )
+            .unwrap();
         }
-        // A different Run has a closer start coordinate than the target's
-        // containing extent. Its coordinate must never select our seek anchor.
-        let other = RunId::new();
-        insert_test_run(&transaction, other, "exited", 1);
-        let other_start = floor + u64::try_from(bytes.len()).unwrap() - 14;
-        transaction.execute(
-            "INSERT INTO replay_chunks (run_id,start_byte,end_byte,data_file,data_offset,data_bytes)
-             VALUES (?1,?2,?2+2,?3,0,2)",
-            params![other.to_string(), i64::try_from(other_start).unwrap(), &names[2]],
-        ).unwrap();
-        transaction.commit().unwrap();
-        (directory, connection, id, floor, bytes)
+        tx.commit().unwrap();
+        store.packed =
+            super::packed_replay::recover(&store.connection, &store.replay_dir, &store.replay_file)
+                .unwrap();
+        (temp, store, id, floor, bytes)
     }
 
     #[test]
     fn replay_range_preserves_partial_extents_clipped_prefix_and_file_changes() {
-        let (directory, connection, id, floor, bytes) = replay_range_fixture(6);
+        let (_temp, store, id, floor, bytes) = replay_range_fixture(6);
         let head = floor + u64::try_from(bytes.len()).unwrap();
         for (from, to) in [
             (floor - 4, floor + 3),
@@ -15182,93 +14423,31 @@ mod tests {
             (head + 4, head + 8),
             (floor, floor),
         ] {
-            let chunks = super::load_replay_chunks_range(
-                &connection,
-                directory.path(),
-                &id.to_string(),
-                from,
-                to,
-            )
-            .unwrap();
+            let page = store.read_packed_page(id, from, to).unwrap();
             let start = from.max(floor).min(head);
             let end = to.max(floor).min(head);
             let expected = &bytes
                 [usize::try_from(start - floor).unwrap()..usize::try_from(end - floor).unwrap()];
             assert_eq!(
-                ctxmux_client::replay_bytes(&chunks),
+                ctxmux_client::replay_bytes(&page.chunks),
                 expected,
                 "{from}..{to}"
             );
-            if let Some(first) = chunks.first() {
+            assert_eq!(page.truncated, from < floor);
+            if let Some(first) = page.chunks.first() {
                 assert_eq!(first.start_byte, start);
-                assert_eq!(chunks.last().unwrap().end_byte, end);
-            }
-            if from >= floor && to <= head && from < to {
-                assert!(
-                    super::stored_range_matches_in(
-                        &connection,
-                        directory.path(),
-                        &id.to_string(),
-                        i64::try_from(from).unwrap(),
-                        i64::try_from(to).unwrap(),
-                        expected,
-                    )
-                    .unwrap()
-                );
-                let mut changed = expected.to_vec();
-                changed[0] ^= 1;
-                assert!(
-                    !super::stored_range_matches_in(
-                        &connection,
-                        directory.path(),
-                        &id.to_string(),
-                        i64::try_from(from).unwrap(),
-                        i64::try_from(to).unwrap(),
-                        &changed,
-                    )
-                    .unwrap()
-                );
+                assert_eq!(page.chunks.last().unwrap().end_byte, end);
             }
         }
-        assert!(
-            !super::stored_range_matches_in(
-                &connection,
-                directory.path(),
-                &id.to_string(),
-                99,
-                103,
-                b"zabc",
-            )
-            .unwrap()
-        );
-        assert!(
-            super::load_replay_chunks_range(
-                &connection,
-                directory.path(),
-                &RunId::new().to_string(),
-                floor,
-                head,
-            )
-            .unwrap()
-            .is_empty()
-        );
-        connection
-            .execute(
-                "DELETE FROM replay_chunks WHERE run_id=?1 AND start_byte=?2",
-                params![id.to_string(), i64::try_from(floor + 24).unwrap()],
-            )
+        assert!(store.read_packed_page(RunId::new(), floor, head).is_err());
+        // The last saved group cannot conceal the missing logical interval.
+        store
+            .connection
+            .execute("DELETE FROM replay_groups WHERE ordinal=2", [])
             .unwrap();
         assert!(
-            !super::stored_range_matches_in(
-                &connection,
-                directory.path(),
-                &id.to_string(),
-                120,
-                136,
-                &bytes[20..36],
-            )
-            .unwrap(),
-            "a missing extent cannot acknowledge already stored bytes"
+            super::packed_replay::recover(&store.connection, &store.replay_dir, &store.replay_file)
+                .is_err()
         );
     }
 
@@ -15276,156 +14455,87 @@ mod tests {
     fn replay_range_query_work_does_not_scan_unrelated_retained_prefix() {
         let mut previous = None;
         for extents in [256, 32_768] {
-            let (directory, connection, id, floor, bytes) = replay_range_fixture(extents);
-            let steps = Arc::new(AtomicU64::new(0));
-            let observed = Arc::clone(&steps);
-            connection
-                .progress_handler(
-                    1,
-                    Some(move || {
-                        observed.fetch_add(1, Ordering::Relaxed);
-                        false
-                    }),
-                )
-                .unwrap();
+            let (_temp, store, id, floor, bytes) = replay_range_fixture(extents);
+            let slot = store.replay_owner_slot(id).unwrap();
+            let steps = count_retirement_steps(&store.connection);
             let head = floor + u64::try_from(bytes.len()).unwrap();
             let from = head - 13;
             let to = head - 2;
             let expected = &bytes[bytes.len() - 13..bytes.len() - 2];
-            let chunks = super::load_replay_chunks_range(
-                &connection,
-                directory.path(),
-                &id.to_string(),
-                from,
-                to,
-            )
-            .unwrap();
-            assert_eq!(ctxmux_client::replay_bytes(&chunks), expected);
+            let page = store.read_packed_page(id, from, to).unwrap();
+            assert_eq!(ctxmux_client::replay_bytes(&page.chunks), expected);
             let read_steps = steps.swap(0, Ordering::Relaxed);
-            assert!(
-                super::stored_range_matches_in(
-                    &connection,
-                    directory.path(),
-                    &id.to_string(),
-                    i64::try_from(from).unwrap(),
-                    i64::try_from(to).unwrap(),
-                    expected,
-                )
+            let ranges: Vec<_> = store
+                .packed
+                .index
+                .read_ranges(slot, from, to)
                 .unwrap()
-            );
-            let match_steps = steps.load(Ordering::Relaxed);
-            connection
-                .progress_handler(0, None::<fn() -> bool>)
+                .collect();
+            assert_eq!(ranges.len(), 2);
+            let chunks = store
+                .packed
+                .read_chunks(&store.replay_dir, slot, from, to)
                 .unwrap();
-            // This bounds SQLite work for the same three returned extents,
-            // not product history size or elapsed startup time. Restoring the
-            // prefix scan executes over 1,500 VM steps even in the small case.
-            assert!(
-                read_steps < 1_000,
-                "{extents}: replay read used {read_steps} VM steps"
+            assert_eq!(ctxmux_client::replay_bytes(&chunks), expected);
+            assert_eq!(
+                steps.load(Ordering::Relaxed),
+                0,
+                "saved lookup does not scan SQLite"
             );
-            assert!(
-                match_steps < 1_000,
-                "{extents}: byte comparison used {match_steps} VM steps"
-            );
-            if let Some((previous_read, previous_match)) = previous {
+            assert!(read_steps < 1_000, "{extents}: took {read_steps} VM steps");
+            if let Some(previous_read) = previous {
                 assert!(read_steps <= previous_read * 2);
-                assert!(match_steps <= previous_match * 2);
             }
-            println!(
-                "replay range cost: extents={extents} read_steps={read_steps} match_steps={match_steps}"
-            );
-            previous = Some((read_steps, match_steps));
+            previous = Some(read_steps);
         }
     }
 
     #[test]
     fn global_retention_sheds_exact_excess_across_large_and_single_extents() {
-        for (payload_bytes, added_bytes, limit) in [(65_536, 1, 65_536), (100, 1, 100)] {
-            let mut connection = test_connection();
-            let transaction = connection.transaction().unwrap();
-            let first = RunId::new();
-            insert_test_run(&transaction, first, "running", 1);
-            append_replay(
-                &transaction,
-                first,
-                &replay(vec![chunk(0, &vec![b'a'; payload_bytes])]),
+        for payload_bytes in [65_536, 100] {
+            let temp = TempDir::new().unwrap();
+            let (mut store, _) = StateStore::open(
+                &temp.path().join("state"),
+                &AdmissionLimits::OPERATIONAL,
+                None,
+                Arc::new(PersistenceTestHooks::default()),
             )
             .unwrap();
-            let second = if payload_bytes == 100 {
-                let id = RunId::new();
-                insert_test_run(&transaction, id, "running", 1);
-                id
-            } else {
-                first
-            };
-            let next_start = if second == first {
-                payload_bytes as u64
-            } else {
-                0
-            };
-            append_replay(
-                &transaction,
-                second,
-                &replay(vec![chunk(next_start, &vec![b'b'; added_bytes])]),
-            )
-            .unwrap();
-            assert!(prune_global_replay_to(&transaction, limit).unwrap());
-            let retained: i64 = transaction
-                .query_row("SELECT sum(replay_bytes) FROM runs", [], |row| row.get(0))
+            let [first, other] = insert_valid_replay_test_runs(&mut store);
+            let limit = u64::try_from(payload_bytes).unwrap();
+            store
+                .append_batch(&[(
+                    first,
+                    replay(vec![chunk(0, &vec![b'a'; payload_bytes])]),
+                    Arc::new(AtomicU64::new(0)),
+                )])
                 .unwrap();
-            assert_eq!(
-                retained,
-                i64::try_from(limit).unwrap(),
-                "extent/fair-share boundaries cannot discard funded bytes"
-            );
-            let (oldest, head): (i64,i64) = transaction.query_row("SELECT durable_first_available_byte,durable_output_bytes FROM runs WHERE id=?1", [first.to_string()], |row| Ok((row.get(0)?,row.get(1)?))).unwrap();
-            assert_eq!(oldest, 1);
-            let chunks = super::load_replay_chunks_range(
-                &transaction,
-                super::test_replay_dir(),
-                &first.to_string(),
-                1,
-                u64::try_from(head).unwrap(),
-            )
-            .unwrap();
+            let (next, from) = if payload_bytes == 100 {
+                (other, 0)
+            } else {
+                (first, limit)
+            };
+            store
+                .append_batch(&[(
+                    next,
+                    replay(vec![chunk(from, b"b")]),
+                    Arc::new(AtomicU64::new(from)),
+                )])
+                .unwrap();
+            retire_replay_to(&mut store, limit);
+            let (head, floor, _) = store.replay_window(first).unwrap();
+            assert_eq!(floor, 1);
             let mut expected = vec![b'a'; payload_bytes - 1];
-            if second == first {
+            if next == first {
                 expected.push(b'b');
             }
             assert_eq!(
-                chunks
-                    .iter()
-                    .flat_map(|chunk| chunk.data.iter().copied())
-                    .collect::<Vec<_>>(),
+                ctxmux_client::replay_bytes(
+                    &store.read_packed_page(first, 0, head).unwrap().chunks
+                ),
                 expected
             );
         }
-    }
-
-    fn insert_retirement_fixture(
-        transaction: &rusqlite::Transaction<'_>,
-        sizes: &[i64],
-        file: &str,
-        physical: &mut i64,
-    ) -> RunId {
-        let id = RunId::new();
-        let metadata = insert_test_run(transaction, id, "running", 0);
-        let mut head = 0;
-        for bytes in sizes {
-            transaction.execute(
-                "INSERT INTO replay_chunks(run_id,start_byte,end_byte,data_file,data_offset,data_bytes)
-                 VALUES(?1,?2,?3,?4,?5,?6)",
-                params![id.to_string(), head, head + bytes, file, *physical, bytes],
-            ).unwrap();
-            head += bytes;
-            *physical += bytes;
-        }
-        transaction.execute(
-            "UPDATE runs SET durable_output_bytes=?2,replay_bytes=?2,metadata_bytes=?3 WHERE id=?1",
-            params![id.to_string(), head, metadata],
-        ).unwrap();
-        id
     }
 
     fn count_retirement_steps(connection: &Connection) -> Arc<AtomicU64> {
@@ -15443,151 +14553,80 @@ mod tests {
         steps
     }
 
+    fn fixture_replay_index(
+        layout: impl IntoIterator<Item = (u64, Vec<u64>)>,
+    ) -> super::replay_index::ReplayIndex {
+        let mut index = super::replay_index::ReplayIndex::default();
+        let mut ordinal = 0;
+        for (slot, extents) in layout {
+            index.admit(slot, 0).unwrap();
+            let mut start = 0;
+            for bytes in extents {
+                ordinal += 1;
+                index
+                    .append(
+                        ordinal,
+                        super::replay_coordinates::Position {
+                            logical: super::replay_coordinates::Extent { slot, start, bytes },
+                            physical: 0,
+                        },
+                    )
+                    .unwrap();
+                start += bytes;
+            }
+        }
+        index
+    }
+
     #[test]
     fn per_run_retirement_seeks_only_the_affected_prefix() {
         for extents in [512, 32_768] {
-            let mut connection = test_connection();
-            let tx = connection.transaction().unwrap();
-            let id =
-                insert_retirement_fixture(&tx, &vec![8; extents], "replay-fixture.bin", &mut 0);
-            tx.commit().unwrap();
-            let mut floor = 0;
-            let mut retained = i64::try_from(extents * 8).unwrap();
-            let limit = u64::try_from(retained - 1).unwrap();
-            let steps = count_retirement_steps(&connection);
-            assert!(
-                super::prune_run_replay_to(
-                    &connection,
-                    id,
-                    &id.to_string(),
-                    &mut floor,
-                    &mut retained,
-                    limit
-                )
-                .unwrap()
+            let mut index = fixture_replay_index([(1, vec![8; extents])]);
+            assert_eq!(
+                index.select_retirement(1, Some(1), 1, true),
+                HashMap::from([(1, 1)])
             );
-            let work = steps.load(Ordering::Relaxed);
-            connection
-                .progress_handler(0, None::<fn() -> bool>)
-                .unwrap();
-            assert!(
-                work < 1000,
-                "one clipped byte scanned retained suffix: extents={extents}, steps={work}"
-            );
-            assert_eq!(floor, 1);
-            assert_eq!(retained, i64::try_from(limit).unwrap());
-            let first: (i64,i64,i64) = connection.query_row(
-                "SELECT start_byte,data_offset,data_bytes FROM replay_chunks WHERE run_id=?1 ORDER BY start_byte LIMIT 1",
-                [id.to_string()], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
-            ).unwrap();
-            assert_eq!(first, (1, 1, 7));
-            println!("per-Run retirement: extents={extents} steps={work}");
+            index.retire_prefix(1, 1).unwrap();
+            let head = u64::try_from(extents * 8).unwrap();
+            assert_eq!(index.head_and_floor(1), Some((head, 1)));
+            assert_eq!(index.retained_bytes(), head - 1);
+            let first = index.read_ranges(1, 1, 8).unwrap().next().unwrap();
+            assert_eq!((first.start, first.physical, first.bytes), (1, 1, 7));
         }
     }
 
     #[test]
     fn exact_run_pressure_reclamation_skips_unrelated_extents() {
         for extents in [512, 32_768] {
-            let temp = TempDir::new().unwrap();
-            let (mut store, _) = StateStore::open(
-                &temp.path().join("state"),
-                &AdmissionLimits::OPERATIONAL,
-                None,
-                Arc::new(PersistenceTestHooks::default()),
-            )
-            .unwrap();
-            let tx = store.connection.transaction().unwrap();
-            let mut physical = 0;
-            let neighbor = insert_retirement_fixture(
-                &tx,
-                &vec![8; extents],
-                &store.replay_file,
-                &mut physical,
+            let mut index = fixture_replay_index([(1, vec![8; extents]), (2, vec![8, 8])]);
+            assert_eq!(
+                index.select_retirement(1, Some(2), 1, true),
+                HashMap::from([(2, 1)])
             );
-            let target = insert_retirement_fixture(&tx, &[8, 8], &store.replay_file, &mut physical);
-            tx.commit().unwrap();
-            fs::write(
-                store.replay_dir.join(&store.replay_file),
-                vec![b'x'; usize::try_from(physical).unwrap()],
-            )
-            .unwrap();
-            store.truncate_wal_to_zero().unwrap();
-            let steps = count_retirement_steps(&store.connection);
-            assert!(
-                store
-                    .reclaim_confirmed_prefix(1, Some(&target.to_string()))
-                    .unwrap()
+            index.retire_prefix(2, 1).unwrap();
+            assert_eq!(index.head_and_floor(2), Some((16, 1)));
+            assert_eq!(
+                index.head_and_floor(1),
+                Some((u64::try_from(extents * 8).unwrap(), 0))
             );
-            let work = steps.load(Ordering::Relaxed);
-            store
-                .connection
-                .progress_handler(0, None::<fn() -> bool>)
-                .unwrap();
-            assert!(
-                work < 5000,
-                "exact Run pressure scanned neighbors: extents={extents}, steps={work}"
-            );
-            for (id, expected_floor, expected_bytes) in [
-                (target, 1, 15),
-                (neighbor, 0, i64::try_from(extents * 8).unwrap()),
-            ] {
-                let actual: (i64, i64) = store
-                    .connection
-                    .query_row(
-                        "SELECT durable_first_available_byte,replay_bytes FROM runs WHERE id=?1",
-                        [id.to_string()],
-                        |row| Ok((row.get(0)?, row.get(1)?)),
-                    )
-                    .unwrap();
-                assert_eq!(actual, (expected_floor, expected_bytes));
-            }
-            println!("exact Run pressure: unrelated_extents={extents} steps={work}");
         }
     }
 
     #[test]
-    fn global_retirement_does_not_rescan_skipped_singletons() {
+    fn global_retirement_keeps_singletons_when_older_extents_have_successors() {
         for singletons in [128, 2048] {
-            let mut connection = test_connection();
-            let tx = connection.transaction().unwrap();
-            let mut physical = 0;
-            for _ in 0..singletons {
-                insert_retirement_fixture(&tx, &[8], "replay-fixture.bin", &mut physical);
-            }
-            let target =
-                insert_retirement_fixture(&tx, &[8; 33], "replay-fixture.bin", &mut physical);
-            tx.commit().unwrap();
-            let limit = u64::try_from(physical - 32 * 8).unwrap();
+            let target = singletons + 1;
+            let index = fixture_replay_index(
+                (1..=singletons)
+                    .map(|slot| (slot, vec![8]))
+                    .chain([(target, vec![8; 33])]),
+            );
+            let limit = index.retained_bytes() - 32 * 8;
             for _ in 0..2 {
-                let tx = connection.transaction().unwrap();
-                let steps = count_retirement_steps(&tx);
-                assert!(super::prune_global_replay_with_row_funding(&tx, limit, 33).unwrap());
-                let work = steps.load(Ordering::Relaxed);
-                tx.progress_handler(0, None::<fn() -> bool>).unwrap();
-                assert!(
-                    work < u64::try_from(singletons * 35 + 15_000).unwrap(),
-                    "global retirement revisited singleton prefix: singletons={singletons}, steps={work}"
-                );
-                let actual: (i64, i64) = tx
-                    .query_row(
-                        "SELECT durable_first_available_byte,replay_bytes FROM runs WHERE id=?1",
-                        [target.to_string()],
-                        |row| Ok((row.get(0)?, row.get(1)?)),
-                    )
-                    .unwrap();
-                assert_eq!(actual, (256, 8));
-                assert_eq!(
-                    tx.query_row(
-                        "SELECT count(*) FROM runs WHERE durable_first_available_byte!=0",
-                        [],
-                        |row| row.get::<_, i64>(0)
-                    )
-                    .unwrap(),
-                    1
-                );
-                println!("global ordinal retirement: singletons={singletons} steps={work}");
-                // A second attempt must start from the original committed cut.
-                tx.rollback().unwrap();
+                let plan = index.select_aggregate_retirement(limit, 33, &[]);
+                assert_eq!(plan.floors, HashMap::from([(target, 256)]));
+                assert_eq!(plan.remaining_excess, 0);
+                assert_eq!(index.head_and_floor(target), Some((264, 0)));
             }
         }
     }
@@ -15595,41 +14634,11 @@ mod tests {
     #[test]
     fn global_fair_share_selects_one_funded_candidate_batch() {
         for singletons in [128, 2048] {
-            let mut connection = test_connection();
-            let tx = connection.transaction().unwrap();
-            let mut physical = 0;
-            for _ in 0..singletons {
-                insert_retirement_fixture(&tx, &[1000], "replay-fixture.bin", &mut physical);
-            }
-            tx.commit().unwrap();
-            let steps = count_retirement_steps(&connection);
-            assert!(
-                !super::prune_global_replay_with_row_funding(
-                    &connection,
-                    u64::try_from(singletons * 999).unwrap(),
-                    33
-                )
-                .unwrap()
-            );
-            let work = steps.load(Ordering::Relaxed);
-            connection
-                .progress_handler(0, None::<fn() -> bool>)
-                .unwrap();
-            assert!(
-                work < u64::try_from(singletons * 70 + 20_000).unwrap(),
-                "fair-share selected the fleet repeatedly: singletons={singletons}, steps={work}"
-            );
-            assert_eq!(connection.query_row("SELECT count(*) FROM replay_chunks WHERE ordinal<=32 AND start_byte=1 AND data_bytes=999",[],|row|row.get::<_,i64>(0)).unwrap(),32);
-            assert_eq!(
-                connection
-                    .query_row("SELECT sum(start_byte) FROM replay_chunks", [], |row| row
-                        .get::<_, i64>(
-                        0
-                    ))
-                    .unwrap(),
-                32
-            );
-            println!("global fair-share retirement: singletons={singletons} steps={work}");
+            let index = fixture_replay_index((1..=singletons).map(|slot| (slot, vec![1000])));
+            let plan = index.select_aggregate_retirement(singletons * 999, 33, &[]);
+            assert_eq!(plan.floors, (1..=33).map(|slot| (slot, 1)).collect());
+            assert_eq!(plan.remaining_excess, singletons - 33);
+            assert_eq!(index.retained_bytes(), singletons * 1000);
         }
     }
 
@@ -15643,24 +14652,14 @@ mod tests {
             (vec![4, 4, 4], 9, 2, vec![3, 3, 4], false),
             (vec![9, 5, 2], 15, 3, vec![8, 5, 2], true),
         ] {
-            let mut connection = test_connection();
-            let tx = connection.transaction().unwrap();
-            let mut physical = 0;
-            let ids: Vec<_> = sizes
-                .iter()
-                .map(|size| {
-                    insert_retirement_fixture(&tx, &[*size], "replay-fixture.bin", &mut physical)
-                })
-                .collect();
-            tx.commit().unwrap();
-            assert_eq!(
-                super::trim_oldest_row(&connection, limit, funding).unwrap(),
-                complete
-            );
-            for (id, bytes) in ids.iter().zip(expected) {
-                let (retained,floor,head): (i64,i64,i64) = connection.query_row("SELECT replay_bytes,durable_first_available_byte,durable_output_bytes FROM runs WHERE id=?1",[id.to_string()],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?))).unwrap();
-                assert_eq!(retained, bytes);
-                assert_eq!(floor, head - bytes);
+            let index = fixture_replay_index((1..).zip(sizes.iter().map(|&size| vec![size])));
+            let plan = index.select_aggregate_retirement(limit, funding, &[]);
+            assert_eq!(plan.remaining_excess == 0, complete);
+            for ((slot, head), retained) in (1..).zip(sizes).zip(expected) {
+                assert_eq!(
+                    plan.floors.get(&slot).copied().unwrap_or(0),
+                    head - retained
+                );
             }
         }
     }
@@ -15843,16 +14842,18 @@ mod tests {
         .unwrap();
         let transaction = store.connection.transaction().unwrap();
         let metadata = insert_test_run(&transaction, id, "running", 0);
-        {
-            let mut insert = transaction.prepare("INSERT INTO replay_chunks (run_id, start_byte, end_byte, data_file, data_offset, data_bytes) VALUES (?1, ?2, ?2+1, ?3, ?2, 1)").unwrap();
-            for index in 0..extents {
-                insert
-                    .execute(params![id.to_string(), index, &store.replay_file])
-                    .unwrap();
-            }
-        }
-        transaction.execute("UPDATE runs SET durable_output_bytes=?2, replay_bytes=?2, metadata_bytes=?3 WHERE id=?1",
-            params![id.to_string(), extents, metadata]).unwrap();
+        seed_one_byte_groups(
+            &transaction,
+            id,
+            &store.replay_file,
+            (0..u64::try_from(extents).unwrap()).map(|byte| (byte, byte)),
+        );
+        transaction
+            .execute(
+                "UPDATE runs SET metadata_bytes=?2 WHERE id=?1",
+                params![id.to_string(), metadata],
+            )
+            .unwrap();
         transaction.commit().unwrap();
         store.truncate_wal_to_zero_with_shutdown(None).unwrap();
         drop(store);
@@ -15905,103 +14906,83 @@ mod tests {
     #[test]
     fn fragmented_global_first_probe_is_bounded_by_original_wal_funding() {
         let temp = TempDir::new().unwrap();
-        let extents = 121_733_i64;
+        let state_dir = temp.path().join("state");
+        let extents = 121_733_u64;
         let resources = ResourceLimits {
             wal_checkpoint_bytes: 1024 * 1024,
-            durable_replay_bytes: Some(u64::try_from(extents).unwrap()),
+            durable_replay_bytes: Some(extents),
             ..ResourceLimits::DEFAULT
         };
         let (mut store, _) = StateStore::open(
-            &temp.path().join("state"),
+            &state_dir,
             &AdmissionLimits::from(resources),
             None,
             Arc::new(PersistenceTestHooks::default()),
         )
         .unwrap();
-        let historical = RunId::new();
-        let fresh = RunId::new();
-        fs::write(
-            store.replay_dir.join(&store.replay_file),
-            vec![b'x'; usize::try_from(extents).unwrap()],
-        )
-        .unwrap();
+        let [historical, fresh] = insert_valid_replay_test_runs(&mut store);
+        let slot = store.replay_owner_slot(historical).unwrap();
+        let history_path = store.replay_dir.join(&store.replay_file);
+        fs::write(&history_path, vec![b'x'; usize::try_from(extents).unwrap()]).unwrap();
+        fs::File::open(&history_path).unwrap().sync_data().unwrap();
+
+        // One real coordinate row per byte keeps the established fragmentation
+        // and proves the very first append turn is funded by the original WAL.
         let transaction = store.connection.transaction().unwrap();
-        for id in [historical, fresh] {
-            let metadata = insert_test_run(
-                &transaction,
-                id,
-                if id == historical {
-                    "exited"
-                } else {
-                    "running"
-                },
-                0,
-            );
-            transaction
-                .execute(
-                    "UPDATE runs SET metadata_bytes=?2 WHERE id=?1",
-                    params![id.to_string(), metadata],
-                )
-                .unwrap();
-        }
-        {
-            let mut insert = transaction.prepare("INSERT INTO replay_chunks (run_id,start_byte,end_byte,data_file,data_offset,data_bytes) VALUES (?1,?2,?2+1,?3,?2,1)").unwrap();
-            for byte in 0..extents {
-                insert
-                    .execute(params![historical.to_string(), byte, &store.replay_file])
-                    .unwrap();
-            }
-        }
-        transaction
-            .execute(
-                "UPDATE runs SET durable_output_bytes=?2,replay_bytes=?2 WHERE id=?1",
-                params![historical.to_string(), extents],
+        for byte in 0..extents {
+            let encoded = super::replay_coordinates::encode(
+                byte,
+                [super::replay_coordinates::Extent {
+                    slot,
+                    start: byte,
+                    bytes: 1,
+                }],
             )
             .unwrap();
+            super::replay_groups::insert(
+                &transaction,
+                &super::replay_groups::Group {
+                    ordinal: i64::try_from(byte + 1).unwrap(),
+                    generation: store.replay_file.clone(),
+                    physical_end: byte + 1,
+                    coordinates: encoded,
+                },
+            )
+            .unwrap();
+        }
         transaction.commit().unwrap();
+        store.packed =
+            super::packed_replay::recover(&store.connection, &store.replay_dir, &store.replay_file)
+                .unwrap();
         store.truncate_wal_to_zero_with_shutdown(None).unwrap();
         let head = Arc::new(AtomicU64::new(0));
         let payload = vec![b'y'; 70_013];
-        let result = store
-            .append_transaction_once(
-                &[(fresh, replay(vec![chunk(0, &payload)]), Arc::clone(&head))],
-                None,
-                None,
-            )
-            .unwrap();
         assert!(
-            !result,
-            "the full original retirement cannot fit one configured page turn"
-        );
-        let executions = store
-            .connection
-            .prepare_cached(super::GLOBAL_REPLAY_CANDIDATE_SQL)
-            .unwrap()
-            .get_status(rusqlite::StatementStatus::Run);
-        let funded =
-            i32::try_from(resources.wal_checkpoint_bytes / super::WAL_FRAME_BYTES).unwrap();
-        assert!(
-            executions > 0 && executions <= funded,
-            "first probe must not execute an unbounded historical retirement before page admission: executed={executions}, funded={funded}"
-        );
-        assert_eq!(head.load(Ordering::Acquire), 0);
-        assert_eq!(super::read_run_head(&store.connection, fresh).unwrap(), 0);
-        assert_eq!(
-            store
-                .connection
-                .query_row(
-                    "SELECT count(*) FROM replay_chunks WHERE run_id=?1",
-                    [historical.to_string()],
-                    |row| row.get::<_, i64>(0)
+            !store
+                .append_transaction_once(
+                    &[(fresh, replay(vec![chunk(0, &payload)]), Arc::clone(&head))],
+                    None,
+                    None,
                 )
-                .unwrap(),
-            extents,
-            "unadmitted first probe proves rollback of all original coordinates"
+                .unwrap()
         );
-        assert_eq!(
-            file_len(&store.replay_dir.join(&store.replay_file)).unwrap(),
-            u64::try_from(extents).unwrap()
+
+        let (through, floor, truncated) = store.replay_window(historical).unwrap();
+        let funded = resources.wal_checkpoint_bytes / super::WAL_FRAME_BYTES;
+        assert!(
+            floor > 0 && floor <= funded,
+            "retired {floor} extents with WAL funding for {funded}"
         );
+        assert_eq!(through, extents);
+        assert!(truncated);
+        assert_eq!(store.replay_window(fresh).unwrap(), (0, 0, false));
+        assert_eq!(head.load(Ordering::Acquire), 0);
+        assert_eq!(file_len(&history_path).unwrap(), extents);
+        assert!(file_len(&store.wal_path).unwrap() <= resources.wal_bytes());
+        let retained = store
+            .read_packed_page(historical, floor, floor + 4)
+            .unwrap();
+        assert_eq!(ctxmux_client::replay_bytes(&retained.chunks), b"xxxx");
     }
 
     #[test]
@@ -16082,22 +15063,6 @@ mod tests {
         drop(reads);
     }
 
-    fn pause_maintenance_turn(
-        persistence: &Persistence,
-    ) -> (mpsc::Receiver<()>, mpsc::SyncSender<()>) {
-        let (reached, received) = mpsc::sync_channel(1);
-        let (release, released) = mpsc::sync_channel(1);
-        assert!(
-            mutex_lock(&persistence.inner.test_hooks.maintenance_turn_barrier)
-                .replace(super::FinalizeTestBarrier {
-                    reached,
-                    release: released
-                })
-                .is_none()
-        );
-        (received, release)
-    }
-
     fn enqueue_staged_fixture(
         persistence: &Persistence,
         info: &RunInfo,
@@ -16128,9 +15093,9 @@ mod tests {
     #[test]
     #[allow(
         clippy::too_many_lines,
-        reason = "one controlled real fragmented schedule joins original funding, target dependency, round-robin fairness and barrier fence"
+        reason = "one fragmented history joins a held append, Finalize, staged replacement and barrier"
     )]
-    fn fragmented_maintenance_turns_preserve_funding_dependencies_and_barrier_fence() {
+    fn fragmented_history_preserves_finalize_dependencies_and_barrier_fence() {
         let temp = TempDir::new().unwrap();
         let state_dir = temp.path().join("state");
         let extents = 121_733_i64;
@@ -16157,7 +15122,14 @@ mod tests {
         let mut metadata = Vec::new();
         let mut terminal_metadata = Vec::new();
         for (index, id) in ids.iter().enumerate() {
-            metadata.push(u64::try_from(insert_test_run(&transaction, *id, "running", 0)).unwrap());
+            let bytes = insert_test_run(&transaction, *id, "running", 0);
+            transaction
+                .execute(
+                    "UPDATE runs SET metadata_bytes=?2 WHERE id=?1",
+                    params![id.to_string(), bytes],
+                )
+                .unwrap();
+            metadata.push(u64::try_from(bytes).unwrap());
             let (previous, epoch, spec): (String, String, String) = transaction
                 .query_row(
                     "SELECT state_json, source_epoch, spec_json FROM runs WHERE id=?1",
@@ -16177,21 +15149,14 @@ mod tests {
                 .unwrap(),
             );
             assert!(!previous.is_empty());
-            {
-                let mut insert = transaction.prepare("INSERT INTO replay_chunks (run_id,start_byte,end_byte,data_file,data_offset,data_bytes) VALUES (?1,?2,?2+1,?3,?4,1)").unwrap();
-                for byte in 0..extents {
-                    insert
-                        .execute(params![
-                            id.to_string(),
-                            byte,
-                            &store.replay_file,
-                            byte + i64::try_from(index).unwrap() * extents
-                        ])
-                        .unwrap();
-                }
-            }
-            transaction.execute("UPDATE runs SET durable_output_bytes=?2,replay_bytes=?2,metadata_bytes=?3 WHERE id=?1",
-                params![id.to_string(), extents, i64::try_from(metadata[index]).unwrap()]).unwrap();
+            let count = u64::try_from(extents).unwrap();
+            let offset = u64::try_from(index).unwrap() * count;
+            seed_one_byte_groups(
+                &transaction,
+                *id,
+                &store.replay_file,
+                (0..count).map(|byte| (byte, offset + byte)),
+            );
         }
         transaction.commit().unwrap();
         store.truncate_wal_to_zero_with_shutdown(None).unwrap();
@@ -16211,17 +15176,10 @@ mod tests {
         let a = persistence.recovered_run(start, metadata[0]);
         let b = persistence.recovered_run(start, metadata[1]);
         let payload = vec![b'y'; 70_013];
-        let (first_page, first_release) = pause_maintenance_turn(&persistence);
+        let (append_reached, release_append) = persistence.pause_next_append();
         expect_queued(a.append(ids[0], replay(vec![chunk(start, &payload)])));
-        first_page
-            .recv_timeout(Duration::from_secs(5))
-            .expect("first real reclamation transaction commits");
+        append_reached.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(a.durable_head(), start);
-        assert_eq!(
-            persistence.inner.queue_depth.load(Ordering::Acquire),
-            1,
-            "original append retains its funded slot while yielding"
-        );
         expect_queued(a.append(
             ids[0],
             replay(vec![chunk(start + payload.len() as u64, b"z")]),
@@ -16254,6 +15212,12 @@ mod tests {
             }));
             finalized.push(received);
         }
+        let independent = running_info(RunId::new());
+        let (independent_decision, decided) = mpsc::sync_channel(1);
+        independent_decision
+            .send(super::StageDecision::Commit)
+            .unwrap();
+        let ready = enqueue_staged_fixture(&persistence, &independent, Vec::new(), decided);
         let replacement = running_info(RunId::new());
         let (replacement_decision, decided) = mpsc::sync_channel(1);
         let dependent = enqueue_staged_fixture(
@@ -16266,64 +15230,25 @@ mod tests {
             )],
             decided,
         );
-        let independent = running_info(RunId::new());
-        let (independent_decision, decided) = mpsc::sync_channel(1);
-        independent_decision
-            .send(super::StageDecision::Commit)
-            .unwrap();
-        let ready = enqueue_staged_fixture(&persistence, &independent, Vec::new(), decided);
-        let (second_page, second_release) = pause_maintenance_turn(&persistence);
-        first_release.send(()).unwrap();
-        second_page.recv_timeout(Duration::from_secs(5)).unwrap();
-        let (third_page, third_release) = pause_maintenance_turn(&persistence);
-        second_release.send(()).unwrap();
-        third_page.recv_timeout(Duration::from_secs(5)).unwrap();
-        let (fourth_page, fourth_release) = pause_maintenance_turn(&persistence);
-        third_release.send(()).unwrap();
-        fourth_page.recv_timeout(Duration::from_secs(5)).unwrap_or_else(|error| {
-            let candidate_receipt = dependent.try_recv().ok().map(|result| result.err().map(|failure| failure.error.to_string()));
-            panic!("original page must remain available without candidate overtaking Finalize: {error}; owner failure={:?}; candidate receipt={candidate_receipt:?}", mutex_lock(&persistence.inner.failure));
-        });
-        assert!(
-            ready
-                .try_recv()
-                .expect("short C progresses between the two long original debts")
-                .is_ok()
-        );
         assert!(
             dependent.try_recv().is_err(),
-            "candidate replacement cannot overtake the original Finalize"
+            "the staged replacement must not cross the old terminal transaction"
         );
         assert!(
             finalized.iter().all(|reply| reply.try_recv().is_err()),
-            "neither terminal transition may ACK an uncommitted suffix"
+            "neither terminal transition may acknowledge an uncommitted suffix"
         );
         assert!(
             barrier.try_recv().is_err(),
-            "barrier cannot ACK the original prior append debt"
+            "barrier cannot acknowledge the earlier append before its commit"
         );
         assert_eq!(a.durable_head(), start);
         assert_eq!(b.durable_head(), start);
-        assert_eq!(
-            persistence.inner.queue_depth.load(Ordering::Acquire),
-            2,
-            "both original same-Run append slots remain funded across every page turn"
-        );
-        let slots = mutex_lock(&persistence.inner.lifecycle_slots);
-        let mut available = 0;
-        while slots.try_recv().is_ok() {
-            available += 1;
-        }
-        for _ in 0..available {
-            persistence.inner.lifecycle_release.try_send(()).unwrap();
-        }
-        drop(slots);
-        assert_eq!(
-            available,
-            super::LIFECYCLE_QUEUE_CAPACITY + 1 - 3,
-            "two unfinished Finalizes and the original dependent Start retain their admission; C alone releases its settled slot"
-        );
-        fourth_release.send(()).unwrap();
+        release_append.send(()).unwrap();
+        ready
+            .recv_timeout(Duration::from_secs(5))
+            .expect("independent Start")
+            .unwrap_or_else(|failure| panic!("independent Start failed: {}", failure.error));
         for received in finalized {
             received
                 .recv_timeout(Duration::from_secs(10))
@@ -16449,8 +15374,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(recovered[0].source_gap_after_byte, Some(16));
-        let page =
-            super::load_replay_page(&store.connection, &store.replay_dir, info.id, 8, 16).unwrap();
+        let page = store.read_packed_page(info.id, 8, 16).unwrap();
         assert_eq!(page.first_available_byte, 8);
         assert!(
             page.truncated,
@@ -16464,6 +15388,44 @@ mod tests {
             b"89abcdef"
         );
         assert!(super::source_gap_fact(r#"{"ctxmux_source_gap_after_byte":17}"#, 16).is_err());
+    }
+
+    fn seed_one_byte_groups(
+        connection: &Connection,
+        id: RunId,
+        file: &str,
+        ranges: impl IntoIterator<Item = (u64, u64)>,
+    ) {
+        let slot: i64 = connection
+            .query_row(
+                "SELECT owner_slot FROM replay_owners WHERE retained_run_id=?1",
+                [id.to_string()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let slot = u64::try_from(slot).unwrap();
+        let first_ordinal = super::replay_groups::next_ordinal(connection).unwrap();
+        for (ordinal, (logical, physical)) in (first_ordinal..).zip(ranges) {
+            let coordinates = super::replay_coordinates::encode(
+                physical,
+                [super::replay_coordinates::Extent {
+                    slot,
+                    start: logical,
+                    bytes: 1,
+                }],
+            )
+            .unwrap();
+            super::replay_groups::insert(
+                connection,
+                &super::replay_groups::Group {
+                    ordinal,
+                    generation: file.to_owned(),
+                    physical_end: physical + 1,
+                    coordinates,
+                },
+            )
+            .unwrap();
+        }
     }
 
     #[test]
@@ -16495,29 +15457,28 @@ mod tests {
         std::io::Write::write_all(&mut file, &vec![b'x'; usize::try_from(extents).unwrap()])
             .unwrap();
         file.sync_all().unwrap();
+        let source = store.replay_file.clone();
         let transaction = store.connection.transaction().unwrap();
         let metadata = insert_test_run(&transaction, id, "running", 0);
-        {
-            let mut insert = transaction
-                .prepare("INSERT INTO replay_chunks (run_id, start_byte, end_byte, data_file, data_offset, data_bytes) VALUES (?1, ?2, ?2 + 1, ?3, ?2 + ?4, 1)")
-                .unwrap();
-            for index in 0..extents {
-                insert
-                    .execute(params![
-                        id.to_string(),
-                        index,
-                        &store.replay_file,
-                        stale_prefix
-                    ])
-                    .unwrap();
-            }
-        }
-        transaction.execute(
-            "UPDATE runs SET durable_output_bytes = ?2, replay_bytes = ?2, metadata_bytes = ?3 WHERE id = ?1",
-            params![id.to_string(), extents, metadata],
-        ).unwrap();
+        transaction
+            .execute(
+                "UPDATE runs SET metadata_bytes=?2 WHERE id=?1",
+                params![id.to_string(), metadata],
+            )
+            .unwrap();
+        seed_one_byte_groups(
+            &transaction,
+            id,
+            &source,
+            (0..u64::try_from(extents).unwrap())
+                .map(|byte| (byte, byte + u64::try_from(stale_prefix).unwrap())),
+        );
         transaction.commit().unwrap();
         store.truncate_wal_to_zero_with_shutdown(None).unwrap();
+        store.publish_replay_generation().unwrap();
+        store.packed =
+            super::packed_replay::recover(&store.connection, &store.replay_dir, &store.replay_file)
+                .unwrap();
         store
             .maybe_compact_replay()
             .expect("compact many small extents");
@@ -16526,13 +15487,6 @@ mod tests {
             wal <= WAL_MAX_BYTES,
             "replay compaction exceeded the WAL budget: {wal} bytes"
         );
-        super::validate_replay_extents(
-            &store.connection,
-            &store.replay_dir,
-            &store.replay_file,
-            None,
-        )
-        .expect("all compacted extents remain valid");
         let recovered = load_recovered(&store.connection, &store.replay_dir).unwrap();
         assert_eq!(recovered.len(), 1);
         assert_eq!(
@@ -16922,7 +15876,10 @@ mod tests {
             if hybrid {
                 store
                     .connection
-                    .execute("UPDATE runs SET pid=987 WHERE id=?1", [ids[0].to_string()])
+                    .execute(
+                        "UPDATE replay_groups SET physical_end=physical_end+1 WHERE ordinal=1",
+                        [],
+                    )
                     .unwrap();
             } else {
                 let old = path.with_extension("held");
@@ -17033,6 +15990,71 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn unknown_retirement_fences_only_the_affected_replay_page() {
+        let temp = TempDir::new().unwrap();
+        let limits = AdmissionLimits::from(ResourceLimits {
+            durable_run_output_bytes: Some(5),
+            ..ResourceLimits::DEFAULT
+        });
+        let (persistence, _) =
+            Persistence::open_with_admission_limits(temp.path().join("state"), &limits, None)
+                .unwrap();
+        let first = running_info(RunId::new());
+        let other = running_info(RunId::new());
+        let output = persistence
+            .insert_start(&test_operation_key(first.id), &first)
+            .unwrap();
+        let neighbor = persistence
+            .insert_start(&test_operation_key(other.id), &other)
+            .unwrap();
+        expect_queued(output.append(first.id, replay(vec![chunk(0, b"first")])));
+        expect_queued(neighbor.append(other.id, replay(vec![chunk(0, b"peer!")])));
+        persistence.barrier().unwrap();
+        let hooks = &persistence.inner.test_hooks;
+        hooks.suppress_idle_fold.store(true, Ordering::Release);
+        hooks
+            .maintenance_probe_unavailable
+            .store(true, Ordering::Release);
+        hooks
+            .maintenance_error_committed
+            .store(true, Ordering::Release);
+        hooks
+            .maintenance_commits_before_error
+            .store(1, Ordering::Release);
+        expect_queued(output.append(first.id, replay(vec![chunk(5, b"tail")])));
+        wait_for_persistence(
+            || persistence.is_failed(),
+            "original retirement witness is unavailable",
+        );
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let denied = rt
+            .block_on(output.read_replay_page(first.id, 0, 9))
+            .unwrap_err();
+        assert!(denied.to_string().contains("unresolved"), "{denied}");
+        let peer = rt
+            .block_on(neighbor.read_replay_page(other.id, 0, 5))
+            .unwrap();
+        assert_eq!(ctxmux_client::replay_bytes(&peer.chunks), b"peer!");
+        hooks
+            .maintenance_probe_unavailable
+            .store(false, Ordering::Release);
+        wait_for_persistence(
+            || !persistence.is_failed() && output.durable_head.load(Ordering::Acquire) == 9,
+            "the same owner confirms the original transaction",
+        );
+        let after = rt
+            .block_on(output.read_replay_page(first.id, 0, 9))
+            .unwrap();
+        assert_eq!(after.first_available_byte, 4);
+        assert_eq!(after.latest_output_bytes, 9);
+        assert!(after.truncated);
+        assert_eq!(ctxmux_client::replay_bytes(&after.chunks), b"ttail");
     }
 
     #[test]
@@ -17266,19 +16288,24 @@ mod tests {
             )
             .unwrap();
             std::io::Write::write_all(&mut file, &[u8::try_from(index % 251).unwrap()]).unwrap();
-            transaction.execute(
-                "INSERT INTO replay_chunks (run_id, start_byte, end_byte, data_file, data_offset, data_bytes) VALUES (?1, ?2, ?2 + 1, ?3, ?4, 1)",
-                params![id.to_string(), index, &store.replay_file, offset],
-            ).unwrap();
         }
         file.sync_all().unwrap();
-        transaction.execute(
-            "UPDATE runs SET durable_output_bytes = ?2, replay_bytes = ?2, metadata_bytes = ?3 WHERE id = ?1",
-            params![id.to_string(), count, metadata],
-        ).unwrap();
+        transaction
+            .execute(
+                "UPDATE runs SET metadata_bytes=?2 WHERE id=?1",
+                params![id.to_string(), metadata],
+            )
+            .unwrap();
+        seed_one_byte_groups(
+            &transaction,
+            id,
+            &store.replay_file,
+            (0..u64::try_from(count).unwrap()).map(|index| (index, (index + 1) * 4096)),
+        );
         transaction.commit().unwrap();
+        store.publish_replay_generation().unwrap();
         drop(store);
-        let crash = run_replay_compaction_crash_subprocess(&state_dir, "after_copy");
+        let crash = run_replay_compaction_crash_subprocess(&state_dir, "after_commit");
         assert_eq!(
             crash.status.signal(),
             Some(rustix::process::Signal::ABORT.as_raw())
@@ -17286,7 +16313,7 @@ mod tests {
         let connection = Connection::open(state_dir.join(DATABASE_FILE)).unwrap();
         let generations: i64 = connection
             .query_row(
-                "SELECT count(DISTINCT data_file) FROM replay_chunks",
+                "SELECT count(DISTINCT data_file) FROM replay_groups",
                 [],
                 |row| row.get(0),
             )
@@ -17346,15 +16373,11 @@ mod tests {
             .transaction()
             .expect("start compaction fixture transaction");
         insert_test_run(&transaction, id, "running", 1);
-        append_replay_external(
-            &transaction,
-            id,
-            &replay(vec![chunk(0, b"retain this payload")]),
-            &store.replay_dir,
-            &store.replay_file,
-        )
-        .expect("write compaction fixture replay");
         transaction.commit().expect("commit compaction fixture");
+        let head = Arc::new(AtomicU64::new(0));
+        store
+            .append_batch(&[(id, replay(vec![chunk(0, b"retain this payload")]), head)])
+            .expect("write compaction fixture replay");
 
         let old_file = store.replay_dir.join(&store.replay_file);
         let old_len = file_len(&old_file).expect("measure current generation");
@@ -17394,7 +16417,7 @@ mod tests {
 
     #[test]
     fn replay_compaction_crash_selects_one_generation_on_reopen() {
-        for phase in ["before_commit", "after_commit"] {
+        for phase in ["before_commit", "after_copy", "after_commit"] {
             let temp = TempDir::new().expect("create replay compaction crash fixture");
             let state_dir = temp.path().join(phase);
             let (mut store, recovered) = StateStore::open(
@@ -17422,32 +16445,21 @@ mod tests {
                 .commit()
                 .expect("commit replay compaction crash setup");
 
-            // A committed extent after a stale prefix forces real compaction;
-            // an unindexed tail alone is reclaimed by startup truncation.
-            OpenOptions::new()
-                .write(true)
-                .open(store.replay_dir.join(&store.replay_file))
-                .unwrap()
-                .set_len(4096)
-                .unwrap();
-
-            let transaction = store
-                .connection
-                .transaction()
-                .expect("start replay compaction crash payload transaction");
+            let prefix = vec![b'x'; 4096];
             let payload = vec![b'c'; 2048];
-            let expected_replay = replay(vec![chunk(0, &payload)]);
-            append_replay_external(
-                &transaction,
-                id,
-                &expected_replay,
-                &store.replay_dir,
-                &store.replay_file,
-            )
-            .expect("write replay compaction crash payload");
-            transaction
-                .commit()
-                .expect("commit replay compaction crash payload");
+            let head = Arc::new(AtomicU64::new(0));
+            store
+                .append_batch(&[(id, replay(vec![chunk(0, &prefix)]), Arc::clone(&head))])
+                .unwrap();
+            store
+                .append_batch(&[(id, replay(vec![chunk(4096, &payload)]), head)])
+                .unwrap();
+            let slot = store.replay_owner_slot(id).unwrap();
+            assert!(store.reclaim_confirmed_prefix(4096, Some(slot)).unwrap());
+            let expected_replay = OutputReplay {
+                truncated: true,
+                ..replay(vec![chunk(4096, &payload)])
+            };
 
             drop(store);
 
@@ -17539,18 +16551,22 @@ mod tests {
         let replay_path = store.replay_dir.join(&store.replay_file);
         let base_len = file_len(&replay_path).expect("measure empty replay generation");
         {
+            let slot = store.replay_owner_slot(id).unwrap();
             let transaction = store
                 .connection
                 .transaction()
                 .expect("start replay rollback transaction");
-            append_replay_external(
-                &transaction,
-                id,
-                &replay(vec![chunk(0, b"tail must not become durable")]),
-                &store.replay_dir,
-                &store.replay_file,
-            )
-            .expect("write replay before forced rollback");
+            let mut writer =
+                super::ReplayFileWriter::open(&store.replay_dir, &store.replay_file).unwrap();
+            let offered = replay(vec![chunk(0, b"tail must not become durable")]);
+            let mut plan = super::replay_append::RunAppend::new(id, slot, 0, 0, false);
+            plan.offer(&offered, |_, _| panic!("fresh chunk reads no history"))
+                .unwrap();
+            let plans = [plan];
+            let commit = super::replay_write::ReplayCommit::prepare(1, &writer, &plans).unwrap();
+            commit
+                .apply(&transaction, &mut writer, &plans)
+                .expect("write replay before forced rollback");
             assert!(
                 file_len(&replay_path).expect("measure uncommitted replay tail") > base_len,
                 "the fixture must leave a physical tail behind the rolled-back transaction"
@@ -18482,33 +17498,8 @@ mod tests {
         drop(reopened);
     }
 
-    /// Many small appends must become few large rows, without changing a byte
-    /// of what is stored.
-    ///
-    /// A `replay_chunks` row costs the same fixed overhead — record header,
-    /// 36-byte `run_id`, three integers, an index entry — whether it carries
-    /// 200 bytes or 64 KiB. PTY reads average 200-600 B on the farm host, so a
-    /// row per read spent 2.0-2.8 WAL bytes per byte of real output, and the
-    /// ~57 MB/s fold ceiling divided by that is the chatty cliff.
-    ///
-    /// This asserts the CONSEQUENCE, not the mechanism: row count collapses,
-    /// and the recovered bytes are identical to what was appended. Asserting
-    /// "the coalescer coalesced" by re-deriving its own arithmetic would pass
-    /// even if the rows were wrong.
-    ///
-    /// The 400 reads arrive as ONE `OutputReplay` because that is the shape
-    /// `coalesce_batch` hands the writer: a batch of appends for one Run is
-    /// merged into a single replay carrying every chunk. Offering them one at a
-    /// time through `append` instead would make this fixture a function of
-    /// `PERSISTENCE_QUEUE_CAPACITY` — `append_replay` flushes its pending buffer
-    /// unconditionally at the end (crash consistency: the buffer does not
-    /// survive the transaction), so one batch is one row boundary and the batch
-    /// is bounded by what `try_recv` can pull. Measured: 4 rows at capacity 64,
-    /// 20 at capacity 16, which is a performance knob moving a correctness
-    /// assertion. This fixture verifies packing inside one collected batch;
-    /// separate actor tests cover collection across empty-queue intervals.
     #[test]
-    fn many_small_appends_become_few_large_rows() {
+    fn one_replay_commit_packs_small_reads_without_changing_raw() {
         let temp = TempDir::new().expect("create coalescing fixture");
         let state_dir = temp.path().join("state");
         let (persistence, recovered) = Persistence::open(&state_dir).expect("open persistence");
@@ -18519,9 +17510,7 @@ mod tests {
             .insert_start(&test_operation_key(info.id), &info)
             .expect("insert coalescing fixture");
 
-        // 400 reads of 512 B: the shape the reactor actually produces, and
-        // 200 KiB in total, so a correct packing needs 4 rows at 64 KiB where
-        // one-row-per-read needed 400.
+        // 400 reads in one collected replay, followed by an independent tail.
         let payload = [b'x'; 512];
         let mut head = 0_u64;
         let mut written = Vec::new();
@@ -18545,13 +17534,17 @@ mod tests {
         persistence.assert_exclusive_owner();
         drop(persistence);
 
-        let (reopened, recovered) = Persistence::open(state_dir).expect("reopen coalesced state");
+        let (reopened, recovered) = Persistence::open(&state_dir).expect("reopen packed state");
         assert_eq!(recovered.len(), 1);
-        let rows = recovered[0].replay.chunks.len();
-        assert!(
-            rows <= 16,
-            "400 reads of 512 B must pack into a handful of rows, got {rows}"
-        );
+        let database = Connection::open_with_flags(
+            state_dir.join(DATABASE_FILE),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let groups: i64 = database
+            .query_row("SELECT count(*) FROM replay_groups", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(groups, 2, "one saved group per committed Raw batch");
         written.extend_from_slice(b"tail");
         let recovered_bytes: Vec<u8> = recovered[0]
             .replay
@@ -18597,18 +17590,18 @@ mod tests {
             700
         );
         let connection = Connection::open(state_dir.join(DATABASE_FILE)).unwrap();
-        let (rows, max_bytes): (i64, i64) = connection
+        let (rows, coordinate_bytes): (i64, i64) = connection
             .query_row(
-                "SELECT count(*), max(data_bytes) FROM replay_chunks",
+                "SELECT count(*),sum(length(coordinates)) FROM replay_groups",
                 [],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .unwrap();
         assert_eq!(
-            rows, 3,
-            "independent commits must pack SQL extents, not just reader chunks"
+            rows, 700,
+            "each confirmed Raw sync owns one independent coordinate group"
         );
-        assert!(max_bytes <= i64::try_from(super::COALESCE_ROW_BYTES).unwrap());
+        assert!(coordinate_bytes < i64::try_from(head).unwrap() / 8);
         for other_head in 0..16 {
             expect_queued(other_durable.append(other.id, replay(vec![chunk(other_head, b"b")])));
             persistence.barrier().unwrap();
@@ -18618,7 +17611,7 @@ mod tests {
         }
         assert_eq!(
             connection
-                .query_row("SELECT count(*) FROM replay_chunks", [], |row| row
+                .query_row("SELECT count(*) FROM replay_groups", [], |row| row
                     .get::<_, i64>(0))
                 .unwrap(),
             rows + 32,
@@ -18648,97 +17641,95 @@ mod tests {
     }
 
     #[test]
-    fn extent_extension_keeps_generation_physical_and_global_order_boundaries() {
-        use std::io::Write;
-
-        for boundary in ["generation", "physical", "compacted-old-ordinal"] {
-            let directory = TempDir::new().unwrap();
-            let mut connection = test_connection();
-            let id = RunId::new();
-            let other = RunId::new();
-            let first = format!("replay-{}.bin", uuid::Uuid::new_v4());
-            let second = format!("replay-{}.bin", uuid::Uuid::new_v4());
-            let tx = connection.transaction().unwrap();
-            insert_test_run(&tx, id, "running", 0);
-            insert_test_run(&tx, other, "running", 0);
-            append_replay_external(
-                &tx,
+    fn replay_groups_keep_logical_order_after_collected_raw_moves() {
+        let temp = TempDir::new().unwrap();
+        let state_dir = temp.path().join("state");
+        let (mut store, _) = StateStore::open(
+            &state_dir,
+            &AdmissionLimits::OPERATIONAL,
+            None,
+            Arc::new(PersistenceTestHooks::default()),
+        )
+        .unwrap();
+        let [id, neighbor] = insert_valid_replay_test_runs(&mut store);
+        let head = Arc::new(AtomicU64::new(0));
+        let bytes = MAX_TRANSACTION_PAYLOAD_BYTES as u64;
+        // The first group fills a copy turn. The second stays in the frozen
+        // file while the foreground append below writes to the active Raw.
+        store
+            .append_batch(&[(
                 id,
-                &replay(vec![chunk(0, b"a")]),
-                directory.path(),
-                &first,
-            )
+                replay(vec![chunk(0, &vec![b'a'; MAX_TRANSACTION_PAYLOAD_BYTES])]),
+                Arc::clone(&head),
+            )])
             .unwrap();
-            tx.commit().unwrap();
-            let next_file = if boundary == "generation" {
-                &second
-            } else {
-                &first
-            };
-            if boundary == "physical" {
-                OpenOptions::new()
-                    .append(true)
-                    .open(directory.path().join(&first))
-                    .unwrap()
-                    .write_all(b"unindexed-tail")
-                    .unwrap();
-            } else if boundary == "compacted-old-ordinal" {
-                let tx = connection.transaction().unwrap();
-                append_replay_external(
-                    &tx,
-                    other,
-                    &replay(vec![chunk(0, b"b")]),
-                    directory.path(),
-                    &first,
-                )
-                .unwrap();
-                tx.commit().unwrap();
-                // This is a valid compaction coordinate cut: an older ordinal
-                // was copied after newer foreground output in the active file.
-                let mut file = OpenOptions::new()
-                    .append(true)
-                    .open(directory.path().join(&first))
-                    .unwrap();
-                file.write_all(b"a").unwrap();
-                file.sync_data().unwrap();
-                connection
-                    .execute(
-                        "UPDATE replay_chunks SET data_offset=2 WHERE run_id=?1",
-                        [id.to_string()],
-                    )
-                    .unwrap();
-            }
-            let tx = connection.transaction().unwrap();
-            append_replay_external(
-                &tx,
-                id,
-                &replay(vec![chunk(1, b"c")]),
-                directory.path(),
-                next_file,
-            )
+        store
+            .append_batch(&[(id, replay(vec![chunk(bytes, b"c")]), head)])
             .unwrap();
-            tx.commit().unwrap();
-            assert_eq!(
-                connection
-                    .query_row(
-                        "SELECT count(*) FROM replay_chunks WHERE run_id=?1",
-                        [id.to_string()],
-                        |row| row.get::<_, i64>(0)
-                    )
-                    .unwrap(),
-                2,
-                "{boundary} must prevent extension"
-            );
-            let chunks = super::load_replay_chunks_range(
-                &connection,
-                directory.path(),
-                &id.to_string(),
-                0,
-                2,
-            )
+        let old = super::replay_groups::read_exact(&store.connection, 2)
+            .unwrap()
             .unwrap();
-            assert_eq!(ctxmux_client::replay_bytes(&chunks), b"ac", "{boundary}");
+        store.publish_replay_generation().unwrap();
+        store
+            .append_batch(&[(
+                neighbor,
+                replay(vec![chunk(0, b"b")]),
+                Arc::new(AtomicU64::new(0)),
+            )])
+            .unwrap();
+        let newest = super::replay_groups::read_exact(&store.connection, 3)
+            .unwrap()
+            .unwrap();
+        assert_ne!(old.generation, newest.generation);
+        assert_eq!(newest.physical_end, bytes + 1);
+        assert_eq!(
+            super::replay_groups::read_exact(&store.connection, 2)
+                .unwrap()
+                .unwrap(),
+            old
+        );
+        while store.compaction_pending {
+            store.compact_replay_step().unwrap();
         }
+        let moved = super::replay_groups::read_exact(&store.connection, 2)
+            .unwrap()
+            .unwrap();
+        assert_eq!(moved.generation, newest.generation);
+        assert_eq!(
+            moved.physical_end,
+            bytes + 2,
+            "old logical ordinal is copied after newer Raw"
+        );
+        assert_eq!(
+            ctxmux_client::replay_bytes(
+                &store
+                    .read_packed_page(id, bytes - 1, bytes + 1)
+                    .unwrap()
+                    .chunks
+            ),
+            b"ac"
+        );
+        drop(store);
+        let (store, _) = StateStore::open(
+            &state_dir,
+            &AdmissionLimits::OPERATIONAL,
+            None,
+            Arc::new(PersistenceTestHooks::default()),
+        )
+        .unwrap();
+        assert_eq!(
+            ctxmux_client::replay_bytes(
+                &store
+                    .read_packed_page(id, bytes - 1, bytes + 1)
+                    .unwrap()
+                    .chunks
+            ),
+            b"ac"
+        );
+        assert_eq!(
+            ctxmux_client::replay_bytes(&store.read_packed_page(neighbor, 0, 1).unwrap().chunks),
+            b"b"
+        );
     }
 
     // A deliberately long fixture window makes early flush tests depend on a
@@ -19151,9 +18142,10 @@ mod tests {
             .unwrap();
         // Byte-sized coordinates isolate the same real eviction/overlap as
         // the fleet failure; eight bytes is a probe policy, not product capacity.
-        let transaction = store.connection.transaction().unwrap();
-        assert!(prune_global_replay_to(&transaction, 8).unwrap());
-        transaction.commit().unwrap();
+        let retired = store.packed.index.select_aggregate_retirement(8, 8, &[]);
+        assert_eq!(retired.remaining_excess, 0);
+        let floors = store.resolve_replay_floors(retired.floors).unwrap();
+        assert!(store.commit_replay_floors(floors).unwrap());
         let floor: i64 = store
             .connection
             .query_row(
@@ -19905,9 +18897,9 @@ mod tests {
             .execute(
                 "INSERT INTO runs (
                     id, creation_key, spec_json, lineage_json, state_kind, state_json, source_epoch, pid,
-                    durable_first_available_byte, durable_output_bytes, replay_bytes, replay_truncated,
+                    durable_first_available_byte, replay_truncated,
                     metadata_bytes, created_at_ms, updated_at_ms, terminal_at_ms
-                 ) VALUES (?1, ?2, ?3, NULL, ?4, ?5, ?6, NULL, 0, 0, 0, 0, ?7, 1, 1, ?8)",
+                 ) VALUES (?1, ?2, ?3, NULL, ?4, ?5, ?6, NULL, 0, 0, ?7, 1, 1, ?8)",
                 params![
                     id.to_string(),
                     operation_key.as_str(),
@@ -20569,8 +19561,7 @@ mod tests {
     }
 
     #[test]
-    fn sqlite_page_capacity_external_full_does_not_erase_funded_history() {
-        // This is classification coverage, not a real filesystem-full claim.
+    fn sqlite_page_capacity_explicit_disk_errno_does_not_erase_confirmed_history() {
         let temp = TempDir::new().unwrap();
         let (mut store, _) = StateStore::open(
             &temp.path().join("state"),
@@ -20579,56 +19570,243 @@ mod tests {
             Arc::new(PersistenceTestHooks::default()),
         )
         .unwrap();
-        let ids = insert_valid_replay_test_runs(&mut store);
+        let [original, neighbor] = insert_valid_replay_test_runs(&mut store);
+        let bytes = b"confirmed original Raw";
         let head = Arc::new(AtomicU64::new(0));
-        let bytes = b"confirmed history is not disposable disk-full scratch";
         store
-            .append_batch(&[(ids[0], replay(vec![chunk(0, bytes)]), Arc::clone(&head))])
+            .append_batch(&[(original, replay(vec![chunk(0, bytes)]), Arc::clone(&head))])
             .unwrap();
-        let old = MaintenanceWitness::Run(ids[0])
-            .read(&store.connection)
+        store.truncate_wal_to_zero_with_shutdown(None).unwrap();
+
+        let pages = store.capacity_funding(false, false).unwrap().0;
+        store
+            .connection
+            .pragma_update(None, "max_page_count", i64::try_from(pages).unwrap())
             .unwrap();
-        for reusable_pages in [false, true] {
-            if reusable_pages {
-                store
-                    .connection
-                    .execute_batch(
-                        "CREATE TABLE pressure_ballast(value BLOB);
-                     INSERT INTO pressure_ballast VALUES(zeroblob(65536));
-                     DROP TABLE pressure_ballast",
-                    )
-                    .unwrap();
-                let pages: i64 = store
-                    .connection
-                    .query_row("PRAGMA page_count", [], |row| row.get(0))
-                    .unwrap();
-                store
-                    .connection
-                    .pragma_update(None, "max_page_count", pages)
-                    .unwrap();
+        let (used, free, cap, _) = store.capacity_funding(false, false).unwrap();
+        assert_eq!((used, free, cap), (pages, 0, pages));
+
+        for errno in [rustix::io::Errno::NOSPC, rustix::io::Errno::DQUOT] {
+            let error = PersistenceError::Database {
+                message: "fixture SQLITE_FULL with exact external space errno".to_owned(),
+                code: Some(rusqlite::ErrorCode::DiskFull),
+                extended_code: Some(rusqlite::ffi::SQLITE_FULL),
+                system_errno: Some(errno.raw_os_error()),
             }
-            assert!(
-                !store
-                    .reclaim_database_pages(&PersistenceError::injected_disk_full())
-                    .unwrap()
+            .at(
+                StorageFailureStage::Append,
+                StorageTransactionOutcome::NotCommitted,
             );
-            assert!(matches!(
-                store.write_capacity_error(PersistenceError::injected_disk_full()),
-                PersistenceError::StorageUnavailable { available: Some(_), error } if matches!(*error, PersistenceError::Database { code: Some(rusqlite::ErrorCode::DiskFull), .. })
-            ));
+            assert!(!store.reclaim_database_pages(&error).unwrap());
             assert_eq!(
-                MaintenanceWitness::Run(ids[0])
-                    .read(&store.connection)
-                    .unwrap(),
-                old
+                store.replay_window(original).unwrap(),
+                (bytes.len() as u64, 0, false)
             );
-            assert_eq!(head.load(Ordering::Acquire), bytes.len() as u64);
-            let funding = store.capacity_funding(true, false).unwrap();
-            assert!(
-                funding.3 > 0,
-                "actual external funding is observed even with reusable pages"
-            );
+            let observed = store
+                .read_packed_page(original, 0, bytes.len() as u64)
+                .unwrap();
+            assert_eq!(ctxmux_client::replay_bytes(&observed.chunks), bytes);
         }
+
+        assert!(
+            store
+                .finalize_with_shutdown(
+                    neighbor,
+                    42,
+                    &replay(Vec::new()),
+                    &exited_state(),
+                    &Arc::new(AtomicU64::new(0)),
+                    &Arc::new(AtomicU64::new(0)),
+                    None,
+                    None,
+                )
+                .unwrap()
+        );
+        assert_eq!(store.capacity_funding(false, false).unwrap().2, cap);
+        drop(store);
+        let (_, recovered) = StateStore::open(
+            &temp.path().join("state"),
+            &AdmissionLimits::OPERATIONAL,
+            None,
+            Arc::new(PersistenceTestHooks::default()),
+        )
+        .unwrap();
+        let original = recovered
+            .iter()
+            .find(|run| run.info.id == original)
+            .unwrap();
+        let neighbor = recovered
+            .iter()
+            .find(|run| run.info.id == neighbor)
+            .unwrap();
+        assert_eq!(ctxmux_client::replay_bytes(&original.replay.chunks), bytes);
+        assert_eq!(original.replay.latest_output_bytes, bytes.len() as u64);
+        assert_eq!(neighbor.info.state, exited_state());
+    }
+
+    #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "proves real SQLite FULL followed by retained Run recovery and neighbor Finalize"
+    )]
+    fn sqlite_page_capacity_reclaims_when_one_free_page_cannot_fit_the_original_group() {
+        const READABLE_NEIGHBOR: &[u8] = b"neighbor-raw";
+        const ADDITIONAL: usize = 12_288;
+
+        let temp = TempDir::new().unwrap();
+        let state_dir = temp.path().join("state");
+        let resources = ResourceLimits {
+            wal_checkpoint_bytes: 1024 * 1024,
+            ..ResourceLimits::DEFAULT
+        };
+        let limits = AdmissionLimits::from(resources);
+        let hooks = Arc::new(PersistenceTestHooks::default());
+        let (mut store, _) =
+            StateStore::open(&state_dir, &limits, None, Arc::clone(&hooks)).unwrap();
+        let [oldest, neighbor] = insert_valid_replay_test_runs(&mut store);
+        let group_size = super::MAX_TRANSACTION_PAYLOAD_BYTES;
+        let history = replay(
+            (0..group_size / 64)
+                .map(|index| chunk((index * 64) as u64, &[b'h'; 64]))
+                .collect(),
+        );
+        let old_head = Arc::new(AtomicU64::new(0));
+        assert!(
+            store
+                .append_transaction_once(&[(oldest, history, Arc::clone(&old_head))], None, None)
+                .unwrap()
+        );
+        assert_eq!(old_head.load(Ordering::Acquire), group_size as u64);
+        let prior_head = Arc::new(AtomicU64::new(0));
+        assert!(
+            store
+                .append_transaction_once(
+                    &[(
+                        neighbor,
+                        replay(vec![chunk(0, READABLE_NEIGHBOR)]),
+                        Arc::clone(&prior_head)
+                    )],
+                    None,
+                    None
+                )
+                .unwrap()
+        );
+        assert_eq!(
+            store
+                .connection
+                .query_row("SELECT count(*) FROM replay_groups", [], |row| row
+                    .get::<_, i64>(0))
+                .unwrap(),
+            2
+        );
+        let previous_file = store.replay_file.clone();
+        let previous_len = file_len(&store.replay_dir.join(&previous_file)).unwrap();
+
+        // Reserve and release one actual SQLite page. No actor error hook is enabled.
+        store
+            .connection
+            .execute_batch("CREATE TABLE one_page_ballast(x INTEGER);")
+            .unwrap();
+        let (pages, free, _, _) = store.capacity_funding(false, false).unwrap();
+        assert_eq!(free, 0);
+        store
+            .connection
+            .pragma_update(None, "max_page_count", i64::try_from(pages).unwrap())
+            .unwrap();
+        store
+            .connection
+            .execute_batch("DROP TABLE one_page_ballast;")
+            .unwrap();
+        assert_eq!(
+            store.capacity_funding(false, false).unwrap(),
+            (pages, 1, pages, 0)
+        );
+        store.truncate_wal_to_zero_with_shutdown(None).unwrap();
+
+        let prefix = READABLE_NEIGHBOR.len() as u64;
+        let fresh = (0_u64..ADDITIONAL as u64)
+            .map(|offset| chunk(prefix + offset, &[u8::try_from(offset % 251).unwrap()]))
+            .collect();
+        let offer = replay(fresh);
+        let batch = [(neighbor, offer.clone(), Arc::clone(&prior_head))];
+        let error = store
+            .append_transaction_once(&batch, None, None)
+            .unwrap_err();
+        assert!(error.is_disk_full(), "{error}");
+        assert_eq!(error.storage_failure().unwrap().system_errno, None);
+        assert!(store.connection.is_autocommit());
+        assert_eq!(prior_head.load(Ordering::Acquire), prefix);
+        assert_eq!(
+            file_len(&store.replay_dir.join(&previous_file)).unwrap(),
+            previous_len
+        );
+        let prior = store.read_packed_page(neighbor, 0, prefix).unwrap();
+        assert_eq!(
+            ctxmux_client::replay_bytes(&prior.chunks),
+            READABLE_NEIGHBOR
+        );
+
+        assert!(store.reclaim_database_pages(&error).unwrap());
+        assert_eq!(hooks.database_capacity_reclaims.load(Ordering::Acquire), 1);
+        let (_, free, cap, _) = store.capacity_funding(false, false).unwrap();
+        assert_eq!(cap, pages);
+        assert!(free > 1, "reclamation really funded new SQLite pages");
+        assert_eq!(
+            store.replay_window(oldest).unwrap(),
+            (group_size as u64, group_size as u64, true)
+        );
+        let prior = store.read_packed_page(neighbor, 0, prefix).unwrap();
+        assert_eq!(
+            ctxmux_client::replay_bytes(&prior.chunks),
+            READABLE_NEIGHBOR
+        );
+        assert!(
+            store
+                .finalize_with_shutdown(
+                    neighbor,
+                    42,
+                    &offer,
+                    &exited_state(),
+                    &prior_head,
+                    &Arc::new(AtomicU64::new(0)),
+                    None,
+                    None,
+                )
+                .unwrap()
+        );
+        assert_eq!(
+            prior_head.load(Ordering::Acquire),
+            prefix + ADDITIONAL as u64
+        );
+        assert!(file_len(&store.wal_path).unwrap() <= resources.wal_bytes());
+        drop(store);
+
+        let (_, recovered) =
+            StateStore::open(&state_dir, &limits, None, Arc::clone(&hooks)).unwrap();
+        assert_eq!(
+            recovered.len(),
+            2,
+            "prefix reclamation does not remove a Run"
+        );
+        let oldest = recovered.iter().find(|run| run.info.id == oldest).unwrap();
+        assert_eq!(oldest.replay.latest_output_bytes, group_size as u64);
+        assert_eq!(oldest.replay.first_available_byte, group_size as u64);
+        assert!(oldest.replay.truncated);
+        assert!(oldest.replay.chunks.is_empty());
+        let neighbor = recovered
+            .iter()
+            .find(|run| run.info.id == neighbor)
+            .unwrap();
+        assert_eq!(neighbor.info.state, exited_state());
+        let expected: Vec<_> = READABLE_NEIGHBOR
+            .iter()
+            .copied()
+            .chain((0..ADDITIONAL).map(|offset| u8::try_from(offset % 251).unwrap()))
+            .collect();
+        assert_eq!(
+            ctxmux_client::replay_bytes(&neighbor.replay.chunks),
+            expected
+        );
     }
 
     #[test]
@@ -21677,7 +20855,7 @@ mod tests {
             .commit_maintenance_batch(witnesses[0].clone(), |connection| {
                 connection
                     .execute(
-                        "UPDATE runs SET durable_output_bytes = durable_output_bytes + 1
+                        "UPDATE runs SET durable_first_available_byte = 1,replay_truncated = 1
                          WHERE id = ?1",
                         [ids[0].to_string()],
                     )

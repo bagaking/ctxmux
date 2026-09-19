@@ -14412,27 +14412,19 @@ mod tests {
         let mut truncated = false;
         for run in expected["runs"].as_array().unwrap() {
             let id: RunId = serde_json::from_value(run["original"]["id"].clone()).unwrap();
-            let (floor, head, replay, state, key): (i64, i64, i64, String, String) = database
+            let (floor, history_truncated, state, key): (i64, bool, String, String) = database
                 .query_row(
-                    "SELECT durable_first_available_byte, durable_output_bytes,
-                            replay_bytes, state_kind, creation_key FROM runs WHERE id=?1",
+                    "SELECT durable_first_available_byte, replay_truncated, state_kind, creation_key
+                     FROM runs WHERE id=?1",
                     [id.to_string()],
-                    |row| {
-                        Ok((
-                            row.get(0)?,
-                            row.get(1)?,
-                            row.get(2)?,
-                            row.get(3)?,
-                            row.get(4)?,
-                        ))
-                    },
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
                 )
                 .unwrap();
-            assert_eq!(
-                u64::try_from(head).unwrap(),
-                run["bytes"].as_array().unwrap().len() as u64
-            );
-            assert_eq!(replay, head - floor);
+            // Packed coordinates own the head and suffix. The live producer
+            // and the distinct recovery owner verify them at the public boundary.
+            let floor = u64::try_from(floor).unwrap();
+            assert!(floor <= run["bytes"].as_array().unwrap().len() as u64);
+            assert_eq!(history_truncated, floor > 0);
             assert_eq!(state, "running", "original rows survive abrupt owner exit");
             assert_eq!(key, run["key"].as_str().unwrap());
             truncated |= floor > 0;

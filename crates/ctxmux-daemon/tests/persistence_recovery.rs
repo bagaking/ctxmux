@@ -146,6 +146,10 @@ impl Drop for ReplayWriteFence {
     }
 }
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "the same PTY fixture proves the delivered tail across original-owner departure and recovery"
+)]
 async fn check_published_tail(fence_recovered_writer: bool) {
     async fn wait_for_durable_prefix(client: &Client, id: RunId, through: u64) {
         timeout(scaled(Duration::from_secs(5)), async {
@@ -884,6 +888,9 @@ fn shell_spec(script: &str) -> RunSpec {
     }
 }
 
+#[path = "../src/persistence/replay_coordinates.rs"]
+mod replay_coordinates;
+
 /// Construct fragmentation only in this stopped, test-owned historical Run.
 /// Its original public identity/spec remain canonical; startup must validate
 /// the same schema and exact replay geometry before any new public consumer.
@@ -891,30 +898,50 @@ fn seed_fragmented_history(state_dir: &Path, id: RunId, extents: i64) {
     let mut connection = rusqlite::Connection::open(state_dir.join("state.sqlite3")).unwrap();
     let file: String = connection
         .query_row(
-            "SELECT data_file FROM replay_chunks WHERE run_id=?1 LIMIT 1",
+            "SELECT replay_file FROM runtime_meta WHERE singleton=1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let slot: i64 = connection
+        .query_row(
+            "SELECT owner_slot FROM replay_owners WHERE retained_run_id=?1",
             [id.to_string()],
             |row| row.get(0),
         )
         .unwrap();
+    let slot = u64::try_from(slot).unwrap();
     let path = state_dir.join("replay").join(&file);
     std::fs::write(&path, vec![b'x'; usize::try_from(extents).unwrap()]).unwrap();
     std::fs::File::open(&path).unwrap().sync_all().unwrap();
     let transaction = connection.transaction().unwrap();
+    let owners: i64 = transaction
+        .query_row("SELECT count(*) FROM replay_owners", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(owners, 1, "seed touches one original test-owned Run");
     transaction
-        .execute(
-            "DELETE FROM replay_chunks WHERE run_id=?1",
-            [id.to_string()],
-        )
+        .execute("DELETE FROM replay_groups", [])
         .unwrap();
     {
-        let mut insert = transaction.prepare("INSERT INTO replay_chunks (run_id,start_byte,end_byte,data_file,data_offset,data_bytes) VALUES (?1,?2,?2+1,?3,?2,1)").unwrap();
+        let mut insert = transaction.prepare(
+            "INSERT INTO replay_groups(ordinal,data_file,physical_end,coordinates) VALUES (?1,?2,?1,?3)"
+        ).unwrap();
         for byte in 0..extents {
+            let start = u64::try_from(byte).unwrap();
+            let group = replay_coordinates::encode(
+                start,
+                [replay_coordinates::Extent {
+                    slot,
+                    start,
+                    bytes: 1,
+                }],
+            )
+            .unwrap();
             insert
-                .execute(rusqlite::params![id.to_string(), byte, &file])
+                .execute(rusqlite::params![byte + 1, &file, group])
                 .unwrap();
         }
     }
-    transaction.execute("UPDATE runs SET durable_output_bytes=?2,replay_bytes=?2,durable_first_available_byte=0 WHERE id=?1", rusqlite::params![id.to_string(), extents]).unwrap();
     transaction.commit().unwrap();
     connection
         .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
@@ -1605,7 +1632,7 @@ async fn prior_schema_without_replay_column_is_rejected_without_mutating_data() 
     assert!(!output.status.success());
     let error = String::from_utf8(output.stderr).unwrap();
     assert!(
-        error.contains("unsupported ctxmux state schema 4; expected 7"),
+        error.contains("unsupported ctxmux state schema 4; expected 8"),
         "{error}"
     );
     assert!(!error.contains("no such column"), "{error}");
@@ -1747,8 +1774,9 @@ async fn corrupt_replay_generation_fails_closed_without_partial_run_exposure() {
     let connection = rusqlite::Connection::open(&database).expect("open state for corruption");
     connection
         .execute(
-            "UPDATE runs SET durable_output_bytes = durable_output_bytes + 1 WHERE id = ?1",
-            [run.id.to_string()],
+            "UPDATE replay_groups SET physical_end=physical_end+1
+             WHERE ordinal=(SELECT min(ordinal) FROM replay_groups)",
+            [],
         )
         .expect("create parseable mixed replay generation");
     drop(connection);

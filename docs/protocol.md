@@ -1179,15 +1179,20 @@ invent missing bytes. A policy-capacity refusal before Start readiness has no
 physical child effect. Reads and healthy process controls retain their existing
 scope even when a durable barrier cannot confirm pending work.
 
-Replay payloads are append-only files under the state directory. SQLite stores
-only the contiguous window index and the active generation name. The writer
-syncs payload bytes before committing their index row; startup truncates an
-unreferenced tails and removes only unreferenced generations. Once a generation
-exceeds twice the global replay budget, a synced packed destination becomes the
-active writer and retained coordinates migrate through bounded page-admitted
-transactions. Both generations can be durably referenced during migration;
-startup validates their indexed extents and resumes before serving. Source files
-are removed only after their last reference moves. An uncertain maintenance
+Replay payloads are append-only files under the state directory. SQLite owns
+the active generation, retained Run membership and each Run's replay floor.
+One coordinate group binds the original byte ranges of a confirmed Raw sync
+to its file. Their logical order determines the head. A fully retired window
+recovers with its head equal to the saved floor. Each group can be decoded,
+rewritten, or removed independently. The writer syncs Raw before SQLite commits
+the group, floor changes and any terminal transition.
+
+The daemon verifies referenced file ranges at cold startup. It truncates only
+unreferenced tails and removes only unreferenced files. When compaction is
+funded, a synced fresh file becomes active and the actor relocates eligible
+groups in bounded transactions. Moving Raw preserves the original logical
+order. The active file may receive fresh output while older groups are moved.
+An uncertain maintenance
 COMMIT fences later writes even when its underlying error resembles storage
 pressure. The original store retains its exact old/new witness and the
 transaction-specific settlement. A bounded owner check may finish only the
@@ -1316,9 +1321,12 @@ same-owner `0600` database/WAL/SHM/lock/replay files, and a process-lifetime
 exclusive state lock. Exact schema version, SQLite integrity, typed JSON, a
 required native `RunSpec` satisfying the live-start semantic rules, lifecycle,
 lineage, cursor, contiguous chunk and byte-accounting invariants are
-validated against the schema-7 format envelope before the socket is published.
-Schema 7 stores the Runtime UUID and active replay generation in `runtime_meta`;
-bounded, restartable startup transactions reconcile prior running rows, preserve
+validated against the schema-8 format envelope before the socket is published.
+Schema 8 stores the Runtime UUID and active replay generation in `runtime_meta`.
+The daemon syncs original output in a Raw file before committing its packed
+coordinates and owner bindings. A cold open validates those facts before
+reconstructing the readable window for each Run.
+Bounded, restartable startup transactions reconcile prior running rows, preserve
 valid retained history under the configured policy, remove
 orphan replay generations, truncate uncommitted tails, and finish
 serving-epoch publication before the socket becomes visible. Replay payloads
@@ -1512,7 +1520,7 @@ unrelated panic-hook behavior remains unchanged.
 
 ## Pre-stable format fence
 
-This candidate uses SQLite schema 7 and handoff schema 18. A deployment needs
+This candidate uses SQLite schema 8 and handoff schema 18. A deployment needs
 one exact source/binary/SDK contract and its declared recovery evidence.
 
 An existing store's format is validated before querying current-format columns

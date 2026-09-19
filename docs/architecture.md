@@ -919,7 +919,7 @@ history Gap nor invalidates an intact live terminal model that has consumed
 every ordered PTY byte. Actual
 source discontinuity still discards that model; a missing model is not rebuilt
 from a later screen or guessed state. Startup performs journal
-recovery and exact schema/application validation against the schema-7 format
+recovery and exact schema/application validation against the schema-8 format
 envelope, then uses bounded, restartable page-admitted transactions to
 reconcile old running rows, preserve valid retained history under the configured policy, and finally
 finish serving-epoch publication. Only after operational revalidation can the daemon
@@ -928,10 +928,12 @@ attach, and Level A fork; input, resize, stop, and recovered Level B fork fail
 explicitly. The replacement daemon never opens, adopts, attaches to, or signals
 a PID from durable metadata.
 
-Bounded replay reads, including startup hot-tail loading and idempotent byte
-comparison, seek the exact Run's predecessor extent through the existing
-Run/start-byte index before traversing the requested range. A partial first
-extent remains included; unrelated retained prefixes do not enlarge that work.
+The persistence actor derives its replay lookup from the confirmed owner
+bindings, retention floors and packed groups. Bounded reads, startup hot-tail
+loading and idempotent byte comparison seek the exact Run's predecessor in
+that lookup and read only overlapping Raw slices, including a clipped first
+slice. Unrelated retained prefixes do not enlarge a warm range read.
+
 A committed Run installs one in-memory persistence output binding. Its two
 Run-local cursors refer to the actor's offered and committed bytes. It reaches
 the shared capacity flag and same-boot journal through the same Runtime owner,
@@ -969,17 +971,20 @@ accounting until reclaimed. Generation compaction drops their coordinates
 without copying their payload and continues to protect retained Run bytes.
 The same WAL and filesystem admission rules fund each reclamation turn.
 
-Producer chunk and transaction boundaries are not durable index boundaries.
-Within the existing 64 KiB packing target, a committed extent can extend only
-when it is the globally latest ordinal, belongs to the same Run and generation,
-and both its logical and physical end meet the new bytes exactly. Payload remains
-append-only and syncs before the coordinate update commits; uncertain outcomes
-retain the original transaction witness and possibly indexed tail. Interleaved
-Runs or generations remain separate. Existing retained extents need no rewrite.
-Prefix retirement seeks the exact Run's indexed start range. Global retirement
-advances a transaction-local ordinal cursor instead of revisiting skipped
-singletons, and its final-row fair-share pass selects funded candidates once.
-Rollback never carries an uncommitted retirement cursor into the next attempt.
+A Raw append is one independently decodable group in SQLite. The group holds
+an ordinal, a file generation, physical bounds and compact coordinates keyed
+by the existing replay owner slots. It carries no Raw bytes. The published
+ordinal survives a file move, so the original order is independent of where
+compaction copies an extent. A stable owner slot cannot be retired while a
+group still refers to it. Redundant replay heads and the old table of individual
+extents are absent from this format.
+
+One confirmed transaction advances only the affected projections, and unknown
+outcomes keep their original group and Run-row witnesses until resolved. Prefix
+retirement chooses ordered extents under the existing funding. After each Run
+has one eligible retained extent, the remaining cut is shared by bytes across
+their windows. No retirement changes a Run's confirmed head. No unknown
+or rolled-back transaction advances a projection.
 
 Durable identity, exact creation keys, immutable specs, lineage, terminal facts
 and the last confirmed byte head are correctness requirements. Resource policy
