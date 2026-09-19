@@ -102,7 +102,8 @@ fn unrelated_unlock_preserves_transition_deferral() {
 )]
 fn shared_journal_wait_keeps_service_and_original_pty_bytes() {
     use super::super::{
-        OwnerDiagnostics, OwnerWake, consume_owner_wake, poll_outputs, read_ready_outputs,
+        OwnerDiagnostics, OwnerWake, PollFdBuffer, consume_owner_wake, poll_outputs,
+        read_ready_outputs,
     };
 
     let owner = NativeRunOwner::default();
@@ -145,6 +146,7 @@ fn shared_journal_wait_keeps_service_and_original_pty_bytes() {
     let signal_driven = std::sync::atomic::AtomicBool::new(false);
     let diagnostics = OwnerDiagnostics::default();
     let resources = crate::ResourceLimits::DEFAULT;
+    let mut descriptors = PollFdBuffer::default();
     let mut poll_turn = |entries: &mut [_]| {
         let ready = poll_outputs(
             entries,
@@ -152,6 +154,7 @@ fn shared_journal_wait_keeps_service_and_original_pty_bytes() {
             &signal_driven,
             &diagnostics,
             resources,
+            &mut descriptors,
             Vec::new(),
         )
         .unwrap();

@@ -1,14 +1,17 @@
-//! Narrow audited raw-descriptor operations for the process-spawn and exec
-//! contract: duplication and close-on-exec control.
+//! Narrow audited descriptor operations for process spawn, exec, and polling.
 //!
 //! The daemon crate keeps `unsafe_code = "forbid"`. This private leaf owns the
-//! raw-descriptor conversions and flag mutations those contracts require.
+//! raw-descriptor conversions, flag mutations, and borrowed descriptor storage.
 
 #![deny(unsafe_code)]
 
 use std::os::fd::{FromRawFd, OwnedFd, RawFd};
 
 use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
+
+mod poll_buffer;
+
+pub use poll_buffer::PollFdBuffer;
 
 /// Duplicate one process descriptor and fence both copies from `exec`.
 ///

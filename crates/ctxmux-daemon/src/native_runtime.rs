@@ -15,6 +15,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use ctxmux_inherited_fd::PollFdBuffer;
 use ctxmux_protocol::{
     CommandDisposition, ControlFailure, ErrorCode, NativeOwnerIoStage, NativeServiceFailure,
     ProtocolError, RunId, RunState,
@@ -911,6 +912,7 @@ fn owner_main(
         owner_woken: true,
         ..PollReadiness::default()
     };
+    let mut descriptors = PollFdBuffer::default();
     let mut fair_start = 0_usize;
 
     // Entries and admitted cleanup jobs stay outside the unwind scope. A
@@ -1013,6 +1015,7 @@ fn owner_main(
                 signal_driven,
                 diagnostics,
                 resources,
+                &mut descriptors,
                 std::mem::take(&mut readiness.entries),
             ) {
                 Ok(readiness) => readiness,
@@ -1787,6 +1790,7 @@ fn poll_outputs(
     signal_driven: &AtomicBool,
     diagnostics: &OwnerDiagnostics,
     resources: crate::ResourceLimits,
+    descriptors: &mut PollFdBuffer,
     mut ready: Vec<(bool, bool)>,
 ) -> Result<PollReadiness, NativeServiceFailure> {
     let mut input_files = Vec::new();
@@ -1839,7 +1843,8 @@ fn poll_outputs(
             .filter(|output| !output.paused)
             .map(|output| (index, &output.reader))
     });
-    let mut poll_fds = Vec::with_capacity(1 + entries.len() + input_files.len());
+    let mut poll_fds = descriptors.take();
+    poll_fds.reserve(1 + entries.len() + input_files.len());
     poll_fds.push(PollFd::new(&*wake_reader, PollFlags::IN));
     poll_fds.extend(
         outputs
@@ -1893,7 +1898,7 @@ fn poll_outputs(
             });
         }
     };
-    drop(poll_fds);
+    descriptors.recycle(poll_fds);
     drop(input_files);
     if owner_woken {
         consume_owner_wake(wake_reader)?;
@@ -4660,6 +4665,7 @@ mod tests {
             .unwrap();
         run.install_committed_persistence(committed.durable.clone());
         run.activate_persistence_after_publication();
+        let mut descriptors = super::PollFdBuffer::default();
         for _ in 0..2 {
             let mut readiness = super::poll_outputs(
                 &mut entries,
@@ -4667,6 +4673,7 @@ mod tests {
                 &super::AtomicBool::new(true),
                 &super::OwnerDiagnostics::default(),
                 resources,
+                &mut descriptors,
                 Vec::new(),
             )
             .unwrap();
@@ -4763,6 +4770,7 @@ mod tests {
             &super::AtomicBool::new(true),
             &super::OwnerDiagnostics::default(),
             resources,
+            &mut super::PollFdBuffer::default(),
             ready_storage,
         )
         .unwrap();
@@ -4841,6 +4849,7 @@ mod tests {
             &super::AtomicBool::new(true),
             &super::OwnerDiagnostics::default(),
             crate::ResourceLimits::DEFAULT,
+            &mut super::PollFdBuffer::default(),
             Vec::new(),
         )
         .unwrap();
@@ -4941,6 +4950,7 @@ mod tests {
             &super::AtomicBool::new(true),
             &super::OwnerDiagnostics::default(),
             crate::ResourceLimits::DEFAULT,
+            &mut super::PollFdBuffer::default(),
             Vec::new(),
         )
         .unwrap();

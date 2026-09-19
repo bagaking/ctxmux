@@ -114,6 +114,7 @@
         "crates/ctxmux-daemon/src/qualification_stats.rs",
         "crates/ctxmux-daemon/src/main.rs",
         "crates/ctxmux-inherited-fd/src/lib.rs",
+        "crates/ctxmux-inherited-fd/src/poll_buffer.rs",
         "crates/ctxmux-shared-memory/src/lib.rs",
         "crates/ctxmux-rss-sampler/src/main.rs",
         "crates/ctxmux-client/src/lib.rs",
