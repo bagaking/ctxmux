@@ -1476,6 +1476,18 @@ padded base64 string: each complete group of three payload bytes needs four
 encoded bytes. The largest whole padded group that fits the remaining envelope
 sets one frame's payload; it does not impose a total checkpoint capacity.
 
+When the daemon can export the exact screen at the current output head, a
+Terminal attachment has no initial raw tail, regardless of the length of the
+retained history. If an unfinished control or recovery requires an earlier
+safe checkpoint, the attachment streams the exact raw tail from that fence.
+Transport adapters must preserve the original cursor and apply their value
+budget to each forwarded segment. The limit for one value is independent of
+the total length of that tail. Keep one byte representation per receiving
+surface and render in order before joining live output on the same attachment.
+Raw readers can independently start at an earlier retained byte to recover
+history. Reading history neither changes the screen checkpoint nor grants
+control authority.
+
 Client receive policy is separate from checkpoint validity. Rust
 `TerminalSeedLimits.restore_bytes` and SDK `terminalSeedLimits.restoreBytes`
 select a per-seed decoded assembly allowance; the default preserves the former
