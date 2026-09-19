@@ -3630,18 +3630,6 @@ mod tests {
         );
     }
 
-    // A leader probe that reports terminal only after `live` is cleared, and
-    // counts every peek. Models a child that exits when we say so, so a peek
-    // before the "exit" sees a live leader and a peek after sees a terminal one.
-    fn event_driven_session(peeks: Arc<AtomicUsize>, live: Arc<AtomicUsize>) -> NativeSession {
-        NativeSession::from_child_pid(42)
-            .unwrap()
-            .with_leader_probe_for_test(Arc::new(move || {
-                peeks.fetch_add(1, Ordering::AcqRel);
-                Ok(live.load(Ordering::Acquire) == 0)
-            }))
-    }
-
     #[test]
     fn idle_watched_runs_do_not_arm_the_timed_sweep() {
         // The measured cost was one waitid peek per watched Run every 20 ms. With
@@ -3716,53 +3704,117 @@ mod tests {
             .expect("shut down idle watched owner");
     }
 
+    fn start_wake_fixture() -> (Box<dyn Child + Send + Sync>, std::fs::File) {
+        use portable_pty::{CommandBuilder, PtySize, native_pty_system};
+
+        let pair = native_pty_system()
+            .openpty(PtySize {
+                rows: 24,
+                cols: 80,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .expect("open the wake fixture's actual PTY");
+        let mut io = std::fs::File::from(
+            ctxmux_inherited_fd::duplicate_nonblocking_cloexec(
+                pair.master.as_raw_fd().expect("fixture has a PTY master"),
+            )
+            .expect("duplicate the fixture's master endpoint"),
+        );
+        let mut command = CommandBuilder::new(ctxmux_test_support::fixture_executable());
+        command.arg("--pty-exit-after-release");
+        let mut child = pair
+            .slave
+            .spawn_command(command)
+            .expect("spawn the wake fixture");
+        drop(pair.slave);
+
+        // The fixture emits R when reading from the initialized PTY is safe.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut ready = [0];
+        loop {
+            match io.read(&mut ready) {
+                Ok(1) if ready[0] == b'R' => return (child, io),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                observed => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("wake fixture did not publish readiness: {observed:?}, {ready:?}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_wake_after_exit_detects_it_through_the_peek_then_reap_path() {
-        // Prove the event path is load-bearing: with no wake the owner never peeks
-        // (it would every 20 ms under the old sweep), and the moment a wake arrives
-        // after the leader turns terminal, the same peek-then-reap path publishes
-        // the exit. `owner_wake()` stands in for the SIGCHLD relay `serve` pokes.
-        let owner = NativeRunOwner::default();
-        // Production configuration: signal-driven, so the backstop is shed and a
-        // peek happens only on a wake — which is exactly what this test asserts.
-        owner.mark_signal_driven();
-        let peeks = Arc::new(AtomicUsize::new(0));
-        let live = Arc::new(AtomicUsize::new(1));
-        let failure = NativeWaitFailure::default();
-        let id = RunId::new();
-        let (control, run) = test_run(&owner, id, failure.clone());
-        owner
-            .register_for_test(
-                &run,
-                Box::new(WatchingChild),
-                event_driven_session(Arc::clone(&peeks), Arc::clone(&live)),
-                control,
-                failure,
-                || {},
-            )
-            .map_err(|error| error.into_parts().0)
-            .expect("register event-driven exit fixture");
+        use ctxmux_protocol::NativeOutputStatus;
+        use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
 
-        // Settle past registration, then confirm that without any further wake the
-        // owner performs no terminal peek across several old-sweep periods. One
-        // registration-edge peek is expected; nothing after it.
+        let owner = NativeRunOwner::default();
+        // Only this owner has no SIGCHLD relay. A control test supplies its one
+        // wake after proving the real child has exited and is still waitable.
+        owner.mark_signal_driven();
+        let (child, mut fixture) = start_wake_fixture();
+        let pid = child
+            .process_id()
+            .expect("the fixture has an owned child PID");
+        let session = NativeSession::from_child_pid(pid).expect("session from the actual child");
+        let observer =
+            NativeSession::from_child_pid(pid).expect("observe the same child without reaping");
+        let failure = NativeWaitFailure::default();
+        let (control, run) = test_run(&owner, RunId::new(), failure.clone());
+        // The test owns the PTY master only to release the fixture without
+        // adding an input-command wake to the owner's output-free event path.
+        owner
+            .register_for_test(&run, child, session, control, failure, || {})
+            .map_err(|error| error.into_parts().0)
+            .expect("register the real session and reap authority");
         let deadline = Instant::now() + Duration::from_secs(2);
-        while owner.diagnostic_snapshot().registrations < 1 {
-            assert!(Instant::now() < deadline, "owner drained the registration");
+        while !run
+            .info()
+            .native_service
+            .is_some_and(|service| matches!(service.output, NativeOutputStatus::Closed {}))
+        {
+            assert!(
+                Instant::now() < deadline,
+                "owner drained the registration's EOF"
+            );
             std::thread::sleep(Duration::from_millis(1));
         }
-        let settled_peeks = peeks.load(Ordering::Acquire);
+
+        let settled_probes = owner.diagnostic_snapshot().lifecycle_probes;
         std::thread::sleep(Duration::from_millis(200));
         assert_eq!(
-            peeks.load(Ordering::Acquire),
-            settled_peeks,
-            "owner peeked terminality without a wake (timed sweep still armed)"
+            owner.diagnostic_snapshot().lifecycle_probes,
+            settled_probes,
+            "without a wake the owner's lifecycle sweep must stay idle"
         );
-        assert!(run.info().state.is_running(), "Run exited before its wake");
 
-        // Mark the leader terminal and wake the owner: the wake alone must drive
-        // detection through the WNOWAIT peek and the sequenced reap.
-        live.store(0, Ordering::Release);
+        fixture
+            .write_all(b"ready\n")
+            .expect("release the real child");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !observer
+            .leader_is_terminal()
+            .expect("the original child stays waitable")
+        {
+            assert!(
+                Instant::now() < deadline,
+                "the released fixture did not exit"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            run.info().state.is_running(),
+            "Run exit was published before the wake"
+        );
         owner.owner_wake().wake();
 
         let deadline = Instant::now() + Duration::from_secs(2);
@@ -3773,14 +3825,24 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(1));
         }
+        assert!(matches!(
+            run.info().state,
+            ctxmux_protocol::RunState::Exited {
+                code: 0,
+                signal: None
+            }
+        ));
+        assert!(owner.diagnostic_snapshot().lifecycle_probes > settled_probes);
+        let child = Pid::from_raw(i32::try_from(pid).unwrap()).unwrap();
         assert!(
-            matches!(run.info().state, ctxmux_protocol::RunState::Exited { .. }),
-            "Run reached a non-exit terminal state: {:?}",
-            run.info().state
-        );
-        assert!(
-            peeks.load(Ordering::Acquire) > settled_peeks,
-            "terminal publication bypassed the WNOWAIT peek"
+            matches!(
+                waitid(
+                    WaitId::Pid(child),
+                    WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT
+                ),
+                Err(rustix::io::Errno::CHILD)
+            ),
+            "the Native owner must reap the actual child before publication"
         );
 
         owner
