@@ -61,7 +61,7 @@ const GIT_OBJECT_PATTERN = /^[0-9a-f]{40}$/u;
 /// lines between `ctxmux_check_core() (` and the completion-token line, which is
 /// what `coreHash` below hashes — and say which step moved in the commit.
 const EXPECTED_CHECK_CORE_SHA256 =
-  "94558aefe994235bdff099d8fe7145b7848bd32f2fadf7f1163403fb0b451b26";
+  "8e845df9294dd0104ca2fcc1d2996e0807074f94c380a4b48045e85bf9d6ab4e";
 const EXPECTED_QUALIFICATION_LAUNCHER_SHA256 =
   "ea4b034e70736db01d40e61dc530d81efdc1752f455f56697c93c222b4e11f9b";
 // ADR 019's inherited qualification operating points, encoded as a flat JSON
