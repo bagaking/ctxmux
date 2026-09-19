@@ -74,8 +74,11 @@ async fn hot_tail_finalize_fences_interleaved_real_run_prefixes() {
     let temp = tempfile::tempdir().unwrap();
     let state_dir = temp.path().join("state");
     let resources = ResourceLimits {
-        hot_output_bytes: 2,
-        run_output_bytes: 1,
+        // The parked writer holds both original same-boot output slots.
+        // Fund those slots and the three outstanding bytes on the busiest
+        // Run while preserving the original durable retention limits.
+        hot_output_bytes: 2 * crate::native_runtime::OUTPUT_READ_BUFFER_BYTES as u64,
+        run_output_bytes: b"123".len(),
         durable_replay_bytes: Some(2),
         durable_run_output_bytes: Some(1),
         ..ResourceLimits::DEFAULT
