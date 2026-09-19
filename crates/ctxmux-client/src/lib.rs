@@ -1029,7 +1029,7 @@ impl Client {
                 ),
             )),
             Response::ControlRejected { failure } => {
-                validate_control_failure(&failure)
+                validate_input_failure_prefix(&failure)
                     .map_err(ClientError::ProtocolContractViolation)
                     .map_err(control_request_unknown)?;
                 Err(ClientError::ControlRejected { failure })
@@ -1596,15 +1596,22 @@ fn control_not_applied(source: ClientError) -> ClientError {
 }
 
 fn validate_control_failure(failure: &ControlFailure) -> Result<(), &'static str> {
-    if failure.disposition == CommandDisposition::NotApplied
-        && failure.confirmed_input_bytes.is_some_and(|bytes| bytes > 0)
-    {
-        return Err("not_applied input cannot have a positive confirmed prefix");
-    }
+    validate_input_failure_prefix(failure)?;
     if failure.error.code == ctxmux_protocol::ErrorCode::ControlBackpressure
         && failure.disposition != CommandDisposition::NotApplied
     {
         return Err("control_backpressure must have not_applied disposition");
+    }
+    Ok(())
+}
+
+// A recoverable Input ledger lookup may report unknown under backpressure.
+// Both that lookup and ordinary live control retain this prefix invariant.
+fn validate_input_failure_prefix(failure: &ControlFailure) -> Result<(), &'static str> {
+    if failure.disposition == CommandDisposition::NotApplied
+        && failure.confirmed_input_bytes.is_some_and(|bytes| bytes > 0)
+    {
+        return Err("not_applied input cannot have a positive confirmed prefix");
     }
     Ok(())
 }
@@ -2019,6 +2026,89 @@ mod runtime_tests {
                     result.unwrap_err().control_disposition(),
                     Some(CommandDisposition::Unknown)
                 );
+            }
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn recoverable_input_keeps_ledger_backpressure_and_rejects_a_false_prefix() {
+        use ctxmux_protocol::{
+            ClientFrame, InputOperationKey, RecoverableInput, Request, RunId, ServerFrame,
+            decode_frame, encode_frame,
+        };
+        use futures_util::{SinkExt, StreamExt};
+
+        for (disposition, confirmed_input_bytes) in [
+            (CommandDisposition::Unknown, None),
+            (CommandDisposition::NotApplied, Some(1)),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let socket = directory.path().join("input.sock");
+            let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+            let runtime = runtime_identity();
+            let operation = RecoverableInput {
+                daemon_instance: runtime.daemon_instance_id,
+                operation_key: InputOperationKey::new("retained-input").unwrap(),
+                id: RunId::new(),
+                expected_byte: 42,
+                data: vec![b'x'],
+            };
+            let expected = operation.clone();
+            let server = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut wire =
+                    tokio_util::codec::Framed::new(stream, tokio_util::codec::LinesCodec::new());
+                wire.next().await.unwrap().unwrap();
+                wire.send(encode_frame(&ServerFrame::Hello { runtime }).unwrap())
+                    .await
+                    .unwrap();
+                let request = wire.next().await.unwrap().unwrap();
+                assert!(matches!(
+                    decode_frame::<ClientFrame>(request).unwrap(),
+                    ClientFrame::Request {
+                        request: Request::RecoverableInput { operation }
+                    } if operation == expected
+                ));
+                let failure = ControlFailure {
+                    confirmed_input_bytes,
+                    error: ProtocolError::new(ErrorCode::ControlBackpressure, "ledger busy"),
+                    disposition,
+                };
+                wire.send(
+                    encode_frame(&ServerFrame::Response {
+                        response: Response::ControlRejected { failure },
+                    })
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+            });
+            let error = super::Client::new(socket)
+                .recoverable_input(operation)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                error.control_disposition(),
+                Some(CommandDisposition::Unknown)
+            );
+            if disposition == CommandDisposition::Unknown {
+                assert!(matches!(
+                    error,
+                    ClientError::ControlRejected { failure }
+                        if failure.error.code == ErrorCode::ControlBackpressure
+                            && failure.confirmed_input_bytes.is_none()
+                ));
+            } else {
+                assert!(matches!(
+                    error,
+                    ClientError::ControlRequestUnknown { source } if matches!(
+                        *source,
+                        ClientError::ProtocolContractViolation(
+                            "not_applied input cannot have a positive confirmed prefix"
+                        )
+                    )
+                ));
             }
             server.await.unwrap();
         }
