@@ -1818,10 +1818,10 @@ fn poll_outputs(
         entry
             .control
             .progress_empty_input(resources.input_turn_commands);
-        if let Some(file) = entry.control.input_poll_file() {
-            input_files.push((index, file));
-        }
-        if retry.is_none()
+        let input = entry.control.input_poll_file();
+        // A Run already in the input set uses the normal input-first turn.
+        if input.is_none()
+            && retry.is_none()
             && entry.output.as_ref().is_some_and(|output| {
                 output.pause == Some(OutputPause::ReadableJournal) && output.needs_recheck()
             })
@@ -1829,6 +1829,9 @@ fn poll_outputs(
             retry = Some(index);
         } else {
             recheck_output(entry, false);
+        }
+        if let Some(file) = input {
+            input_files.push((index, file));
         }
     }
     let mut observed_wake = false;
