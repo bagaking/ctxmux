@@ -243,6 +243,33 @@ event separately, such as injector scheduling or physical key actuation. Mark
 the desktop result unmeasured when the evidence covers a protocol probe, PTY
 trace or renderer replay.
 
+### Terminal reattachment in each consumer
+
+Run each supported renderer with the version and patches selected by the
+embedding application's lockfile. Record the Unicode width provider and
+terminal options selected by the application. Label package-only replays with
+the options actually exercised. To qualify an application view, exercise its
+own terminal initialization and observe where it places the expected glyphs.
+Feed it the original PTY bytes and confirmed resizes from the start of the Run.
+Compare that screen with a fresh instance of the same renderer after it
+applies the public checkpoint and original tail.
+Compare again after both instances receive more output. Cover the saved cursor,
+scroll margins, current drawing mode and return from the alternate screen.
+
+For a screen difference, keep the byte offsets passed to each renderer write
+and how the caller waited for completion. Replay the same bytes from byte zero
+with the live and reattached write boundaries. If those two fresh screens
+already differ, report the consumer difference alongside the checkpoint result
+for each boundary. A wide character at the right margin followed by a
+combining mark exercises this distinction. Keep this observation in the
+fixture for the affected consumer.
+
+Keep separate results for the visible terminal and any headless screen reader.
+Two renderers can draw different rows from the same control sequence. Each
+must reproduce its own uninterrupted view when reattaching. Bind the result
+to the daemon, renderer and patch hashes, and retain the Run ID, PID and byte
+fence. A Linux replay can verify this behavior before desktop integration.
+
 ## Measurement rules
 
 Record every attempted operation, its outcome and monotonic timestamps. A

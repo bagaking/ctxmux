@@ -40,9 +40,9 @@ position. Normal saved positions follow their actual retained-history row across
 changes; restoring still maps them into the current legal viewport. Actual
 history eviction and alternate physical clipping remain distinct operations.
 Height-only resize preserves saved pending-wrap state. A zero-length change
-in reflowed history does not erase a hidden saved row. Plain alternate-buffer
-exit clears drawing contents while preserving saved position and origin mode;
-full buffer clear resets those registers. A
+in reflowed history does not erase a hidden saved row. A plain alternate-buffer
+exit clears its drawing contents and keeps its saved absolute position and the
+origin mode in effect at the save. A full grid reset clears both registers. A
 resize that cuts a wide character removes its incomplete leading cell while
 preserving that cell's rendition; complete wide pairs and other cells remain.
 A character wider than the entire grid is ignored without moving the cursor,
@@ -59,11 +59,15 @@ requires at least two columns; the one-column contract above is the native
 library's explicit boundary, not a claim of xterm one-column equivalence. It
 does not reject a one-column Run or alter its original output bytes.
 
-Saved-origin restoration also has a public-consumer version difference: the
-pinned older consumer clears origin across plain alternate-buffer switching,
-while the newer consumer and the native saved-register contract preserve it.
-The finite origin regression preserves native semantics; it does not claim
-equivalence across both consumer versions.
+The consumers differ at cursor restore. xterm.js 6.0.0 uses the current origin
+mode. The tested desktop 6.1 beta restores the mode in effect when the
+cursor was saved. A checkpoint records that saved mode at the absolute saved
+position before reinstalling the current margins and drawing state. This lets
+each consumer process a subsequent restore as it would on the original stream.
+If the native parser has already processed a restore with different saved and
+current modes, its rendered snapshot can still differ from the desktop view.
+The [terminal reattachment comparison](../../docs/benchmark-standard.md#terminal-reattachment-in-each-consumer)
+checks both the screen at reattachment and subsequent drawing.
 
 Owning verification: `cargo test -p ctxmux-daemon --test
 native_terminal_checkpoint_codec -- --nocapture`. This fixed target asserts
