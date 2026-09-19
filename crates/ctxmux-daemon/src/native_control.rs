@@ -514,6 +514,13 @@ struct NativeControlState {
 }
 
 impl NativeControlState {
+    fn push_input(&mut self, command: InputCommand) -> bool {
+        self.input_commands += 1;
+        self.input_bytes += command.data.len();
+        self.input_queue.push_back(command);
+        !std::mem::replace(&mut self.input_scheduled, true)
+    }
+
     fn admits_recoverable_input(&self, request: &InputOperationRequest) -> bool {
         let mut head = self.applied_input_bytes;
         if request.expected_byte == head {
@@ -669,9 +676,10 @@ impl Drop for TerminalReplyTurn<'_> {
     }
 }
 
-#[derive(Clone)]
 struct InputOperationRequest {
-    memory: Option<Arc<crate::resources::BytePermit>>,
+    // The ledger is the sole owner after admission. Indirection preserves
+    // the original funded entry size, even at full occupancy on handoff.
+    memory: Option<Box<crate::resources::BytePermit>>,
     expected_byte: u64,
     cursor_policy: InputCursorPolicy,
     data: Arc<[u8]>,
@@ -1073,6 +1081,18 @@ mod handoff_bytes {
 }
 
 impl InputOperationEntry {
+    fn take_pending_request(&mut self) -> InputOperationRequest {
+        let Self::Pending { request, .. } = self else {
+            unreachable!("an input request settles once");
+        };
+        InputOperationRequest {
+            memory: request.memory.take(),
+            expected_byte: request.expected_byte,
+            cursor_policy: request.cursor_policy,
+            data: Arc::clone(&request.data),
+        }
+    }
+
     fn request(&self) -> &InputOperationRequest {
         match self {
             Self::Pending { request, .. }
@@ -1366,15 +1386,11 @@ impl NativeControlOwner {
                 if let InputReply::Recoverable { key, .. } = &command.reply {
                     remove_input_operation(&mut state, key);
                 }
-                let failure = not_applied(ProtocolError::new(
-                    ErrorCode::InputCursorMismatch,
-                    format!(
-                        "Run {} physical input cursor {} cannot admit input at baseline {}, or is exhausted",
-                        self.inner.run_id,
-                        state.applied_input_bytes,
-                        rejected_baseline.unwrap_or(state.applied_input_bytes)
-                    ),
-                ));
+                let failure = input_cursor_mismatch(
+                    self.inner.run_id,
+                    state.applied_input_bytes,
+                    rejected_baseline.unwrap_or(state.applied_input_bytes),
+                );
                 self.inner.publish_input(&state);
                 drop(state);
                 resolve_input_reply(command.reply, Err(failure));
@@ -1428,14 +1444,18 @@ impl NativeControlOwner {
                     release_input_capacity(&mut state, data.len());
                     if let InputReply::Recoverable { key, .. } = &command.reply {
                         let entry = state.input_operations.get_mut(key).unwrap();
-                        let request = entry.request().clone();
+                        let request = entry.take_pending_request();
                         *entry = InputOperationEntry::Completed { request, range };
                         state.completed_input_operations.push_back(key.clone());
                     }
                     state.input_scheduled = !state.input_queue.is_empty();
                     self.inner.publish_input(&state);
                     drop(state);
-                    resolve_input_reply(command.reply, Ok(range));
+                    // Terminal results were published atomically with the
+                    // cursor. Only client requests still need a notification.
+                    if !matches!(command.reply, InputReply::Terminal(_)) {
+                        resolve_input_reply(command.reply, Ok(range));
+                    }
                     commands += 1;
                 }
                 Ok(Err(error)) if error.kind() == io::ErrorKind::WouldBlock => {
@@ -1791,7 +1811,7 @@ impl NativeControlOwner {
                         key.clone(),
                         InputOperationEntry::Completed {
                             request: InputOperationRequest {
-                                memory: Some(Arc::new(input_drains.inner.control_budget.input.reserve(input_receipt_charge(&key, &data)).expect("handed-off control state was admitted by the same policy"))),
+                                memory: Some(Box::new(input_drains.inner.control_budget.input.reserve(input_receipt_charge(&key, &data)).expect("handed-off control state was admitted by the same policy"))),
                                 expected_byte,
                                 cursor_policy,
                                 data: Arc::from(data),
@@ -1812,7 +1832,7 @@ impl NativeControlOwner {
                         key.clone(),
                         InputOperationEntry::Unknown {
                             request: InputOperationRequest {
-                                memory: Some(Arc::new(input_drains.inner.control_budget.input.reserve(input_receipt_charge(&key, &data)).expect("handed-off control state was admitted by the same policy"))),
+                                memory: Some(Box::new(input_drains.inner.control_budget.input.reserve(input_receipt_charge(&key, &data)).expect("handed-off control state was admitted by the same policy"))),
                                 expected_byte,
                                 cursor_policy,
                                 data: Arc::from(data),
@@ -2018,13 +2038,11 @@ impl NativeControlOwner {
         })
     }
 
-    fn enqueue_input(
+    fn check_input_admission(
         &self,
-        data: Arc<[u8]>,
-        state: &mut NativeControlState,
-        memory: Option<crate::resources::BytePermit>,
-        reply: InputReply,
-    ) -> Result<bool, ControlFailure> {
+        state: &NativeControlState,
+        bytes: usize,
+    ) -> Result<(), ControlFailure> {
         if state.phase != ControlPhase::Open {
             return Err(not_applied(invalid_phase_error(
                 self.inner.run_id,
@@ -2041,53 +2059,44 @@ impl NativeControlOwner {
         if let Some(error) = &state.input_failure {
             return Err(not_applied(error.clone()));
         }
-        if state.input_commands >= self.inner.input_drains.inner.resources.input_queue_commands
-            || data.len()
-                > self
-                    .inner
-                    .input_drains
-                    .inner
-                    .resources
-                    .input_queue_bytes
-                    .saturating_sub(state.input_bytes)
+        let limits = &self.inner.input_drains.inner.resources;
+        if state.input_commands >= limits.input_queue_commands
+            || bytes > limits.input_queue_bytes.saturating_sub(state.input_bytes)
         {
             return Err(not_applied(ProtocolError::new(
                 ErrorCode::ControlBackpressure,
                 format!(
                     "Run {} PTY input queue exceeds its {}-command or {}-byte budget",
-                    self.inner.run_id,
-                    self.inner.input_drains.inner.resources.input_queue_commands,
-                    self.inner.input_drains.inner.resources.input_queue_bytes
+                    self.inner.run_id, limits.input_queue_commands, limits.input_queue_bytes
                 ),
             )));
         }
 
+        Ok(())
+    }
+
+    fn enqueue_input(
+        &self,
+        data: Arc<[u8]>,
+        state: &mut NativeControlState,
+        memory: Option<crate::resources::BytePermit>,
+        reply: InputReply,
+    ) -> Result<bool, ControlFailure> {
+        self.check_input_admission(state, data.len())?;
         let memory = memory
-            .or_else(|| {
-                self.inner
-                    .input_drains
-                    .inner
-                    .control_budget
-                    .input
-                    .reserve(data.len() + std::mem::size_of::<InputCommand>())
-            })
+            .or_else(|| self.reserve_input_payload(data.len()))
             .ok_or_else(|| {
                 not_applied(ProtocolError::new(
                     ErrorCode::ControlBackpressure,
                     "daemon input queue byte budget is full",
                 ))
             })?;
-        state.input_commands += 1;
-        state.input_bytes += data.len();
-        state.input_queue.push_back(InputCommand {
+        Ok(state.push_input(InputCommand {
             _memory: Some(memory),
             data,
             confirmed: 0,
             reply,
-        });
-        let schedule = !state.input_scheduled;
-        state.input_scheduled = true;
-        Ok(schedule)
+        }))
     }
 
     pub(crate) fn try_terminal_reply_turn(&self) -> Option<TerminalReplyTurn<'_>> {
@@ -2181,8 +2190,7 @@ impl NativeControlOwner {
         if let Some(state) = self.inner.try_state() {
             return self.begin_recoverable_input_locked(key, request, state);
         }
-        request.memory = Some(Arc::new(self.inner.input_drains.inner.control_budget
-            .input
+        request.memory = Some(Box::new(self.inner.input_drains.inner.control_budget.input
             .reserve(input_receipt_charge(&key, &request.data))
             .ok_or_else(|| unknown(ProtocolError::new(
                 ErrorCode::ControlBackpressure,
@@ -2192,10 +2200,6 @@ impl NativeControlOwner {
         self.begin_recoverable_input_locked(key, request, state)
     }
 
-    #[allow(
-        clippy::too_many_lines,
-        reason = "duplicate resolution and funded admission precede all PTY effects"
-    )]
     fn begin_recoverable_input_locked(
         &self,
         key: InputOperationKey,
@@ -2209,85 +2213,46 @@ impl NativeControlOwner {
             {
                 return Ok(retained);
             }
-            if state.phase != ControlPhase::Open {
-                return Err(not_applied(invalid_phase_error(
-                    self.inner.run_id,
-                    state.phase,
-                    "write to",
-                )));
-            }
-            if self.inner.owner_failure.get().is_some() {
-                return Err(not_applied(ProtocolError::new(
-                    ErrorCode::BackendUnavailable,
-                    "daemon-wide Native input owner stopped",
-                )));
-            }
-            if let Some(error) = &state.input_failure {
-                return Err(not_applied(error.clone()));
-            }
-            evict_completed_input_results(&mut state, request.data.len());
-            if state.input_operations.len() >= state.input_result_max_entries
-                || request.data.len()
-                    > state
-                        .input_result_max_request_bytes
-                        .saturating_sub(state.retained_input_request_bytes)
-                || state.input_commands
-                    >= self.inner.input_drains.inner.resources.input_queue_commands
-                || request.data.len()
-                    > self
-                        .inner
-                        .input_drains
-                        .inner
-                        .resources
-                        .input_queue_bytes
-                        .saturating_sub(state.input_bytes)
+            self.check_input_admission(&state, request.data.len())?;
+            // A future baseline can be supplied by earlier FIFO commands.
+            // Neither those writes nor later replies can repair an existing
+            // gap in the already-applied prefix. Recheck at the physical turn.
+            let cursor = state.applied_input_bytes;
+            if (request.expected_byte <= cursor && !state.admits_recoverable_input(&request))
+                || request.expected_byte > cursor.saturating_add(state.input_bytes as u64)
+                || cursor
+                    .max(request.expected_byte)
+                    .checked_add(request.data.len() as u64)
+                    .is_none()
             {
-                return Err(not_applied(ProtocolError::new(
-                    ErrorCode::ControlBackpressure,
-                    format!(
-                        "Run {} recoverable Input result or queue capacity is full",
-                        self.inner.run_id
-                    ),
-                )));
+                return Ok(PendingRecoverableInput::Ready(Err(input_cursor_mismatch(
+                    self.inner.run_id,
+                    cursor,
+                    request.expected_byte,
+                ))));
             }
-
-            if request.memory.is_none() {
-                request.memory = Some(Arc::new(
-                    self.inner
-                        .input_drains
-                        .inner
-                        .control_budget
-                        .input
-                        .reserve(input_receipt_charge(&key, &request.data))
-                        .ok_or_else(|| {
-                            not_applied(ProtocolError::new(
-                                ErrorCode::ControlBackpressure,
-                                "daemon control-state byte budget is full",
-                            ))
-                        })?,
-                ));
-            }
+            fund_input_operation(
+                &mut state,
+                &self.inner.input_drains.inner.control_budget.input,
+                &key,
+                &mut request,
+            )?;
             let (completion, result) = watch::channel(None);
-            state.input_commands += 1;
-            state.input_bytes += request.data.len();
-            state.retained_input_request_bytes += request.data.len();
+            let data = Arc::clone(&request.data);
+            state.retained_input_request_bytes += data.len();
             state.input_operations.insert(
                 key.clone(),
                 InputOperationEntry::Pending {
-                    request: request.clone(),
+                    request,
                     completion: completion.clone(),
                 },
             );
-            state.input_queue.push_back(InputCommand {
+            let schedule = state.push_input(InputCommand {
                 _memory: None,
-                data: Arc::clone(&request.data),
+                data,
                 confirmed: 0,
                 reply: InputReply::Recoverable { key, completion },
             });
-            let schedule = !state.input_scheduled;
-            if schedule {
-                state.input_scheduled = true;
-            }
             self.inner.publish_input(&state);
             (
                 PendingRecoverableInput::Pending {
@@ -3405,7 +3370,7 @@ impl NativeControlInner {
                         .input_operations
                         .get_mut(key)
                         .expect("recoverable Input entry remains pending through write");
-                    let request = entry.request().clone();
+                    let request = entry.take_pending_request();
                     *entry = InputOperationEntry::Completed { request, range };
                     state.completed_input_operations.push_back(key.clone());
                 }
@@ -3598,7 +3563,7 @@ fn retain_unknown_input_operation(
         .input_operations
         .get_mut(key)
         .expect("recoverable Input failure retains its pending operation");
-    let request = entry.request().clone();
+    let request = entry.take_pending_request();
     *entry = InputOperationEntry::Unknown {
         request,
         failure: failure.clone().into(),
@@ -3642,23 +3607,76 @@ fn remove_input_operation(state: &mut NativeControlState, key: &InputOperationKe
     }
 }
 
-fn evict_completed_input_results(state: &mut NativeControlState, new_bytes: usize) {
-    while state.input_operations.len() >= state.input_result_max_entries
-        || new_bytes
+fn input_cursor_mismatch(run_id: RunId, cursor: u64, baseline: u64) -> ControlFailure {
+    not_applied(ProtocolError::new(
+        ErrorCode::InputCursorMismatch,
+        format!(
+            "Run {run_id} physical input cursor {cursor} cannot admit input at baseline {baseline}, or is exhausted",
+        ),
+    ))
+}
+
+/// Plan the minimum FIFO eviction without touching any receipt. A full global
+/// pool can still replace an entry: reserve only the net increase, then move
+/// the victim leases under this Run's lock. No competing Run can spend them
+/// between the capacity check and the handoff to the new operation.
+fn fund_input_operation(
+    state: &mut NativeControlState,
+    budget: &crate::resources::ByteBudget,
+    key: &InputOperationKey,
+    request: &mut InputOperationRequest,
+) -> Result<(), ControlFailure> {
+    let capacity_error = || {
+        not_applied(ProtocolError::new(
+            ErrorCode::ControlBackpressure,
+            "Run recoverable Input result capacity is full",
+        ))
+    };
+    if request.data.len() > state.input_result_max_request_bytes {
+        return Err(capacity_error());
+    }
+    let mut retained = state.retained_input_request_bytes;
+    let mut victims = 0;
+    let mut credit = 0;
+    while state.input_operations.len() - victims >= state.input_result_max_entries
+        || request.data.len()
             > state
                 .input_result_max_request_bytes
-                .saturating_sub(state.retained_input_request_bytes)
+                .saturating_sub(retained)
     {
-        let Some(key) = state.completed_input_operations.pop_front() else {
-            return;
-        };
-        if matches!(
-            state.input_operations.get(&key),
-            Some(InputOperationEntry::Completed { .. })
-        ) {
-            remove_input_operation(state, &key);
-        }
+        let old_key = state
+            .completed_input_operations
+            .get(victims)
+            .ok_or_else(capacity_error)?;
+        let old = state.input_operations[old_key].request();
+        credit += input_receipt_charge(old_key, &old.data);
+        retained -= old.data.len();
+        victims += 1;
     }
+    let charge = input_receipt_charge(key, &request.data);
+    let mut memory = request
+        .memory
+        .take()
+        .or_else(|| budget.reserve(charge.saturating_sub(credit)).map(Box::new))
+        .ok_or_else(|| {
+            not_applied(ProtocolError::new(
+                ErrorCode::ControlBackpressure,
+                "daemon input control_state_bytes budget is full",
+            ))
+        })?;
+    for _ in 0..victims {
+        let old_key = state.completed_input_operations.pop_front().unwrap();
+        let Some(InputOperationEntry::Completed { request, .. }) =
+            state.input_operations.remove(&old_key)
+        else {
+            unreachable!("only completed operations enter the eviction queue");
+        };
+        memory.absorb(*request.memory.expect("completed input retains its funding"));
+    }
+    memory.shrink_to(charge);
+    state.retained_input_request_bytes = retained;
+    request.memory = Some(memory);
+    Ok(())
 }
 
 fn invalid_phase_error(run_id: RunId, phase: ControlPhase, operation: &str) -> ProtocolError {

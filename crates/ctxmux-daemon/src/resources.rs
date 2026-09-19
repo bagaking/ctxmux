@@ -421,6 +421,13 @@ impl ByteBudget {
     }
 }
 impl BytePermit {
+    /// Move funding from the same owner without exposing it to a competing
+    /// reservation between a refund and a new charge.
+    pub(crate) fn absorb(&mut self, mut other: Self) {
+        assert!(std::sync::Arc::ptr_eq(&self.budget.0, &other.budget.0));
+        self.bytes += std::mem::take(&mut other.bytes);
+    }
+
     pub(crate) fn shrink_to(&mut self, retained: usize) {
         let refund = self.bytes.saturating_sub(retained as u64);
         if refund > 0 {
