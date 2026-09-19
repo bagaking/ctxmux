@@ -14,8 +14,9 @@ use runtime_identity::assert_runtime_identity;
 
 use ctxmux_client::{Attachment, Client, ClientError, replay_bytes};
 use ctxmux_protocol::{
-    CreateOperationKey, ErrorCode, ForkFidelity, ForkPlan, InterruptionReason, RunEvent, RunId,
-    RunInfo, RunSpec, RunState, RuntimeIdPersistence, TerminalSize,
+    CommandDisposition, CreateOperationKey, CreationRetirement, CreationRetirementObservation,
+    ErrorCode, ForkFidelity, ForkPlan, InterruptionReason, RunEvent, RunId, RunInfo, RunSpec,
+    RunState, RuntimeIdPersistence, TerminalSize,
 };
 use ctxmux_test_support::{daemon_spawn_permit, scaled};
 use serde_json::{Value, json};
@@ -431,6 +432,131 @@ async fn recovered_creation_keys_resolve_before_current_fork_state_checks() {
             .await,
     );
     assert_eq!(client.list().await.expect("list recovered Runs").len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one public lifecycle binds exact keys, healthy retained control and real cold recovery"
+)]
+async fn retirement_seals_exact_key_preserves_retained_run_and_survives_cold_restart() {
+    let directory = TempDir::new().unwrap();
+    let state = directory.path().join("state");
+    let socket = directory.path().join("ctxmux.sock");
+    let mut first = Daemon::start(socket.clone(), &state).await;
+    let client = first.client();
+    let retired = CreateOperationKey::new("Retired original key").unwrap();
+    assert!(matches!(
+        client
+            .observe_creation_retirement(retired.clone())
+            .await
+            .unwrap()
+            .1,
+        CreationRetirementObservation::NotRetired { .. }
+    ));
+    assert!(
+        matches!(client.retire_creation(retired.clone()).await.unwrap().1, CreationRetirement::Retired { operation_key } if operation_key == retired)
+    );
+    // The existing v1 observation wire keeps exactly its original meaning.
+    assert!(matches!(
+        client.observe_creation(retired.clone()).await.unwrap().1,
+        ctxmux_protocol::CreationObservation::NotRetained { .. }
+    ));
+    let spec = RunSpec {
+        program: "/bin/cat".to_owned(),
+        args: vec![],
+        ..shell_spec("")
+    };
+    let rejected = client
+        .start_with_operation_key(
+            RunSpec {
+                program: "/bin/true".to_owned(),
+                ..spec.clone()
+            },
+            retired.clone(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(rejected, ClientError::Protocol { code: ErrorCode::CreationRetired, creation_failure: Some(failure), .. }
+        if failure.operation_key == retired && failure.disposition == CommandDisposition::NotApplied)
+    );
+    assert!(client.list().await.unwrap().is_empty());
+    assert!(matches!(
+        client.retire_creation(retired.clone()).await.unwrap().1,
+        CreationRetirement::Retired { .. }
+    ));
+
+    let retained_key = CreateOperationKey::new("retained original").unwrap();
+    let original = client
+        .start_with_operation_key(spec.clone(), retained_key.clone())
+        .await
+        .unwrap();
+    let result = client
+        .retire_creation(retained_key.clone())
+        .await
+        .unwrap()
+        .1;
+    assert!(
+        matches!(result, CreationRetirement::Retained { run, operation_key } if run.id == original.id && run.pid == original.pid && operation_key == retained_key)
+    );
+    client
+        .input(original.id, b"still-healthy\n".to_vec())
+        .await
+        .unwrap();
+    assert!(client.status(original.id).await.unwrap().state.is_running());
+    let fork = client
+        .fork_with_operation_key(original.id, ForkPlan::LevelA, retired.clone())
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        fork,
+        ClientError::Protocol {
+            code: ErrorCode::CreationRetired,
+            ..
+        }
+    ));
+    // Byte-exact keys do not erase another key's independent ability to start.
+    let neighbor = client
+        .start_with_operation_key(
+            spec.clone(),
+            CreateOperationKey::new("retired original key").unwrap(),
+        )
+        .await
+        .unwrap();
+    let stop = client.prepare_stop(original.id).await.unwrap();
+    client.stop(stop).await.unwrap();
+    let stop = client.prepare_stop(neighbor.id).await.unwrap();
+    client.stop(stop).await.unwrap();
+    let terminal = client.status(original.id).await.unwrap();
+    assert!(!terminal.state.is_running());
+    let runtime = client.runtime_info().await.unwrap();
+    first.kill_and_wait();
+    let second = Daemon::start(socket, &state).await;
+    let restarted = second.client();
+    let recovered_runtime = restarted.runtime_info().await.unwrap();
+    assert_eq!(recovered_runtime.runtime_id, runtime.runtime_id);
+    assert_ne!(
+        recovered_runtime.daemon_instance_id,
+        runtime.daemon_instance_id
+    );
+    let recovered = restarted.status(original.id).await.unwrap();
+    assert_eq!(recovered.pid, original.pid);
+    assert_eq!(recovered.state, terminal.state);
+    assert!(
+        matches!(restarted.observe_creation_retirement(retired.clone()).await.unwrap().1, CreationRetirementObservation::Retired { operation_key } if operation_key == retired)
+    );
+    let rejected = restarted
+        .start_with_operation_key(spec, retired)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        rejected,
+        ClientError::Protocol {
+            code: ErrorCode::CreationRetired,
+            ..
+        }
+    ));
 }
 
 // Small hot allowance forces real cache transitions without a large workload.
