@@ -273,3 +273,13 @@ load average 10.96。杀掉之后 load 掉到 0.19 —— **孤儿就是负载�
 - [ ] 每条归因都问过"我的自变量和什么共线"
 - [ ] 每个数字能查到对应的执行版本和批次，已废弃的数字单列说明
 - [ ] 部分重跑时, 同批 cell 顺带产出的其它数字已一并更新
+
+## State formats across versions
+
+Use a separate state directory for each release artifact. Exercise cold
+restart in the format that artifact wrote. Compare the same offered work
+and validate original Run identities, creation keys, output and terminal
+outcomes after reopening. Cross-format conversion uses a separate sealed
+copy and has its own result. AgentMux desktop key-to-visible timing belongs
+to the actual desktop integration check. Report Linux client response
+timing with its own measurement boundaries.
