@@ -1,10 +1,10 @@
 # Public Run benchmark
 
 This harness measures the [Run benchmark standard](../../docs/benchmark-standard.md)
-through protocol generation 22. It starts its own daemon and deterministic C
-PTY children; it never connects to a user Runtime. Run it on a qualified Linux
-host to obtain `/proc` and cgroup resource measurements. macOS runs can verify
-behavior but leave Linux resource fields unavailable.
+and checks the daemon's public protocol generation during its handshake. It
+starts its own daemon and deterministic C PTY children. Run it on a qualified
+Linux host to obtain `/proc` and cgroup resource measurements. macOS runs can
+verify behavior but leave Linux resource fields unavailable.
 
 Storage batching/compression qualification additionally follows the
 [storage contract](../../docs/replay-storage-benchmark.md). The existing fleet
@@ -40,7 +40,8 @@ Runtime directory. The collector rejects an existing output to preserve prior
 observations, uses SQLite read-only/WAL visibility, closes each observation
 connection, and never checkpoints or mutates the Runtime. The census and
 optional head sampler cover the historical SQLite schema 6 and 7 layouts.
-Schema 8 stores packed replay groups and requires its own verified observer.
+For packed replay groups, use an observer verified against the selected
+storage format.
 The optional observation is committed head movement, not read demand, service
 health, producer rate or exact-source performance. Extent histograms describe
 stored records, not PTY reads. Physical file stats are not atomic with SQL.
