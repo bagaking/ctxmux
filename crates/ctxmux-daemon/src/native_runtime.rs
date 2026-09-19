@@ -49,36 +49,75 @@ type AfterWait = Box<dyn FnOnce() + Send + 'static>;
 
 #[derive(Clone)]
 pub(crate) struct OwnerWake {
-    writer: Arc<RwLock<Option<UnixStream>>>,
+    inner: Arc<WakePublisher>,
+}
+
+struct WakePublisher {
+    socket: RwLock<Option<UnixStream>>,
+    control_pending: Arc<AtomicBool>,
+}
+
+struct WakeReader {
+    socket: UnixStream,
+    control_pending: Arc<AtomicBool>,
+}
+
+#[derive(Default)]
+struct WakeReasons {
+    notified: bool,
+    control: bool,
 }
 
 impl OwnerWake {
-    fn pair() -> io::Result<(Self, UnixStream)> {
+    fn pair() -> io::Result<(Self, WakeReader)> {
         let (reader, writer) = UnixStream::pair()?;
         reader.set_nonblocking(true)?;
         writer.set_nonblocking(true)?;
+        let control_pending = Arc::new(AtomicBool::new(false));
         Ok((
             Self {
-                writer: Arc::new(RwLock::new(Some(writer))),
+                inner: Arc::new(WakePublisher {
+                    socket: RwLock::new(Some(writer)),
+                    control_pending: Arc::clone(&control_pending),
+                }),
             },
-            reader,
+            WakeReader {
+                socket: reader,
+                control_pending,
+            },
         ))
     }
 
     fn unavailable() -> Self {
         Self {
-            writer: Arc::new(RwLock::new(None)),
+            inner: Arc::new(WakePublisher {
+                socket: RwLock::new(None),
+                control_pending: Arc::new(AtomicBool::new(false)),
+            }),
         }
     }
 
     pub(crate) fn wake(&self) {
+        self.notify(true);
+    }
+
+    pub(crate) fn wake_output(&self) {
+        self.notify(false);
+    }
+
+    fn notify(&self, control: bool) {
         // The shared lock pins the endpoint through one nonblocking byte write.
         // Only retiring the failed endpoint needs exclusive access.
         let result = {
-            let owner = crate::read_lock(&self.writer);
+            let owner = crate::read_lock(&self.inner.socket);
             let Some(mut writer) = owner.as_ref() else {
                 return;
             };
+            // Keep the control reason even when output notifications filled
+            // the stream. The reader takes it only after draining the bytes.
+            if control {
+                self.inner.control_pending.store(true, Ordering::Release);
+            }
             writer.write(&[1])
         };
         let Err(error) = result else {
@@ -87,7 +126,7 @@ impl OwnerWake {
         if error.kind() == io::ErrorKind::WouldBlock {
             return;
         }
-        let failed = crate::write_lock(&self.writer).take();
+        let failed = crate::write_lock(&self.inner.socket).take();
         if let Some(writer) = failed
             && error.kind() != io::ErrorKind::BrokenPipe
         {
@@ -903,7 +942,7 @@ fn stop_admission_failure(run_id: RunId, detail: &str) -> ControlFailure {
 )]
 fn owner_main(
     commands: &mpsc::Receiver<OwnerCommand>,
-    mut wake_reader: UnixStream,
+    mut wake_reader: WakeReader,
     cleanup_admission: &CleanupAdmission,
     diagnostics: &OwnerDiagnostics,
     signal_driven: &AtomicBool,
@@ -981,7 +1020,7 @@ fn owner_main(
                         return Ok(false);
                     }
                     next_probe = now + interval;
-                    consume_owner_wake(&mut wake_reader)
+                    Ok(wake_reader.drain()?.control)
                 },
             ) {
                 return reason;
@@ -1118,7 +1157,7 @@ fn drain_commands(
     commands: &mpsc::Receiver<OwnerCommand>,
     entries: &mut Vec<NativeEntry>,
     diagnostics: &OwnerDiagnostics,
-    _wake_reader: &mut UnixStream,
+    _wake_reader: &mut WakeReader,
 ) -> bool {
     loop {
         match commands.try_recv() {
@@ -1145,7 +1184,7 @@ fn drain_commands(
             Ok(OwnerCommand::UnwindForTest) => panic!("Native owner completion probe"),
             #[cfg(test)]
             Ok(OwnerCommand::ReplaceWakeReaderForTest { reader }) => {
-                *_wake_reader = reader;
+                _wake_reader.socket = reader;
             }
             #[cfg(test)]
             Ok(OwnerCommand::ProbePendingStopForTest { run_id, respond }) => {
@@ -1802,7 +1841,7 @@ impl PollReadiness {
 )]
 fn poll_outputs(
     entries: &mut [NativeEntry],
-    wake_reader: &mut UnixStream,
+    wake_reader: &mut WakeReader,
     signal_driven: &AtomicBool,
     diagnostics: &OwnerDiagnostics,
     resources: crate::ResourceLimits,
@@ -1834,15 +1873,15 @@ fn poll_outputs(
             input_files.push((index, file));
         }
     }
-    let mut observed_wake = false;
+    let mut wake = WakeReasons::default();
     let mut read_before_poll = None;
     if let Some(index) = retry {
         // Only one previously ready reader can use its regained turn early.
         // A pending control edge still runs before any new PTY work.
-        observed_wake = consume_owner_wake(wake_reader)?;
+        wake = wake_reader.drain()?;
         let lifecycle_due = poll_deadline(entries, signal_driven)
             .is_some_and(|deadline| deadline <= Instant::now());
-        if recheck_output(&mut entries[index], !observed_wake && !lifecycle_due) {
+        if recheck_output(&mut entries[index], !wake.control && !lifecycle_due) {
             read_before_poll = Some(index);
         }
     }
@@ -1858,7 +1897,7 @@ fn poll_outputs(
     });
     let mut poll_fds = descriptors.take();
     poll_fds.reserve(1 + entries.len() + input_files.len());
-    poll_fds.push(PollFd::new(&*wake_reader, PollFlags::IN));
+    poll_fds.push(PollFd::new(&wake_reader.socket, PollFlags::IN));
     poll_fds.extend(
         outputs
             .clone()
@@ -1870,9 +1909,10 @@ fn poll_outputs(
             .iter()
             .map(|(_, file)| PollFd::new(&**file, PollFlags::OUT)),
     );
-    // The early turn may have closed the only reader. Return to the owner to
-    // process that closure even if there is no remaining pollable output.
-    let timeout = if observed_wake || read_before_poll.is_some() {
+    // A consumed wake may refund a different reader already skipped in
+    // this scan. An early read may also close the only pollable reader.
+    // Return to the owner in either case even if no descriptor is ready.
+    let timeout = if wake.notified || read_before_poll.is_some() {
         Some(Timespec::default())
     } else {
         deadline.map(|deadline| {
@@ -1890,13 +1930,8 @@ fn poll_outputs(
     diagnostics.poll_returns.fetch_add(1, Ordering::AcqRel);
     ready.clear();
     ready.resize(entries.len(), (false, false));
-    let owner_woken = match poll_result {
-        Ok(count) => {
-            let woken = observed_wake
-                || (count == 0 && read_before_poll.is_none())
-                || poll_fds[0]
-                    .revents()
-                    .intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL);
+    let wake_ready = match poll_result {
+        Ok(_) => {
             let terminal = PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL;
             let (output_fds, input_fds) = poll_fds[1..].split_at(output_count);
             for ((index, _), fd) in outputs.zip(output_fds) {
@@ -1908,9 +1943,9 @@ fn poll_outputs(
             for ((index, _), fd) in input_files.iter().zip(input_fds) {
                 ready[*index].1 = fd.revents().intersects(PollFlags::OUT | terminal);
             }
-            woken
+            poll_fds[0].revents().intersects(PollFlags::IN | terminal)
         }
-        Err(Errno::INTR) => observed_wake,
+        Err(Errno::INTR) => false,
         Err(error) => {
             let _ = crate::diagnostics::record(format_args!(
                 "ctxmuxd daemon-wide native poll failed: {error}"
@@ -1923,13 +1958,13 @@ fn poll_outputs(
     };
     descriptors.recycle(poll_fds);
     drop(input_files);
-    if owner_woken {
-        consume_owner_wake(wake_reader)?;
+    if wake_ready {
+        wake.control |= wake_reader.drain()?.control;
     }
     Ok(PollReadiness {
         entries: ready,
         next_entry: 0,
-        owner_woken,
+        owner_woken: wake.control,
         deadline,
     })
 }
@@ -1978,30 +2013,37 @@ fn recheck_output(entry: &mut NativeEntry, read_on_admission: bool) -> bool {
     false
 }
 
-fn consume_owner_wake(wake_reader: &mut UnixStream) -> Result<bool, NativeServiceFailure> {
-    let mut buffer = [0_u8; 64];
-    let mut woken = false;
-    loop {
-        match wake_reader.read(&mut buffer) {
-            Ok(0) => {
-                return Err(NativeServiceFailure::OwnerIoFailed {
-                    stage: NativeOwnerIoStage::WakeDrain,
-                    os_error: None,
-                });
-            }
-            Ok(_) => woken = true,
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(woken),
-            Err(error) => {
-                let _ = crate::diagnostics::record(format_args!(
-                    "ctxmuxd native owner wake drain failed: {error}"
-                ));
-                return Err(NativeServiceFailure::OwnerIoFailed {
-                    stage: NativeOwnerIoStage::WakeDrain,
-                    os_error: error.raw_os_error(),
-                });
+impl WakeReader {
+    fn drain(&mut self) -> Result<WakeReasons, NativeServiceFailure> {
+        let mut buffer = [0_u8; 64];
+        let mut drained = false;
+        loop {
+            match self.socket.read(&mut buffer) {
+                Ok(0) => {
+                    return Err(NativeServiceFailure::OwnerIoFailed {
+                        stage: NativeOwnerIoStage::WakeDrain,
+                        os_error: None,
+                    });
+                }
+                Ok(_) => drained = true,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                Err(error) => {
+                    let _ = crate::diagnostics::record(format_args!(
+                        "ctxmuxd native owner wake drain failed: {error}"
+                    ));
+                    return Err(NativeServiceFailure::OwnerIoFailed {
+                        stage: NativeOwnerIoStage::WakeDrain,
+                        os_error: error.raw_os_error(),
+                    });
+                }
             }
         }
+        let control = self.control_pending.swap(false, Ordering::AcqRel);
+        Ok(WakeReasons {
+            notified: drained || control,
+            control,
+        })
     }
 }
 
@@ -2533,7 +2575,7 @@ mod tests {
         let (entered, ready) = tokio::sync::oneshot::channel();
         let (release, released) = std::sync::mpsc::channel();
         let holder = std::thread::spawn(move || {
-            let _sender = crate::read_lock(&wake.writer);
+            let _sender = crate::read_lock(&wake.inner.socket);
             entered.send(()).unwrap();
             released.recv().unwrap();
         });
@@ -2594,7 +2636,7 @@ mod tests {
     fn full_wake_stream_keeps_the_endpoint_and_closed_peer_releases_it() {
         let (wake, mut reader) = super::OwnerWake::pair().unwrap();
         {
-            let owner = crate::read_lock(&wake.writer);
+            let owner = crate::read_lock(&wake.inner.socket);
             let mut writer = owner.as_ref().unwrap();
             let buffer = [1; 4096];
             loop {
@@ -2606,9 +2648,9 @@ mod tests {
             }
         }
         wake.wake();
-        assert!(crate::read_lock(&wake.writer).is_some());
+        assert!(crate::read_lock(&wake.inner.socket).is_some());
         let mut byte = [0];
-        reader.read_exact(&mut byte).unwrap();
+        reader.socket.read_exact(&mut byte).unwrap();
         assert_eq!(byte, [1]);
         drop(reader);
 
@@ -2616,7 +2658,7 @@ mod tests {
             scope.spawn(|| wake.wake());
             scope.spawn(|| wake.wake());
         });
-        assert!(crate::read_lock(&wake.writer).is_none());
+        assert!(crate::read_lock(&wake.inner.socket).is_none());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4867,7 +4909,7 @@ mod tests {
             assert_eq!(peer.info().latest_output_bytes, 0);
             stop = Some(control.begin_stop().expect("queue the original Stop"));
             wake.wake();
-            super::consume_owner_wake(&mut wake_reader)
+            Ok(wake_reader.drain()?.control)
         })
         .unwrap();
         assert!(stop.is_some());
@@ -4907,7 +4949,7 @@ mod tests {
         let mut entries = [registration.into_entry()];
         let (_wake, mut wake_reader) = super::OwnerWake::pair().unwrap();
         let mut fds = [
-            super::PollFd::new(&wake_reader, super::PollFlags::IN),
+            super::PollFd::new(&wake_reader.socket, super::PollFlags::IN),
             super::PollFd::new(
                 &entries[0].output.as_ref().unwrap().reader,
                 super::PollFlags::IN,

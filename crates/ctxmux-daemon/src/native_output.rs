@@ -93,7 +93,7 @@ impl<T> Drop for RunOwnerGuard<'_, T> {
             .is_some_and(|deferred| deferred.swap(false, Ordering::AcqRel))
             && let Some(owner) = &self.run.native_runs
         {
-            owner.owner_wake().wake();
+            owner.owner_wake().wake_output();
         }
     }
 }

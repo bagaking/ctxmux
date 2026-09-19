@@ -3449,7 +3449,7 @@ fn actor_main(
                                 if output_wake_requested.swap(false, Ordering::AcqRel)
                                     && let Some(wake) = &*mutex_lock(output_wake)
                                 {
-                                    wake.wake();
+                                    wake.wake_output();
                                 }
                                 let reclaim_due =
                                     store.detached_replay_deadline(now).filter(|_| {
@@ -3514,7 +3514,7 @@ fn actor_main(
                     // this outage. It needs an owner wake even when the
                     // capacity-pressure flag did not change.
                     if let Some(wake) = &*mutex_lock(output_wake) {
-                        wake.wake();
+                        wake.wake_output();
                     }
                     if let Some(id) = reconciled.terminal {
                         settle_original_finalize(&mut pending, id);
@@ -3643,7 +3643,7 @@ fn actor_main(
         if output_wake_requested.load(Ordering::Acquire)
             && let Some(wake) = &*mutex_lock(output_wake)
         {
-            wake.wake();
+            wake.wake_output();
         }
         lifecycle_space.notify_waiters();
         match command {
@@ -4333,7 +4333,7 @@ fn actor_main(
         if output_wake_requested.swap(false, Ordering::AcqRel)
             && let Some(wake) = &*mutex_lock(output_wake)
         {
-            wake.wake();
+            wake.wake_output();
         }
     }
 }
@@ -4419,7 +4419,7 @@ fn publish_capacity_pressure(
     {
         // The existing Native owner merges disk admission pressure with PTY
         // pressure, including a quiet live Run, and publishes ServiceChanged.
-        wake.wake();
+        wake.wake_output();
     }
 }
 

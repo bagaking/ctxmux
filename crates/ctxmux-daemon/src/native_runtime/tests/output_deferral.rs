@@ -46,7 +46,7 @@ fn deferral_wake_fixture() -> (Arc<Run>, UnixStream) {
         None,
         control,
     );
-    (run, reader)
+    (run, reader.socket)
 }
 
 fn assert_no_wake(reader: &mut UnixStream) {
@@ -102,8 +102,7 @@ fn unrelated_unlock_preserves_transition_deferral() {
 )]
 async fn shared_journal_wait_keeps_service_and_original_pty_bytes() {
     use super::super::{
-        OutputPause, OwnerDiagnostics, OwnerWake, PollFdBuffer, consume_owner_wake, poll_outputs,
-        read_ready_outputs,
+        OutputPause, OwnerDiagnostics, OwnerWake, PollFdBuffer, poll_outputs, read_ready_outputs,
     };
 
     let owner = NativeRunOwner::default();
@@ -152,7 +151,7 @@ async fn shared_journal_wait_keeps_service_and_original_pty_bytes() {
     let resources = crate::ResourceLimits::DEFAULT;
     let mut descriptors = PollFdBuffer::default();
     let mut poll_turn = |entries: &mut [_]| {
-        let ready = poll_outputs(
+        poll_outputs(
             entries,
             &mut wake_reader,
             &signal_driven,
@@ -161,11 +160,7 @@ async fn shared_journal_wait_keeps_service_and_original_pty_bytes() {
             &mut descriptors,
             (Vec::new(), 0),
         )
-        .unwrap();
-        if ready.owner_woken {
-            consume_owner_wake(&mut wake_reader).unwrap();
-        }
-        ready
+        .unwrap()
     };
     let mut ready = poll_turn(&mut entries);
     let mut fair_start = 0;
