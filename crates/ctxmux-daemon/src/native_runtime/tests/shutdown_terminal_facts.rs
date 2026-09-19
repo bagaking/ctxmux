@@ -51,6 +51,7 @@ impl FenceHold {
 #[derive(Debug)]
 struct FenceSnapshot {
     reader_closed: bool,
+    reader_flags: Option<rustix::event::PollFlags>,
     entry_terminal: Option<RunState>,
     queued: bool,
     cleaning: bool,
@@ -70,6 +71,15 @@ impl FenceObserver {
         if let Some(entry) = entries.iter().find(|entry| entry.run_id == self.run_id) {
             let _ = self.report.send(FenceSnapshot {
                 reader_closed: entry.output.is_none(),
+                reader_flags: entry.output.as_ref().map(|output| {
+                    let mut fd = [rustix::event::PollFd::new(
+                        &output.reader,
+                        rustix::event::PollFlags::IN,
+                    )];
+                    rustix::event::poll(&mut fd, Some(&rustix::event::Timespec::default()))
+                        .unwrap();
+                    fd[0].revents()
+                }),
                 entry_terminal: entry.terminal.as_ref().map(|pending| pending.state.clone()),
                 queued: queued.iter().any(|job| job.run_id() == self.run_id),
                 cleaning: matches!(entry.lifecycle, Lifecycle::Cleaning),
@@ -418,4 +428,195 @@ async fn drained_cleanup_retains_original_run_after_registry_is_dropped() {
         Delivery::AfterRegistryDropped,
     )
     .await;
+}
+
+struct ParkedCleanup {
+    reached: tokio::sync::oneshot::Receiver<(RunState, Option<Instant>)>,
+    release: mpsc::Sender<()>,
+    delivered: mpsc::Receiver<bool>,
+}
+
+fn park_cleanup(owner: &NativeRunOwner, run_id: RunId) -> ParkedCleanup {
+    let (reached_tx, reached) = tokio::sync::oneshot::channel();
+    let (release, released) = mpsc::channel();
+    let (delivered_tx, delivered) = mpsc::channel();
+    *mutex_lock(&owner.inner.diagnostics.terminal_before_completion_send) = Some(FenceHold {
+        run_id,
+        reached: reached_tx,
+        release: released,
+        delivered: Some(delivered_tx),
+    });
+    ParkedCleanup {
+        reached,
+        release,
+        delivered,
+    }
+}
+
+async fn start_marked_private(
+    client: ctxmux_client::Client,
+    marker: std::path::PathBuf,
+) -> Result<RunInfo, ctxmux_client::ClientError> {
+    let key = ctxmux_protocol::CreateOperationKey::new("private-original").unwrap();
+    let spec = ctxmux_protocol::RunSpec {
+        program: "/bin/sh".into(),
+        args: vec![
+            "-c".into(),
+            r#"printf PRIVATE; printf '%s' "$$" > "$MARKER"; exec /bin/cat"#.into(),
+        ],
+        env: std::collections::BTreeMap::from([(
+            "MARKER".into(),
+            marker.to_string_lossy().into_owned(),
+        )]),
+        cwd: None,
+        initial_size: ctxmux_protocol::TerminalSize::default(),
+        declared_inputs: Vec::new(),
+    };
+    client.start_with_operation_key(spec, key).await
+}
+
+async fn wait_for_durable_eof(client: &ctxmux_client::Client, original: &RunInfo) {
+    tokio::time::timeout(LIMIT, async {
+        loop {
+            let status = client.status(original.id).await.unwrap();
+            if status.durable_output_bytes == Some(RAW.len() as u64)
+                && status
+                    .native_service
+                    .as_ref()
+                    .is_some_and(|x| matches!(x.output, NativeOutputStatus::Closed {}))
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+async fn wait_for_marker(marker: &Path, pid: Option<u32>) {
+    tokio::time::timeout(LIMIT, async {
+        while std::fs::read_to_string(marker)
+            .ok()
+            .and_then(|s| s.parse::<u32>().ok())
+            != pid
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+fn check_cold_recovery(state: &Path, original: &RunInfo, rolled_back: RunId) {
+    let (_owner, restored) = Persistence::open(state).unwrap();
+    assert!(restored.iter().all(|r| r.info.id != rolled_back));
+    let saved = restored.iter().find(|r| r.info.id == original.id).unwrap();
+    assert_eq!(
+        (saved.info.pid, saved.info.state.clone()),
+        (original.pid, EXIT)
+    );
+    assert_eq!(replay_bytes(&saved.replay.chunks), RAW);
+    assert!(saved.source_gap_after_byte.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rollback_and_original_terminal_share_the_same_shutdown_handoff() {
+    use ctxmux_protocol::StorageTransactionOutcome;
+    use rustix::event::PollFlags;
+
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let marker = dir.path().join("private.pid");
+    let (store, recovered) = Persistence::open(&state).unwrap();
+    let (hook, mut spawned) = crate::tests::creation::creation_hook(
+        crate::CreationHookPoint::AfterSpawnWithRunHold,
+        false,
+    );
+    let server = InProcessServer::start(Arc::new(RunManager {
+        creation_hook: Some(hook.clone()),
+        ..RunManager::persistent(store.clone(), recovered)
+    }));
+    let owner = &server.manager.native_runs;
+    let original = finalization::start_shell(&server.client).await;
+    let pub_job = park_cleanup(owner, original.id);
+    finalization::input(&server.client, &original, b"original\n").await;
+    assert_eq!(
+        tokio::time::timeout(LIMIT, pub_job.reached)
+            .await
+            .unwrap()
+            .unwrap()
+            .0,
+        EXIT
+    );
+    wait_for_durable_eof(&server.client, &original).await;
+
+    hook.arm();
+    store.fail_next_start_before_commit();
+    let private_request = tokio::spawn(start_marked_private(server.client.clone(), marker.clone()));
+    tokio::time::timeout(LIMIT, spawned.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let private = mutex_lock(&hook.captured_runs)[0].clone();
+    wait_for_marker(&marker, private.pid).await;
+    let private_job = park_cleanup(owner, private.id);
+    hook.release();
+    let err = private_request.await.unwrap().unwrap_err();
+    assert!(
+        matches!(err, ctxmux_client::ClientError::Protocol{storage_failure:Some(ref s),..} if s.transaction_outcome==StorageTransactionOutcome::NotCommitted)
+    );
+    let private_status = tokio::time::timeout(LIMIT, private_job.reached)
+        .await
+        .unwrap()
+        .unwrap()
+        .0;
+    assert!(private.child_reaped());
+    assert!(matches!(
+        private.published_output.get(),
+        Some(crate::OutputPublication::RolledBack)
+    ));
+    let (report, at_fence) = tokio::sync::oneshot::channel();
+    *mutex_lock(&owner.inner.diagnostics.terminal_fence_snapshot) = Some(FenceObserver {
+        run_id: private.id,
+        report,
+    });
+    fence_live_owner(owner, Fence::ShutdownCommand);
+    await_owner_retirement(owner).await;
+    let snapshot = at_fence.await.unwrap();
+    assert!(
+        snapshot.cleaning
+            && snapshot
+                .reader_flags
+                .unwrap()
+                .contains(PollFlags::IN | PollFlags::HUP)
+    );
+    pub_job.release.send(()).unwrap();
+    private_job.release.send(()).unwrap();
+    assert!(!pub_job.delivered.recv_timeout(LIMIT).unwrap());
+    assert!(!private_job.delivered.recv_timeout(LIMIT).unwrap());
+    wait_for_exit(&server.client, original.id).await;
+    expect_original_raw(&server.client, &original, RAW).await;
+    let online = server.client.status(original.id).await.unwrap();
+    assert_eq!((online.pid, online.state), (original.pid, EXIT));
+    let rolled_back = private.id;
+    let child_pid = private.pid;
+    drop(private);
+    hook.release_captured_runs();
+    let outstanding = server
+        .manager
+        .unpublished_cleanups
+        .wait_until(Instant::now() + Duration::from_millis(100));
+    server.abort_and_wait().await;
+    store.assert_exclusive_owner();
+    drop(store);
+    check_cold_recovery(&state, &original, rolled_back);
+    eprintln!(
+        "private={rolled_back}/{child_pid:?} reaped={private_status:?} at_fence={snapshot:?} outstanding={outstanding:?} original={}/{:?} cold_exit=37 raw={RAW:?} no_gap=true",
+        original.id, original.pid
+    );
+    assert!(
+        outstanding.is_empty(),
+        "confirmed rollback must release its private owners at the same fence: {outstanding:?}"
+    );
 }

@@ -11,12 +11,11 @@ use std::{
 
 use ctxmux_protocol::RunId;
 
-use super::{CleanupOutcome, FinalizeJob, OwnerWake, WorkerJob, execute_cleanup};
-use crate::Run;
+use super::shutdown::ShutdownCleanup;
+use super::{CleanupOutcome, OwnerWake, WorkerJob, execute_cleanup};
 
-/// Closed readers for admitted cleanups. Installed only once the owner has
-/// dropped the original entries. The actual cleanup result claims its `RunId`.
-type ShutdownCleanups = OnceLock<Mutex<Vec<(RunId, Arc<Run>)>>>;
+/// Admitted cleanups claimed by their original worker after owner shutdown.
+type ShutdownCleanups = OnceLock<Mutex<Vec<ShutdownCleanup>>>;
 
 #[derive(Clone, Copy)]
 pub(super) enum WorkerKind {
@@ -50,12 +49,12 @@ impl Completion {
         self.outcome.take().expect("one original worker outcome")
     }
 
-    fn take_shutdown_cleanup(&self) -> Option<Arc<Run>> {
+    fn take_shutdown_cleanup(&self) -> Option<ShutdownCleanup> {
         let mut cleanups = crate::mutex_lock(self.shutdown_cleanups.as_ref()?.get()?);
         let index = cleanups
             .iter()
-            .position(|(run_id, _)| *run_id == self.run_id)?;
-        Some(cleanups.swap_remove(index).1)
+            .position(|cleanup| cleanup.run.id == self.run_id)?;
+        Some(cleanups.swap_remove(index))
     }
 }
 
@@ -66,17 +65,13 @@ impl Drop for Completion {
         };
         // Both a buffered result and a send to the closed receiver carry the
         // original outcome here. Release the handoff lock before publication.
-        let drained = self.take_shutdown_cleanup();
+        let cleanup = self.take_shutdown_cleanup();
         match outcome {
             CleanupOutcome::Terminal { state } => {
-                if let Some(run) = drained {
-                    FinalizeJob {
-                        run: Arc::clone(&run),
-                        state,
-                    }
-                    .publish();
-                    run.native_entry_retired();
+                if let Some(cleanup) = cleanup {
+                    cleanup.reaped(state);
                 }
+                return;
             }
             CleanupOutcome::Resume { watching, .. } => {
                 watching.preserve_on_owner_stop();
@@ -84,6 +79,9 @@ impl Drop for Completion {
             CleanupOutcome::AuthorityLost { control } => {
                 std::mem::forget(control);
             }
+        }
+        if let Some(cleanup) = cleanup {
+            cleanup.preserve_reader();
         }
     }
 }
@@ -199,13 +197,9 @@ impl Workers {
         self.completions.try_recv().ok()
     }
 
-    pub(super) fn finish_on_owner_stop(&self, drained_cleanups: Vec<(RunId, Arc<Run>)>) {
-        if !drained_cleanups.is_empty() {
-            assert!(
-                self.shutdown_cleanups
-                    .set(Mutex::new(drained_cleanups))
-                    .is_ok()
-            );
+    pub(super) fn finish_on_owner_stop(&self, admitted: Vec<ShutdownCleanup>) {
+        if !admitted.is_empty() {
+            assert!(self.shutdown_cleanups.set(Mutex::new(admitted)).is_ok());
         }
     }
 

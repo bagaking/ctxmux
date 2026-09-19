@@ -35,7 +35,9 @@ use crate::{
     qualification_stats::GaugeGuard,
 };
 
+mod shutdown;
 mod workers;
+use shutdown::{preserve_shutdown_authority, preserve_unfinished_entry};
 use workers::{WorkerKind, Workers};
 
 // Persistence finalization is serialized by the persistence actor. Keep a
@@ -786,6 +788,21 @@ struct NativeEntry {
     lifecycle: Lifecycle,
     after_wait: Option<AfterWait>,
     terminal: Option<PendingTerminal>,
+}
+
+impl NativeEntry {
+    fn close_rolled_back_output_after_reap(&mut self, run: &Run) {
+        if self.output.is_some()
+            && matches!(
+                run.output_publication.get(),
+                Some(crate::OutputPublication::RolledBack)
+            )
+        {
+            // No journal can claim this private PTY after rollback and reap.
+            run.native_output_closed(None);
+            self.output = None;
+        }
+    }
 }
 
 struct OutputOwner {
@@ -1754,20 +1771,11 @@ fn queue_ready_terminals(
         let Some(terminal) = &entry.terminal else {
             continue;
         };
-        let run = entry.run.upgrade();
-        if entry.output.is_some()
-            && let Some(run) = &run
-            && matches!(
-                run.output_publication.get(),
-                Some(crate::OutputPublication::RolledBack)
-            )
-        {
-            // The child has been reaped and its creation transaction rolled back.
-            // Those private bytes can no longer acquire a durable output owner.
-            run.native_output_closed(None);
-            entry.output = None;
-        }
         let drain_expired = Instant::now() >= terminal.deadline;
+        let run = entry.run.upgrade();
+        if let Some(run) = &run {
+            entry.close_rolled_back_output_after_reap(run);
+        }
         let ready = entry.output.is_none() || drain_expired;
         if !ready {
             continue;
@@ -2255,77 +2263,6 @@ fn read_admitted_output(
         }
     }
     false
-}
-
-fn preserve_shutdown_authority(
-    entries: &mut Vec<NativeEntry>,
-    queued: &mut VecDeque<WorkerJob>,
-) -> Vec<(RunId, Arc<Run>)> {
-    // Fence loss alone proves neither reap nor end of output. Keep actual
-    // unreaped-child and unread-reader holders alive until process exit.
-    for job in queued.drain(..) {
-        match job {
-            WorkerJob::Cleanup(job) => job.watching.preserve_on_owner_stop(),
-            WorkerJob::Finalize(job) => {
-                // Commands are fenced and the PTY service has stopped. A
-                // never-admitted exit still belongs to the departing owner.
-                set_lifecycle(entries, job.run.id, Lifecycle::Finalizing);
-                job.publish();
-            }
-        }
-    }
-    let mut drained_cleanups = Vec::new();
-    for mut entry in entries.drain(..) {
-        if entry.output.is_none() {
-            let terminal = entry.terminal.take();
-            if terminal.is_some() || matches!(entry.lifecycle, Lifecycle::Finalizing) {
-                let run = entry.run.clone();
-                drop(entry);
-                if let Some(run) = run.upgrade() {
-                    if let Some(terminal) = terminal {
-                        FinalizeJob {
-                            run: Arc::clone(&run),
-                            state: terminal.state,
-                        }
-                        .publish();
-                    }
-                    run.native_entry_retired();
-                }
-                continue;
-            }
-            if matches!(entry.lifecycle, Lifecycle::Cleaning) {
-                // The admitted worker retains the actual child. Only its
-                // terminal completion can prove reap. Keep the original Run
-                // alive across Registry drop until that outcome settles.
-                if let Some(run) = entry.run.upgrade() {
-                    drained_cleanups.push((entry.run_id, run));
-                }
-                continue;
-            }
-        }
-        preserve_unfinished_entry(entry);
-    }
-    drained_cleanups
-}
-
-fn preserve_unfinished_entry(mut entry: NativeEntry) {
-    let lifecycle = std::mem::replace(&mut entry.lifecycle, Lifecycle::Done);
-    match lifecycle {
-        Lifecycle::Watching(watching) => {
-            watching
-                .control
-                .retain_owner_stopped_child(watching.child.into_child());
-        }
-        Lifecycle::WaitingCleanup(waiting) => {
-            waiting
-                .watching
-                .control
-                .retain_owner_stopped_child(waiting.watching.child.into_child());
-        }
-        Lifecycle::AuthorityLost(control) => std::mem::forget(control),
-        _ => {}
-    }
-    std::mem::forget(entry);
 }
 
 #[cfg(test)]

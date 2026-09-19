@@ -8549,7 +8549,7 @@ mod tests {
     }
     use crate::native_control::NativeControlOwner;
 
-    mod creation;
+    pub(crate) mod creation;
     mod creation_recovery;
     mod creation_retirement;
     mod owner_loss;

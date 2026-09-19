@@ -2728,7 +2728,7 @@ fn creation_hooked_server() -> (
     (InProcessServer::start(manager), hook, reached_rx)
 }
 
-pub(super) fn creation_hook(
+pub(crate) fn creation_hook(
     point: CreationHookPoint,
     armed: bool,
 ) -> (Arc<CreationTestHook>, mpsc::UnboundedReceiver<()>) {
