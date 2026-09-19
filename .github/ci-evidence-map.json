@@ -1151,6 +1151,66 @@
       ]
     },
     {
+      "id": "sdk-creation-failure-native",
+      "kind": "test",
+      "path": "packages/sdk/test/creation-failure.e2e.test.ts",
+      "invariants": [
+        "public creation errors preserve the original process effects before and after the database commit"
+      ],
+      "selection_ref": "packages/sdk/package.json",
+      "selection_anchor": "test/creation-failure.e2e.test.ts",
+      "reach": [
+        {
+          "job": "critical",
+          "platforms": ["ubuntu-24.04", "macos-15"]
+        },
+        {
+          "job": "coverage",
+          "platforms": ["ubuntu-24.04"]
+        }
+      ]
+    },
+    {
+      "id": "sdk-creation-recovery-native",
+      "kind": "test",
+      "path": "packages/sdk/test/creation-recovery.e2e.test.ts",
+      "invariants": [
+        "independent SDK and CLI readers recover the original creation outcome and child identity across a cold restart"
+      ],
+      "selection_ref": "packages/sdk/package.json",
+      "selection_anchor": "test/creation-recovery.e2e.test.ts",
+      "reach": [
+        {
+          "job": "critical",
+          "platforms": ["ubuntu-24.04", "macos-15"]
+        },
+        {
+          "job": "coverage",
+          "platforms": ["ubuntu-24.04"]
+        }
+      ]
+    },
+    {
+      "id": "sdk-storage-observation-native",
+      "kind": "test",
+      "path": "packages/sdk/test/storage-observation.e2e.test.ts",
+      "invariants": [
+        "two live Native Runs retain their original identities and expose consistent storage failure facts to the SDK and CLI"
+      ],
+      "selection_ref": "packages/sdk/package.json",
+      "selection_anchor": "test/storage-observation.e2e.test.ts",
+      "reach": [
+        {
+          "job": "critical",
+          "platforms": ["ubuntu-24.04", "macos-15"]
+        },
+        {
+          "job": "coverage",
+          "platforms": ["ubuntu-24.04"]
+        }
+      ]
+    },
+    {
       "id": "cross-client-lifecycle-contracts",
       "kind": "test",
       "path": "packages/sdk/test/client-parity.test.ts",

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { cargoExecutables } from "./cargo-executables.mjs";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
@@ -48,16 +49,11 @@ function cargoExecutable(name, args, target) {
     "--offline",
     "--message-format=json",
   ]);
-  const artifacts = output
-    .trim()
-    .split("\n")
-    .map((line) => JSON.parse(line))
-    .filter((item) => item.reason === "compiler-artifact" && item.executable);
-  const executable = artifacts.find((item) => item.target.name === target);
+  const executable = cargoExecutables(output).get(target);
   assert.ok(executable, `cargo did not identify ${target}`);
   const retained = join(evidence, target);
-  cpSync(executable.executable, retained);
-  assert.equal(hash(retained), hash(executable.executable));
+  cpSync(executable, retained);
+  assert.equal(hash(retained), hash(executable));
   return retained;
 }
 
@@ -71,6 +67,7 @@ const inputs = passes("source-inputs", "git", [
   "packages/sdk/test/creation-failure.e2e.test.ts",
   "packages/sdk/test/creation-recovery.e2e.test.ts",
   "scripts/check-creation-failure.mjs",
+  "scripts/cargo-executables.mjs",
   "Cargo.lock",
   "Cargo.toml",
 ])
