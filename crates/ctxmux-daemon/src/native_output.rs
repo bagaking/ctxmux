@@ -164,7 +164,7 @@ impl Run {
                 .map_or(0, PersistentRun::retention_protected_from),
         )
     }
-    pub(crate) fn try_output_turn(&self) -> Result<NativeOutputTurn<'_>, OutputTurnWait> {
+    pub(crate) fn try_output_turn(&self) -> Result<(NativeOutputTurn<'_>, usize), OutputTurnWait> {
         let transition = if self.persistence_mode == PersistenceMode::PersistentCapable {
             Some(
                 self.try_owner(&self.persistence_transition)
@@ -184,31 +184,24 @@ impl Run {
         } else {
             None
         };
-        let journal = if let Some(owner) = self.durable_output.get() {
-            let owner = owner.published();
-            let durable = persistence.as_ref().ok_or(OutputTurnWait::RunOwner)?;
-            let guard = if let Some(guard) = self.try_owner(owner) {
-                guard
-            } else {
-                durable.request_output_wake();
-                self.try_owner(owner).ok_or(OutputTurnWait::SharedJournal)?
-            };
-            Some(guard)
-        } else if self.persistence_mode == PersistenceMode::PersistentCapable {
-            // An unpublished start has no exact durable Run identity. The
-            // original native activation wakes this reader once it owns one.
+        let journal_owner = self.durable_output.get().map(|binding| binding.published());
+        if self.persistence_mode == PersistenceMode::PersistentCapable
+            && (persistence.is_none() || journal_owner.is_none())
+        {
+            // The original native activation wakes this reader when the
+            // original Run owns a durable binding.
             return Err(OutputTurnWait::RunOwner);
-        } else {
-            None
-        };
-        Ok(NativeOutputTurn {
+        }
+        let mut turn = NativeOutputTurn {
             run: self,
-            journal,
+            journal: None,
             journal_unavailable: false,
             output,
             _transition: transition,
             persistence,
-        })
+        };
+        let capacity = turn.reserve(journal_owner)?;
+        Ok((turn, capacity))
     }
 }
 
@@ -220,7 +213,7 @@ pub(crate) struct NativeOutputTurn<'a> {
     _transition: Option<RunOwnerGuard<'a, ()>>,
     persistence: Option<PersistentRun>,
 }
-impl NativeOutputTurn<'_> {
+impl<'a> NativeOutputTurn<'a> {
     fn protected_from(&self) -> u64 {
         if self.run.persistence_mode == PersistenceMode::MemoryOnly {
             return u64::MAX;
@@ -229,7 +222,10 @@ impl NativeOutputTurn<'_> {
             .as_ref()
             .map_or(0, PersistentRun::retention_protected_from)
     }
-    pub(crate) fn capacity(&mut self) -> usize {
+    fn reserve(
+        &mut self,
+        journal_owner: Option<&'a Mutex<PublishedOutput>>,
+    ) -> Result<usize, OutputTurnWait> {
         // Register before observing the committed cursor so a concurrent commit
         // either exposes room here or wakes this original reader after settling.
         if let Some(durable) = &self.persistence
@@ -267,17 +263,26 @@ impl NativeOutputTurn<'_> {
                 reclaimable,
             )
             .min(per_run_available);
-        if capacity == 0 {
-            return 0;
-        }
-        let Some(journal) = self.journal.as_mut() else {
-            return capacity;
+        let Some(owner) = journal_owner.filter(|_| capacity != 0) else {
+            return Ok(capacity);
         };
-        match journal.reserve(self.run.id, self.output.latest_output_bytes()) {
+        let durable = self
+            .persistence
+            .as_ref()
+            .expect("an active journal has a durable Run");
+        // Reoffer already sealed debt and check local funding before taking
+        // the shared journal. Its guard covers the new PTY read and seal.
+        let mut journal = if let Some(guard) = self.run.try_owner(owner) {
+            guard
+        } else {
+            durable.request_output_wake();
+            self.run
+                .try_owner(owner)
+                .ok_or(OutputTurnWait::SharedJournal)?
+        };
+        let capacity = match journal.reserve(self.run.id, self.output.latest_output_bytes()) {
             Ok(available) => {
-                if available == 0
-                    && let Some(durable) = &self.persistence
-                {
+                if available == 0 {
                     durable.request_output_wake();
                 }
                 capacity.min(available)
@@ -292,7 +297,9 @@ impl NativeOutputTurn<'_> {
                 }
                 0
             }
-        }
+        };
+        self.journal = Some(journal);
+        Ok(capacity)
     }
     pub(crate) fn journal_unavailable(&self) -> bool {
         self.journal_unavailable

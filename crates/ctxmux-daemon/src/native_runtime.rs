@@ -1653,7 +1653,7 @@ fn queue_ready_terminals(
             } else {
                 // Only a successful check with no events proves an idle writer.
                 let quiet_now = events.is_ok_and(|events| events.is_empty());
-                let Ok(mut turn) = run.try_output_turn() else {
+                let Ok((mut turn, capacity)) = run.try_output_turn() else {
                     // Busy is not source loss. Only its actual guard release can
                     // wake this reader; do not publish Gap or drop unread bytes.
                     if let Some(terminal) = entry.terminal.as_mut() {
@@ -1661,7 +1661,7 @@ fn queue_ready_terminals(
                     }
                     continue;
                 };
-                let durable_paused = turn.capacity() == 0;
+                let durable_paused = capacity == 0;
                 if !quiet_now || durable_paused {
                     if let Some(terminal) = entry.terminal.as_mut() {
                         terminal.deadline = Instant::now() + OUTPUT_DRAIN_TIMEOUT;
@@ -1807,8 +1807,8 @@ fn poll_outputs(
             {
                 output.shared_output_retry = None;
                 match run.try_output_turn() {
-                    Ok(mut turn) => {
-                        output.paused = turn.capacity() == 0;
+                    Ok((turn, capacity)) => {
+                        output.paused = capacity == 0;
                         output.pending_offer = turn.has_unoffered();
                         if turn.journal_unavailable() {
                             output.shared_output_retry =
@@ -1979,15 +1979,15 @@ fn read_ready_outputs(
         };
         // Acquire the complete output admission turn before touching the PTY.
         // A slow export or persistence transition stays local to this Run.
-        let mut turn = match run.try_output_turn() {
-            Ok(turn) => turn,
+        let (turn, capacity) = match run.try_output_turn() {
+            Ok(admitted) => admitted,
             Err(wait) => {
                 output.paused = true;
                 run.native_output_pressure(wait.pressure());
                 continue;
             }
         };
-        let capacity = turn.capacity().min(OUTPUT_READ_BUFFER_BYTES);
+        let capacity = capacity.min(OUTPUT_READ_BUFFER_BYTES);
         run.native_output_pressure(Some(capacity == 0));
         if capacity == 0 {
             output.paused = true;
