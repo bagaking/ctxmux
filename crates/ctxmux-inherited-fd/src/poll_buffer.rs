@@ -27,3 +27,44 @@ impl PollFdBuffer {
         self.empty = unsafe { Vec::from_raw_parts(storage.cast(), 0, capacity) };
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use rustix::{
+        event::{PollFd, PollFlags, Timespec, poll},
+        io::write,
+        pipe::pipe,
+    };
+
+    use super::PollFdBuffer;
+
+    #[test]
+    fn reuses_empty_storage_after_original_descriptors_close() {
+        let mut buffer = PollFdBuffer::default();
+        let storage = {
+            let (reader, writer) = pipe().unwrap();
+            let mut descriptors = buffer.take();
+            descriptors.push(PollFd::new(&reader, PollFlags::IN));
+            assert_eq!(write(&writer, b"x").unwrap(), 1);
+            assert_eq!(
+                poll(&mut descriptors, Some(&Timespec::default())).unwrap(),
+                1
+            );
+            assert_eq!(descriptors[0].revents(), PollFlags::IN);
+            let storage = descriptors.as_ptr().cast::<()>();
+            buffer.recycle(descriptors);
+            storage
+        };
+
+        let (reader, _writer) = pipe().unwrap();
+        let mut descriptors = buffer.take();
+        assert_eq!(descriptors.as_ptr().cast::<()>(), storage);
+        assert!(descriptors.is_empty());
+        descriptors.push(PollFd::new(&reader, PollFlags::IN));
+        assert_eq!(
+            poll(&mut descriptors, Some(&Timespec::default())).unwrap(),
+            0
+        );
+        assert!(descriptors[0].revents().is_empty());
+    }
+}
