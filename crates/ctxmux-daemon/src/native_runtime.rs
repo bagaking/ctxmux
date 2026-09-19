@@ -4531,16 +4531,20 @@ mod tests {
             assert_eq!(super::poll(&mut fd, Some(&timeout)).unwrap(), 1);
         }
         let resources = crate::ResourceLimits::DEFAULT;
+        let ready_storage = vec![(true, true); 2];
+        let storage_ptr = ready_storage.as_ptr();
         let mut ready = super::poll_outputs(
             &mut entries,
             &mut wake_reader,
             &super::AtomicBool::new(true),
             &super::OwnerDiagnostics::default(),
             resources,
-            Vec::new(),
+            ready_storage,
         )
         .unwrap();
         assert!(!ready.lifecycle_due());
+        assert_eq!(ready.entries.as_ptr(), storage_ptr);
+        assert_eq!(ready.entries, [(true, false); 2]);
         let control = entries[0].control.clone();
         let mut fair_start = 0;
         let mut stop = None;
