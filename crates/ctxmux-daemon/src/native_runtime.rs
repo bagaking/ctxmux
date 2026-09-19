@@ -1859,20 +1859,26 @@ fn poll_outputs(
     let deadline = poll_deadline(entries, signal_driven);
     // Each descriptor is a borrow of an existing owned FD. Input and output
     // may share an OFD, so every syscall handles WouldBlock as readiness loss.
-    let mut poll_fds = vec![PollFd::new(&*wake_reader, PollFlags::IN)];
-    let mut indices = Vec::new();
-    for (index, entry) in entries.iter().enumerate() {
-        if let Some(output) = &entry.output
-            && !output.paused
-        {
-            poll_fds.push(PollFd::new(&output.reader, PollFlags::IN));
-            indices.push((index, false));
-        }
-    }
-    for (index, file) in &input_files {
-        poll_fds.push(PollFd::new(&**file, PollFlags::OUT));
-        indices.push((*index, true));
-    }
+    let outputs = entries.iter().enumerate().filter_map(|(index, entry)| {
+        entry
+            .output
+            .as_ref()
+            .filter(|output| !output.paused)
+            .map(|output| (index, &output.reader))
+    });
+    let mut poll_fds = Vec::with_capacity(1 + entries.len() + input_files.len());
+    poll_fds.push(PollFd::new(&*wake_reader, PollFlags::IN));
+    poll_fds.extend(
+        outputs
+            .clone()
+            .map(|(_, file)| PollFd::new(file, PollFlags::IN)),
+    );
+    let output_count = poll_fds.len() - 1;
+    poll_fds.extend(
+        input_files
+            .iter()
+            .map(|(_, file)| PollFd::new(&**file, PollFlags::OUT)),
+    );
     let timeout = deadline.map(|deadline| {
         Timespec::try_from(deadline.saturating_duration_since(Instant::now()))
             .expect("native poll duration fits Timespec")
@@ -1892,18 +1898,13 @@ fn poll_outputs(
                 || poll_fds[0]
                     .revents()
                     .intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL);
-            for (fd, (index, input)) in poll_fds.iter().skip(1).zip(indices) {
-                let expected = if input { PollFlags::OUT } else { PollFlags::IN };
-                if fd
-                    .revents()
-                    .intersects(expected | PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL)
-                {
-                    if input {
-                        ready[index].1 = true;
-                    } else {
-                        ready[index].0 = true;
-                    }
-                }
+            let terminal = PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL;
+            let (output_fds, input_fds) = poll_fds[1..].split_at(output_count);
+            for ((index, _), fd) in outputs.zip(output_fds) {
+                ready[index].0 = fd.revents().intersects(PollFlags::IN | terminal);
+            }
+            for ((index, _), fd) in input_files.iter().zip(input_fds) {
+                ready[*index].1 = fd.revents().intersects(PollFlags::OUT | terminal);
             }
             woken
         }
