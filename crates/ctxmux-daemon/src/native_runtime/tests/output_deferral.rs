@@ -95,12 +95,12 @@ fn unrelated_unlock_preserves_transition_deferral() {
     assert_target_wakes(&mut reader);
 }
 
-#[test]
+#[tokio::test]
 #[allow(
     clippy::too_many_lines,
     reason = "one physical PTY fixture verifies shared-journal backpressure, service, and exact bytes"
 )]
-fn shared_journal_wait_keeps_service_and_original_pty_bytes() {
+async fn shared_journal_wait_keeps_service_and_original_pty_bytes() {
     use super::super::{
         OutputPause, OwnerDiagnostics, OwnerWake, PollFdBuffer, consume_owner_wake, poll_outputs,
         read_ready_outputs,
@@ -136,13 +136,17 @@ fn shared_journal_wait_keeps_service_and_original_pty_bytes() {
         .replace(crate::PendingChild::new(Box::new(super::WatchingChild)))
         .unwrap();
     let mut entries = [registration.into_entry()];
-    let reader = &entries[0].output.as_ref().unwrap().reader;
-    let mut fds = [super::super::PollFd::new(
-        reader,
-        super::super::PollFlags::IN,
-    )];
     let timeout = super::super::Timespec::try_from(Duration::from_secs(2)).unwrap();
-    assert_eq!(super::super::poll(&mut fds, Some(&timeout)).unwrap(), 1);
+    let wait_readable = |entry: &super::super::NativeEntry| {
+        let reader = &entry.output.as_ref().unwrap().reader;
+        let mut fds = [super::super::PollFd::new(
+            reader,
+            super::super::PollFlags::IN,
+        )];
+        assert_eq!(super::super::poll(&mut fds, Some(&timeout)).unwrap(), 1);
+        assert!(fds[0].revents().contains(super::super::PollFlags::IN));
+    };
+    wait_readable(&entries[0]);
     let signal_driven = std::sync::atomic::AtomicBool::new(false);
     let diagnostics = OwnerDiagnostics::default();
     let resources = crate::ResourceLimits::DEFAULT;
@@ -240,6 +244,67 @@ fn shared_journal_wait_keeps_service_and_original_pty_bytes() {
         run.info().native_service.unwrap().output,
         NativeOutputStatus::Serving {}
     ));
+
+    let first = b"first";
+    let next = b"second";
+    let enqueue = |entry: &super::super::NativeEntry, key, offset, data: &[u8]| {
+        entry
+            .control
+            .begin_recoverable_input(
+                ctxmux_protocol::InputOperationKey::new(key).unwrap(),
+                offset,
+                data.to_vec(),
+            )
+            .unwrap()
+    };
+    let source = enqueue(&entries[0], "before-deferral", 0, first);
+    entries[0]
+        .control
+        .progress_input(resources.input_turn_commands, resources.input_turn_bytes);
+    let receipt_timeout = Duration::from_secs(2);
+    let written = tokio::time::timeout(receipt_timeout, source.resolve())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((written.start_byte, written.end_byte), (0, 5));
+    wait_readable(&entries[0]);
+    let mut first_echo = retry(&mut entries);
+    assert!(first_echo.entries[0].0, "the real child has bytes to read");
+    let held = crate::mutex_lock(journal);
+    read_turn(&mut entries, &mut first_echo);
+    assert!(entries[0].output.as_ref().unwrap().pause == Some(OutputPause::ReadableJournal));
+    drop(held);
+
+    let pending = enqueue(&entries[0], "already-pending", 5, next);
+    let mut recovered = retry(&mut entries);
+    assert_eq!(
+        run.info().latest_output_bytes,
+        8,
+        "an already-registered input must share the normal input-before-output turn"
+    );
+    assert_eq!(recovered.entries[0], (true, true));
+    read_turn(&mut entries, &mut recovered);
+    let receipt = tokio::time::timeout(receipt_timeout, pending.resolve())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((receipt.start_byte, receipt.end_byte), (5, 11));
+    let expected = b"ORIGINALfirstsecond";
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while run.info().latest_output_bytes < expected.len() as u64 {
+        assert!(
+            Instant::now() < deadline,
+            "the real PTY must echo both inputs"
+        );
+        let mut ready = retry(&mut entries);
+        read_turn(&mut entries, &mut ready);
+    }
+    assert_eq!(
+        ctxmux_client::replay_bytes(&run.lock_owner(&run.output).replay(0).chunks),
+        expected
+    );
+    persistence.barrier().unwrap();
+    assert_eq!(run.info().durable_output_bytes, Some(expected.len() as u64));
     drop(child);
 }
 
