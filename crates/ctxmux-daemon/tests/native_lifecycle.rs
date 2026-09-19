@@ -1097,6 +1097,103 @@ async fn memory_only_cold_replacement_changes_both_runtime_identities() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cold_shutdown_quiesces_original_native_run() {
+    let directory = Arc::new(tempfile::tempdir().unwrap());
+    let socket = directory.path().join("ctxmux.sock");
+    let binary = std::env::var_os("CTXMUX_COLD_SHUTDOWN_PROOF_DAEMON")
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_ctxmuxd").into());
+    let spawn_owner = || {
+        Command::new(&binary)
+            .arg("--socket")
+            .arg(&socket)
+            .arg("--state-dir")
+            .arg(directory.path().join("state"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap()
+    };
+    let mut original =
+        TestDaemon::from_spawned(spawn_owner(), Arc::clone(&directory), socket.clone()).await;
+    let lock = directory.path().join("writer.lock");
+    let script = r"
+import fcntl, os, signal, sys, time
+for signum in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+    signal.signal(signum, signal.SIG_IGN)
+open(sys.argv[1], 'a').close()
+if os.fork() != 0:
+    while os.path.exists(sys.argv[1]):
+        time.sleep(0.05)
+else:
+    os.setpgid(0, 0)
+    with open(sys.argv[1], 'w') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        os.write(1, b'original-writer-ready\n')
+        while os.path.exists(sys.argv[1]):
+            time.sleep(0.05)
+";
+    let mut spec = interactive_shell();
+    spec.program = "python3".to_owned();
+    spec.args = vec![
+        "-c".to_owned(),
+        script.to_owned(),
+        lock.to_string_lossy().into_owned(),
+    ];
+    let run = original.client.start(spec).await.unwrap();
+    let (mut reader, snapshot) = original.client.attach(run.id, 0).await.unwrap();
+    let mut received = replay_bytes(&snapshot.replay.chunks);
+    let mut cursor = snapshot.replay.latest_output_bytes;
+    wait_for_output(
+        &mut reader,
+        &mut received,
+        &mut cursor,
+        b"original-writer-ready",
+    )
+    .await;
+    let resource = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&lock)
+        .unwrap();
+    assert!(
+        resource.try_lock_shared().is_err(),
+        "the original descendant must hold the lock"
+    );
+    drop(reader);
+    original.wait_for_interrupt_shutdown().unwrap();
+    resource
+        .try_lock()
+        .expect("the old writer still owns the original resource after cold shutdown");
+    drop(resource);
+
+    let child = spawn_owner();
+    let replacement = TestDaemon::from_spawned(child, directory, socket).await;
+    let (_, archived) = replacement.client.attach(run.id, 0).await.unwrap();
+    assert!(matches!(archived.run.state, RunState::Exited { .. }));
+    assert_eq!(replay_bytes(&archived.replay.chunks), received);
+    let mut successor = interactive_shell();
+    successor.program = "python3".to_owned();
+    successor.args = vec![
+        "-c".to_owned(),
+        "import fcntl,sys; f=open(sys.argv[1],'r+'); fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB); print('successor-writer')".to_owned(),
+        lock.to_string_lossy().into_owned(),
+    ];
+    let successor = replacement.client.start(successor).await.unwrap();
+    let (mut reader, snapshot) = replacement.client.attach(successor.id, 0).await.unwrap();
+    let mut received = replay_bytes(&snapshot.replay.chunks);
+    let mut cursor = snapshot.replay.latest_output_bytes;
+    wait_for_output(&mut reader, &mut received, &mut cursor, b"successor-writer").await;
+    assert!(matches!(
+        wait_for_exit(&mut reader).await,
+        RunState::Exited {
+            code: 0,
+            signal: None
+        }
+    ));
+}
+
 fn process_exists(pid: u32) -> bool {
     Command::new("kill")
         .arg("-0")
