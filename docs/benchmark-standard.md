@@ -294,6 +294,14 @@ version string or source hash alone does not prove what executed. Sample raw
 protocol frames and include independent expected/actual hashes. Record all
 corrections and stale-artifact failures; a rebuilt pass does not erase them.
 
+For comparisons between source revisions, use the same release build command
+and dependency feature context. Seal the release executable before building
+integration tests in a separate output directory. A test build can relink a
+daemon with development dependency features even in the release profile. Keep
+both roles and hashes explicit. A comparison across build contexts records the
+observed artifacts. Attribute a difference to the source revision only after a
+matched release comparison.
+
 Record the operating policy, toolchain, platform, CPU/quota, memory, FD/PID/PTY
 limits, devpts instance, cgroup ancestor constraints, pressure/throttling/events,
 storage filesystem/capacity, host interference and owned-process census. The
