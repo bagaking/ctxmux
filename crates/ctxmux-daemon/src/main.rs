@@ -8,7 +8,26 @@ use std::{
 use ctxmux_protocol::PROTOCOL_VERSION;
 
 fn usage() -> &'static str {
-    "usage: ctxmuxd --socket <path> [--state-dir <path>] [--resource-limits <json>] [--readiness-fd <fd>] [--handoff-fd <fd>]\n       ctxmuxd --version"
+    "usage: ctxmuxd --socket <path> [--state-dir <path>] [--resource-limits <json>] [--readiness-fd <fd>] [--handoff-fd <fd>]\n       ctxmuxd convert-state <source-directory> <new-destination-directory>\n       ctxmuxd --version"
+}
+
+fn convert_state(mut args: impl Iterator<Item = std::ffi::OsString>) -> ExitCode {
+    let (Some(source), Some(destination), None) = (args.next(), args.next(), args.next()) else {
+        eprintln!("{}", usage());
+        return ExitCode::from(2);
+    };
+    let result = ctxmux_daemon::convert_state(&PathBuf::from(source), &PathBuf::from(destination))
+        .and_then(|receipt| Ok(serde_json::to_string(&receipt)?));
+    match result {
+        Ok(receipt) => {
+            println!("{receipt}");
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("ctxmuxd: state conversion failed: {error:#}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 fn inherited_fd(raw_fd: Option<RawFd>, label: &str) -> Result<Option<OwnedFd>, ExitCode> {
@@ -111,6 +130,10 @@ fn print_version() {
 )]
 fn main() -> ExitCode {
     let mut args = env::args_os().skip(1).peekable();
+    if args.peek().is_some_and(|value| value == "convert-state") {
+        args.next();
+        return convert_state(args);
+    }
     if args.peek().is_some_and(|value| value == "--version") {
         args.next();
         if args.next().is_none() {

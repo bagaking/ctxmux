@@ -45,6 +45,7 @@ mod native_service;
 mod native_session;
 mod native_spawn_env;
 mod persistence;
+pub use persistence::conversion::convert_state;
 mod published_output;
 mod qualification_stats;
 pub mod resources;

@@ -117,7 +117,19 @@ A consumer qualifies the client protocol, live handoff format and state
 directory format separately before replacing a persistent Runtime. A matching
 client protocol proves wire compatibility. The public
 [lifetime contract](protocol.md#lifetime-and-persistent-mode) defines what cold
-startup and planned live handoff each preserve.
+startup and planned live handoff each preserve. Record the source pin, the
+installed artifact manifest and the executable identity of the serving daemon
+separately. Use the serving executable to identify what users are running and
+the selected candidate artifacts to establish release qualification.
+
+A supported cold conversion can handle an older store with a one-time
+converter. ctxmux owns the interpretation and conversion of its state format.
+The consumer owns the upgrade decision, its Session and Provider state, and
+activation. The consumer can automate conversion and verification after the
+user approves a cold cutover. Account for active Runs before stopping the
+outgoing daemon. Allow them to finish or obtain explicit approval to interrupt
+them. A cold conversion recovers their committed history as interrupted
+records. Resuming the work through its Provider is a separate consumer check.
 
 A schema-6 to schema-12 change has three qualification cases.
 
@@ -126,12 +138,35 @@ A schema-6 to schema-12 change has three qualification cases.
    byte ranges and raw replay hashes. A cold restart creates a new daemon
    instance. A formerly running record is interrupted and has no live PID.
 2. Convert a sealed, fully stopped schema-6 copy into a separate, previously
-   absent destination. Verify the source seal, preserve Runtime and Run IDs,
-   creation and retirement facts, retained ranges and original bytes, and sync
-   the new state before publishing it. Keep the original intact. Before the
-   destination serves unrelated work, verify these facts through the selected
-   daemon and public CLI, and show that a fresh Run still works. Verify refusal
-   for pre-existing destinations, invalid inputs and cross-format hot handoff.
+   absent destination using the selected package's daemon binary.
+
+   ```bash
+   ctxmuxd convert-state <stopped-schema-6-copy> <new-schema-12-directory>
+   ```
+
+   The destination must be outside the source and its parent must exist.
+   The converter acquires the source Runtime lock, reads SQLite from a private
+   copy, and publishes only a fully written and synced directory. Its JSON
+   receipt reports the two schema versions, the Runtime ID, and counts for
+   Runs, retained Raw bytes and copied checkpoint files. A failed conversion
+   before publication leaves the destination absent. A parent sync failure
+   after publication reports the destination as present with unconfirmed
+   durability. Inspect that exact directory before retrying. Forced interruption
+   can leave a private `.ctxmux-convert-*` directory in the destination parent.
+   Remove that workspace after confirming the conversion process has exited.
+
+   Verify the source seal, preserve Runtime and Run IDs,
+   creation and retirement facts, retained ranges, original bytes and applicable
+   reader checkpoints, and sync the new state before publishing it. Keep the
+   original intact. Before the destination serves unrelated work, verify these
+   facts through the selected daemon and public CLI at default budgets using a
+   representative populated store. Create a fresh Run when there is budget,
+   then cold-restart and verify the original and new identities and contents.
+   Verify refusal for pre-existing destinations, invalid inputs and cross-format
+   hot handoff. Keep failure receipts for insufficient space and interrupted
+   conversion. Cold startup reconstructs terminal reading from the converted
+   checkpoints and Raw bytes using the new incarnation's observation.
+
 3. Qualify the real consumer against the converted copy independently on each
    target platform. Preserve the client's Session identity and Provider resume
    reference in its own store, and verify normal recovery from that store. An
@@ -140,9 +175,9 @@ A schema-6 to schema-12 change has three qualification cases.
 Retain the outgoing artifacts with the original state as the recovery pair.
 Before cutover, a failed verification leaves the original pair eligible to
 restart. After the new state accepts work, recovering the old pair also requires
-accounting for the new work and any uncertain inputs. The current artifact
-command ships the daemon, CLI and SDK. A separately released, qualified converter
-and a consumer cutover plan are required for any supported state migration.
+accounting for the new work and any uncertain inputs. The converter ships as a
+subcommand of the packaged daemon. The converter and consumer cutover must
+qualify on the same selected package.
 
 ## Required hosted CI evidence
 

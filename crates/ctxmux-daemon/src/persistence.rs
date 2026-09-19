@@ -32,6 +32,7 @@ use crate::{
     terminal_checkpoint::{MAX_RESTORE_BYTES, StoredCheckpoint},
 };
 
+pub(crate) mod conversion;
 mod packed_replay;
 mod reclaim;
 mod replay_append;
@@ -6569,18 +6570,23 @@ impl StateStore {
             ));
         }
         self.observe_storage_funding(0)?;
-        let committed = self.commit_maintenance_batch_with_admission(MaintenanceWitness::CreationRetirement(key.clone()), true, |connection| {
-            if !validate_creation_retirement_domain(connection)? {
-                connection.execute_batch(&format!("PRAGMA application_id={CREATION_RETIREMENT_APPLICATION_ID};
-                    CREATE TABLE creation_retirements (operation_key TEXT NOT NULL COLLATE BINARY);
-                    CREATE UNIQUE INDEX creation_retirements_key ON creation_retirements(operation_key COLLATE BINARY);"))
+        let committed = self.commit_maintenance_batch_with_admission(
+            MaintenanceWitness::CreationRetirement(key.clone()),
+            true,
+            |connection| {
+                if !validate_creation_retirement_domain(connection)? {
+                    create_retirement_domain(connection)?;
+                    initialize_creation_retirement_accounting(connection)?;
+                }
+                connection
+                    .execute(
+                        "INSERT INTO creation_retirements(operation_key) VALUES (?1)",
+                        [key.as_str()],
+                    )
                     .map_err(|error| PersistenceError::database_at(connection, error))?;
-                initialize_creation_retirement_accounting(connection)?;
-            }
-            connection.execute("INSERT INTO creation_retirements(operation_key) VALUES (?1)", [key.as_str()])
-                .map_err(|error| PersistenceError::database_at(connection, error))?;
-            Ok(true)
-        })?;
+                Ok(true)
+            },
+        )?;
         if !committed {
             return Err(PersistenceError::ResourcePressure(
                 "creation retirement exceeds original WAL page admission".to_owned(),
@@ -9791,6 +9797,13 @@ fn initialize_transaction_accounting(connection: &Connection) -> Result<(), Pers
 // ASCII CXR1 identifies this explicitly initialized optional domain. Zero is
 // the only unconfigured marker. It is not the core schema generation.
 const CREATION_RETIREMENT_APPLICATION_ID: i64 = 0x4358_5231;
+
+fn create_retirement_domain(connection: &Connection) -> Result<(), PersistenceError> {
+    connection.execute_batch(&format!("PRAGMA application_id={CREATION_RETIREMENT_APPLICATION_ID};
+        CREATE TABLE creation_retirements (operation_key TEXT NOT NULL COLLATE BINARY);
+        CREATE UNIQUE INDEX creation_retirements_key ON creation_retirements(operation_key COLLATE BINARY);"))
+        .map_err(|error| PersistenceError::database_at(connection, error))
+}
 
 fn creation_key_is_retired(
     connection: &Connection,

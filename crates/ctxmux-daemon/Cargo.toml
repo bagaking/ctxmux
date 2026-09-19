@@ -39,6 +39,7 @@ rusqlite = { workspace = true, features = ["hooks"] }
 rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tempfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
@@ -62,4 +63,3 @@ ctxmux-client = { path = "../ctxmux-client" }
 ctxmux-remote = { path = "../ctxmux-remote" }
 ctxmux-test-support = { path = "../ctxmux-test-support" }
 serde_json.workspace = true
-tempfile.workspace = true
