@@ -148,6 +148,7 @@ fn shared_journal_wait_keeps_service_and_original_pty_bytes() {
             &signal_driven,
             &diagnostics,
             resources,
+            Vec::new(),
         )
         .unwrap();
         if ready.owner_woken {
