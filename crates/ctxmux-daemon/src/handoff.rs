@@ -965,6 +965,110 @@ mod tests {
     }
 
     #[test]
+    fn generation_25_restores_exact_input_without_new_terminal_fields() {
+        use std::io::{Seek, Write};
+
+        // Use the original emitted shape. Re-serializing a current manifest
+        // with a changed tag cannot catch missing-field incompatibilities.
+        let live = RunId::new();
+        let closed = RunId::new();
+        let input = serde_json::json!({
+            "applied_input_bytes": 1,
+            "input_failure": null,
+            "operations": [{
+                "outcome": "completed",
+                "key": "existing-input",
+                "expected_byte": 0,
+                "data": "QQ==",
+                "range": {"start_byte": 0, "end_byte": 1}
+            }]
+        });
+        let resources = ResourceLimits::default();
+        let original = serde_json::json!({
+            "schema": "ctxmux.daemon-handoff.v20",
+            "epoch": DaemonInstanceId::new(),
+            "listener_fd": 100, "listener_identity": {"device": 1, "inode": 2},
+            "state_lock_fd": 101,
+            "runs": [{
+                "run_id": live, "resize_revision": 1,
+                "child_pid": 4321, "master_fd": 102, "input_state": input,
+            }],
+            "closed_inputs": [{
+                "run_id": closed, "resize_revision": 2, "input_state": input,
+            }],
+            "stop_operations": [],
+            "resources": resources,
+        });
+        let mut file = tempfile::tempfile().unwrap();
+        writeln!(file, "{original}").unwrap();
+        file.rewind().unwrap();
+        let restored = read_manifest(file.into(), resources.handoff_bytes).unwrap();
+        assert_eq!(restored.runs[0].run_id, live);
+        assert_eq!(restored.closed_inputs[0].run_id, closed);
+        assert_eq!(restored.closed_inputs[0].resize_revision, 2);
+        assert_eq!(restored.closed_inputs[0].current_size, None);
+        assert!(restored.runs[0].terminal.is_none());
+        for state in restored.input_states() {
+            assert_eq!(state.applied_input_bytes, 1);
+            assert_eq!(state.terminal_replies, HandoffTerminalReplies::default());
+            assert!(matches!(
+                state.operations.as_slice(),
+                [HandoffInputOperation::Completed {
+                    cursor_policy: ctxmux_protocol::InputCursorPolicy::Exact,
+                    data,
+                    ..
+                }] if data == b"A"
+            ));
+        }
+    }
+
+    #[test]
+    fn directional_readers_exclude_both_colliding_generation_31_images() {
+        let declaration = version_output();
+        let (header, record) = declaration.split_once('\n').unwrap();
+        let contract: serde_json::Value = serde_json::from_str(record).unwrap();
+        assert_eq!(
+            contract,
+            serde_json::json!({
+                "schema": "ctxmux.handoff-contract.v1",
+                "protocol": 32,
+                "stateSchema": 12,
+                "writes": "ctxmux.daemon-handoff.v23",
+                "accepts": [
+                    {"protocol": 25, "handoff": "ctxmux.daemon-handoff.v20"},
+                    {"protocol": 32, "handoff": "ctxmux.daemon-handoff.v23"},
+                ],
+            })
+        );
+        let collision = declaration
+            .replace("protocol 32", "protocol 31")
+            .replace("\"protocol\":32", "\"protocol\":31")
+            .replace(".v23", ".v22");
+        assert!(!accepts_current(&collision));
+        let mut ambiguous = contract;
+        ambiguous["accepts"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({"protocol":32, "handoff":"ctxmux.daemon-handoff.v22"}));
+        assert!(!accepts_current(&format!("{header}\n{ambiguous}")));
+        assert!(!accepts_current(&declaration.replace(
+            "handoff ctxmux.daemon-handoff.v20",
+            "handoff ctxmux.daemon-handoff.v23",
+        )));
+        let mut manifest =
+            HandoffManifest::new(DaemonInstanceId::new().to_string(), 100, 101, Vec::new());
+        manifest.schema = "ctxmux.daemon-handoff.v20".into();
+        assert_eq!(read_fixture(&manifest).unwrap(), manifest);
+        manifest.schema = "ctxmux.daemon-handoff.v22".into();
+        let refused = read_fixture(&manifest).unwrap_err();
+        assert!(
+            refused
+                .to_string()
+                .contains("unknown handoff manifest schema")
+        );
+    }
+
+    #[test]
     fn target_can_add_readers_without_qualifying_the_reverse_direction() {
         let mut target = Contract::current();
         target.protocol += 1;
