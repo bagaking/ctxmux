@@ -1,6 +1,8 @@
 //! Actual public attachment through a private native PTY, not an emulator-only gate.
-use ctxmux_client::Client;
-use ctxmux_protocol::{AttachedSnapshot, RunId, RunSpec, TerminalContinuation, TerminalSize};
+use ctxmux_client::{Client, replay_bytes};
+use ctxmux_protocol::{
+    AttachedSnapshot, RunEvent, RunId, RunSpec, TerminalContinuation, TerminalSize,
+};
 use std::{
     collections::BTreeMap,
     io::{BufRead, BufReader},
@@ -296,6 +298,106 @@ async fn native_normal_history_survives_raw_eviction_and_new_attachment() {
     assert_eq!(daemon.client.status(run.id).await.unwrap().pid, run.pid);
     daemon.stop_run(run.id).await;
 }
+#[tokio::test]
+async fn long_live_history_restores_the_current_screen_and_continues_the_original_run() {
+    const REPAINTS: usize = 1_100_000;
+    const REPAINT: &[u8] = b"\x1b[1;1Hsample\x1b[K";
+    const VISIBLE: &[u8] = b"\x1b[2;1HCURRENT-SCREEN";
+    const CARRY: &[u8] = b"\x1b[3;";
+    const REPLY: &[u8] = b"4HZ";
+    let output_head = (REPAINT.len() * REPAINTS + VISIBLE.len()) as u64;
+    // The original attach exceeded 32 MiB when the embedding consumer sent
+    // the same history as both text and Base64. Even the lower bound of
+    // those two representations crosses it here.
+    assert!(output_head + output_head.div_ceil(3) * 4 > 32 * 1024 * 1024);
+    let daemon = Daemon::new(true).await;
+    let mut fixture = spec(false);
+    fixture.initial_size.cols = 24;
+    fixture.args[2] = format!(
+        r"
+import os,sys,tty
+tty.setraw(0)
+sys.stdout.buffer.write(b'\x1b[1;1Hsample\x1b[K'*{REPAINTS}+b'\x1b[2;1HCURRENT-SCREEN')
+sys.stdout.buffer.flush()
+assert os.read(0,1)==b'p'
+os.write(1,b'\x1b[3;')
+assert os.read(0,1)==b'z'
+os.write(1,b'4HZ')
+os.read(0,1)
+"
+    );
+    let original = daemon.client.start(fixture).await.unwrap();
+    let client = &daemon.client;
+    let wait_head = |head| async move {
+        timeout(Duration::from_secs(30), async {
+            loop {
+                let info = client.status(original.id).await.unwrap();
+                assert_eq!(info.pid, original.pid);
+                if info.latest_output_bytes == head {
+                    break;
+                }
+                assert!(info.latest_output_bytes < head && info.state.is_running());
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("private PTY reaches its declared output boundary");
+    };
+    wait_head(output_head).await;
+    let (first, initial) = client.attach_terminal(original.id, 0).await.unwrap();
+    assert_eq!(initial.run.pid, original.pid);
+    assert!(initial.replay.chunks.is_empty());
+    assert_eq!(initial.replay.latest_output_bytes, output_head);
+    assert!(
+        restore(&initial)
+            .screen()
+            .contents()
+            .contains("CURRENT-SCREEN")
+    );
+    first.input(b"p".to_vec()).await.unwrap();
+    first.detach().await.unwrap();
+
+    let carry_head = output_head + CARRY.len() as u64;
+    wait_head(carry_head).await;
+    let (resumed, continuation) = client.attach_terminal(original.id, 0).await.unwrap();
+    assert_eq!(continuation.run.pid, original.pid);
+    assert_eq!(replay_bytes(&continuation.replay.chunks), CARRY);
+    let mut screen = restore(&continuation);
+    let receipt = resumed.input(b"z".to_vec()).await.unwrap().receipt;
+    assert_eq!(receipt.range.end_byte - receipt.range.start_byte, 1);
+    let end = carry_head + REPLY.len() as u64;
+    timeout(Duration::from_secs(5), async {
+        let mut next = carry_head;
+        while next < end {
+            if let RunEvent::Output { chunk } = resumed.next_event().await.unwrap().unwrap() {
+                assert_eq!(chunk.start_byte, next);
+                let start = usize::try_from(next - carry_head).unwrap();
+                let limit = usize::try_from(chunk.end_byte - carry_head).unwrap();
+                assert_eq!(chunk.data, REPLY[start..limit]);
+                screen.process(&chunk.data);
+                next = chunk.end_byte;
+            }
+        }
+    })
+    .await
+    .expect("live output follows the same terminal seed and raw tail");
+    assert_eq!(screen.screen().cell(2, 3).unwrap().contents(), "Z");
+    resumed.detach().await.unwrap();
+
+    let (reader, snapshot) = client.attach(original.id, 0).await.unwrap();
+    assert!(!snapshot.replay.truncated);
+    let raw = replay_bytes(&snapshot.replay.chunks);
+    let (repeated, suffix) = raw.split_at(REPAINT.len() * REPAINTS);
+    assert!(
+        repeated
+            .chunks_exact(REPAINT.len())
+            .all(|row| row == REPAINT)
+    );
+    assert_eq!(suffix, [VISIBLE, CARRY, REPLY].concat());
+    reader.detach().await.unwrap();
+    daemon.stop_run(original.id).await;
+}
+
 #[tokio::test]
 async fn native_alternate_sgr_and_normal_history_survive_new_attachment() {
     let daemon = Daemon::new(false).await;
@@ -670,13 +772,22 @@ while True:
 #[tokio::test]
 async fn terminal_attach_uses_the_retained_original_tail_across_hot_eviction() {
     const HOT_BYTES: usize = 4096;
+    const SMALL_TAIL: usize = 128 * 1024;
+    const LONG_TAIL: usize = 16 * 1024 * 1024;
+    const LONG_HOT_BYTES: usize = LONG_TAIL / 16;
     let prefix = b"READY\x1b]0;";
-    let mut output = prefix.to_vec();
-    output.extend((0..128 * 1024 - prefix.len()).map(|i| b'a' + u8::try_from(i % 26).unwrap()));
-    let head = u64::try_from(output.len()).unwrap();
-    for durable_bytes in [output.len(), HOT_BYTES] {
+    // Retain the original floor cases. The long unfinished control keeps a
+    // safe checkpoint behind more than one hosted response can carry.
+    for (size, hot_bytes, durable_bytes, allowed) in [
+        (SMALL_TAIL, HOT_BYTES, SMALL_TAIL, 10),
+        (SMALL_TAIL, HOT_BYTES, HOT_BYTES, 10),
+        (LONG_TAIL, LONG_HOT_BYTES, LONG_TAIL, 30),
+    ] {
+        let mut output = prefix.to_vec();
+        output.extend((0..size - prefix.len()).map(|i| b'a' + u8::try_from(i % 26).unwrap()));
+        let head = u64::try_from(output.len()).unwrap();
         let limits = serde_json::json!({
-            "run_output_bytes": HOT_BYTES, "durable_run_output_bytes": durable_bytes
+            "run_output_bytes": hot_bytes, "durable_run_output_bytes": durable_bytes
         });
         let daemon = Daemon::with_resources(true, Some(&limits.to_string())).await;
         let run = daemon
@@ -697,7 +808,7 @@ sys.stdin.buffer.read(1)"
             })
             .await
             .unwrap();
-        timeout(Duration::from_secs(10), async {
+        timeout(Duration::from_secs(allowed), async {
             loop {
                 let info = daemon.client.status(run.id).await.unwrap();
                 if info.durable_output_bytes == Some(head) && info.first_available_byte > 0 {
