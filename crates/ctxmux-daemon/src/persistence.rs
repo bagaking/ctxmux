@@ -16532,7 +16532,12 @@ mod tests {
             .write(true)
             .open(store.replay_dir.join(&store.replay_file))
             .unwrap();
-        let count = 5000_i64;
+        // Keep one group beyond the maximum first commit, whatever the database
+        // page size. The crash must leave both generations reachable.
+        let count = i64::try_from(
+            store.admission_limits.resources.wal_checkpoint_bytes / super::WAL_FRAME_BYTES + 1,
+        )
+        .unwrap();
         for index in 0..count {
             let offset = (index + 1) * 4096;
             std::io::Seek::seek(
@@ -17288,7 +17293,7 @@ mod tests {
         // durable pages live in the file we damage, then prove the fixture is
         // healthy before corruption. query_row fetches only the first row, which
         // for a healthy database is the literal "ok".
-        {
+        let data_page: i64 = {
             let connection = Connection::open(&database_path).expect("open fixture for checkpoint");
             connection
                 .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
@@ -17300,39 +17305,32 @@ mod tests {
                 quick_check, "ok",
                 "fixture must be healthy before we damage it"
             );
-        }
+            connection
+                .query_row(
+                    "SELECT rootpage FROM sqlite_schema WHERE name = 'replay_groups'",
+                    [],
+                    |row| row.get(0),
+                )
+                .expect("locate the original replay group b-tree")
+        };
 
-        // Overwrite real on-disk bytes across the data pages (page 4 onward). The
-        // schema page (1), the auto-vacuum pointer map (2) and the runtime_meta
-        // root (3) are left intact so validate_existing_schema still passes and
-        // the malformation surfaces specifically at the quick_check integrity
-        // guard rather than at schema validation. This mangles genuine SQLite
-        // pages on disk; it is not a fabricated error object.
+        // Damage only the replay group b-tree. Schema lookup and runtime
+        // metadata remain readable so startup must reach the integrity guard.
+        assert!(data_page > 1);
+        let data_page = u64::try_from(data_page).unwrap();
         let file_len = fs::metadata(&database_path)
             .expect("stat fixture database")
             .len();
-        let first_data_page_offset = 3 * SQLITE_PAGE_BYTES;
-        assert!(
-            file_len > first_data_page_offset + SQLITE_PAGE_BYTES,
-            "checkpointed fixture must hold data pages beyond the schema, got {file_len} bytes"
-        );
-        {
-            let mut file = OpenOptions::new()
-                .write(true)
-                .open(&database_path)
-                .expect("open fixture database for corruption");
-            let mut offset = first_data_page_offset;
-            while offset + 512 <= file_len {
-                file.seek(SeekFrom::Start(offset + 16))
-                    .expect("seek into a data page header");
-                file.write_all(&[0xff_u8; 128])
-                    .expect("inject garbage bytes into the cell pointer region");
-                file.write_all(&[0x00_u8; 128])
-                    .expect("inject NUL bytes into the cell content region");
-                offset += SQLITE_PAGE_BYTES;
-            }
-            file.flush().expect("flush the corruption to disk");
-        }
+        assert!(file_len >= data_page * SQLITE_PAGE_BYTES);
+        let mut file = OpenOptions::new()
+            .write(true)
+            .open(&database_path)
+            .expect("open fixture database for corruption");
+        file.seek(SeekFrom::Start((data_page - 1) * SQLITE_PAGE_BYTES))
+            .expect("seek to the on-disk b-tree page header");
+        file.write_all(&[0]).expect("corrupt the b-tree page type");
+        file.flush().expect("flush the corruption to disk");
+        drop(file);
 
         let Err(error) = Persistence::open(&state_dir) else {
             panic!("a malformed data page must fail closed, not open silently");
