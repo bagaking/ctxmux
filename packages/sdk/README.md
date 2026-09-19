@@ -183,8 +183,13 @@ The returned `RuntimeActivation` exposes the selected `client`, immutable
 detached daemon owns its Runs; a later clean `CtxmuxClient` can reconnect and
 replay the same Run. Call `shutdown()` (or `dispose({ shutdown: true })`) only
 when this activation spawned the daemon. A reused activation cannot terminate
-an existing daemon, and shutdown removes a socket only after checking the
-proven device/inode identity and a final liveness probe.
+an existing daemon. Once readiness and Hello establish the spawned daemon's
+identity, shutdown sends SIGINT and waits up to 30 seconds for the daemon to
+stop its Runs, finish persistence, and exit with code zero. On timeout or
+unsuccessful exit it reports `cleanup_failed`. A daemon that is still serving
+keeps ownership of its Runs, and callers can retry shutdown through the same
+handle. Socket cleanup checks the proven device/inode identity and a final
+liveness probe.
 
 Failures are typed `CtxmuxActivationError` values. `CtxmuxActivationTargetError`
 reports an ordinary file, directory, symlink, permission boundary, or target
@@ -220,8 +225,9 @@ try {
 `pending.dispose()` leaves the daemon and observation alive and unreferenced;
 neither prevents the caller process from exiting. `pending.shutdown()` or
 `pending.dispose({ shutdown: true })` explicitly terminates only the child that
-this activation spawned. A failed readiness observation alone cannot prove
-socket ownership, so cleanup never unlinks an unproven socket. A launcher that
+this activation spawned. If the endpoint has published a socket, shutdown
+waits for the original launcher to exit after SIGINT. A failed readiness observation alone
+cannot prove socket ownership, so cleanup leaves an unproven socket in place. A launcher that
 has actually exited keeps the existing typed failure and concurrent-winner
 selection behavior. The wire protocol and CLI are unchanged.
 

@@ -24,8 +24,14 @@ import { JsonLinesConnection, parseJsonFrame } from "./wire.js";
 /** Default observation budget for one local Runtime activation wait. */
 export const DEFAULT_RUNTIME_ACTIVATION_TIMEOUT_MS = 30_000 as const;
 
-/** Bounded grace used to reap only a child spawned by this helper. */
+/** Grace in milliseconds for each polite signal to a startup launcher. */
 export const RUNTIME_ACTIVATION_SHUTDOWN_GRACE_MS = 500 as const;
+
+// It can take 8 s to drain requests, 250 ms to admit Stops at the default
+// setting, 3 s for their receipts, 10 s for terminal publication, and 8 s
+// for tmux and creation cleanup. The SDK stops observing after 30 s; the
+// daemon keeps authority over its shutdown if that wait expires.
+const RUNTIME_ACTIVATION_DAEMON_SHUTDOWN_TIMEOUT_MS = 30_000;
 
 /**
  * Bounded observation budget after forced termination.
@@ -471,7 +477,13 @@ class ActivationObservationOwner {
     if (this.#shutdownPromise === undefined) {
       // Publish the fence before signaling; callbacks may synchronously start another wait.
       this.#observation = { ...this.#observation, shutdownRequested: true };
-      this.#shutdownPromise = Promise.resolve().then(this.#shutdownAction);
+      this.#shutdownPromise = Promise.resolve()
+        .then(this.#shutdownAction)
+        .catch((error: unknown) => {
+          // A daemon can refuse one cold shutdown and keep its Runs serving.
+          this.#shutdownPromise = undefined;
+          throw error;
+        });
       this.update({});
     }
     await this.#shutdownPromise;
@@ -1067,16 +1079,6 @@ function normalizeResourceLimits(
       value <= 0
     ) {
       throw new TypeError(`${name} must be a positive safe integer`);
-    }
-    if (name === "database_bytes" && value % 4096 !== 0) {
-      throw new TypeError(
-        "database_bytes must fund whole SQLite pages (4096 bytes)",
-      );
-    }
-    if (name === "wal_checkpoint_bytes" && value < 32 + 24 + 4096) {
-      throw new TypeError(
-        "wal_checkpoint_bytes must fund a WAL header and page frame",
-      );
     }
     normalized[name] = value;
   }
@@ -1915,34 +1917,40 @@ async function terminateOwnedChild(
   socketPath: string,
   identity: SocketIdentity | undefined,
 ): Promise<void> {
-  if (childExit(child) === undefined) {
-    signalOwnedGroup(child, "SIGINT");
-    if (
-      (await waitForChildExit(child, RUNTIME_ACTIVATION_SHUTDOWN_GRACE_MS)) ===
-      undefined
-    ) {
-      signalOwnedGroup(child, "SIGTERM");
-      if (
-        (await waitForChildExit(
-          child,
-          RUNTIME_ACTIVATION_SHUTDOWN_GRACE_MS,
-        )) === undefined
-      ) {
-        signalOwnedGroup(child, "SIGKILL");
-        if (
-          (await waitForChildExit(
-            child,
-            RUNTIME_ACTIVATION_FORCE_REAP_GRACE_MS,
-          )) === undefined
-        ) {
-          throw new CtxmuxActivationError(
-            "cleanup_failed",
-            `could not reap spawned daemon for ${socketPath}`,
-            socketPath,
-          );
-        }
-      }
+  let exit = childExit(child);
+  let waitForDaemon = identity !== undefined;
+  for (const [signal, grace] of [
+    ["SIGINT", RUNTIME_ACTIVATION_SHUTDOWN_GRACE_MS],
+    ["SIGTERM", RUNTIME_ACTIVATION_SHUTDOWN_GRACE_MS],
+    ["SIGKILL", RUNTIME_ACTIVATION_FORCE_REAP_GRACE_MS],
+  ] as const) {
+    if (exit !== undefined) break;
+    // A pending handle may have missed readiness even though the daemon has
+    // published its socket. It could already be responsible for active Runs.
+    waitForDaemon ||= (await currentSocketIdentity(socketPath)) !== undefined;
+    if (waitForDaemon) {
+      if (signal === "SIGINT") signalOwnedGroup(child, signal);
+      exit = await waitForChildExit(
+        child,
+        RUNTIME_ACTIVATION_DAEMON_SHUTDOWN_TIMEOUT_MS,
+      );
+      break;
     }
+    signalOwnedGroup(child, signal);
+    exit = await waitForChildExit(child, grace);
+  }
+  if (exit === undefined || (identity !== undefined && exit.code !== 0)) {
+    const detail =
+      exit === undefined
+        ? waitForDaemon
+          ? "clean shutdown was not confirmed before the deadline"
+          : "launcher exit was not observed before the deadline"
+        : `exited with ${exit.signal ?? `code ${String(exit.code)}`}`;
+    throw new CtxmuxActivationError(
+      "cleanup_failed",
+      `spawned daemon for ${socketPath}: ${detail}`,
+      socketPath,
+    );
   }
   await removeProvenOwnedSocket(socketPath, identity);
 }

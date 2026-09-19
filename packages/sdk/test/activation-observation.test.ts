@@ -46,6 +46,8 @@ async function heldReadiness(context: TestContext, cancelInitial = false) {
 import { spawn } from 'node:child_process';
 import { existsSync, writeFileSync, writeSync } from 'node:fs';
 const child = spawn(process.env.OBSERVATION_DAEMON, process.argv.slice(2), { stdio: ['ignore','ignore','inherit','pipe'] });
+// SIGINT reaches the group. Observe the daemon's own exit before exiting.
+process.on('SIGINT', () => {});
 child.once('exit', code => process.exit(code ?? 1));
 let receipt = Buffer.alloc(0);
 child.stdio[3].on('data', chunk => {
@@ -331,6 +333,7 @@ import { createServer } from 'node:net';
 import { existsSync, writeSync } from 'node:fs';
 const runtime = { daemonInstanceId:'11111111-1111-4111-8111-111111111111', runtimeId:'22222222-2222-4222-8222-222222222222', runtimeIdPersistence:'daemon', buildId:'observation-fixture', protocolGeneration:${PROTOCOL_VERSION}, platform:'macos', arch:'aarch64', capabilities:{} };
 const socketPath = process.argv[process.argv.indexOf('--socket') + 1];
+process.on('SIGINT', () => process.exit(0));
 createServer(socket => socket.once('data', () => socket.write(JSON.stringify({type:'hello', runtime:{...runtime, daemonInstanceId:existsSync(process.env.OBSERVATION_RELEASE) ? runtime.daemonInstanceId : '33333333-3333-4333-8333-333333333333'}})+'\\n'))).listen(socketPath, () => writeSync(3, JSON.stringify({schema:'ctxmux.daemon-ready.v1', daemon_instance:runtime.daemonInstanceId})+'\\n'));
 `,
     );

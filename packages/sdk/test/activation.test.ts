@@ -132,6 +132,41 @@ test(
 );
 
 test(
+  "SDK shutdown waits for the daemon to reap a TERM-ignoring Run and persist its exit",
+  { timeout: scaled(20_000) },
+  async (context) => {
+    const directory = await temporaryDirectory(context, "ctxmux-sdk-shutdown-");
+    const stateDir = join(directory, "state");
+    const socketPath = join(directory, "ctxmux.sock");
+    const options = { executable: daemonBinary, socketPath, stateDir };
+    const activation = await activateRuntime(options);
+    context.after(() => shutdownOwned(activation));
+
+    const run = await startTermIgnoringRun(activation.client);
+    assert.ok(run.pid);
+    const pid = run.pid;
+    assert.equal(processIsRunning(pid), true);
+
+    await activation.shutdown();
+    assert.equal(processIsRunning(pid), false, "native child was reaped");
+    assert.deepEqual(activation.observation.childExit, {
+      code: 0,
+      signal: null,
+    });
+
+    const replacement = await activateRuntime(options);
+    context.after(() => shutdownOwned(replacement));
+    const retained = await replacement.client.attach(run.id);
+    try {
+      assert.equal(retained.snapshot.run.state.type, "exited");
+      assert.match(replayText(retained), /SHUTDOWN_READY/u);
+    } finally {
+      retained.close();
+    }
+  },
+);
+
+test(
   "live compatible Runtime is reused and incompatible requirements fail closed",
   { timeout: scaled(20_000) },
   async (context) => {
@@ -399,6 +434,8 @@ writeFileSync(process.env.CTXMUX_PROXY_PID, String(process.pid));
 const child = spawn(process.env.CTXMUXD_REAL, process.argv.slice(2), {
   stdio: ["ignore", "ignore", "inherit", "pipe"],
 });
+// SIGINT reaches the group. Observe the daemon's own exit before exiting.
+process.on("SIGINT", () => {});
 child.once("exit", (code) => process.exit(code ?? 1));
 let buffer = Buffer.alloc(0);
 child.stdio[3].on("data", (chunk) => {
@@ -640,7 +677,8 @@ exec "$CTXMUXD_REAL" --socket "$socket"`,
         );
       },
     );
-    await new CtxmuxClient({ socketPath: mismatchSocket }).ping();
+    const mismatched = new CtxmuxClient({ socketPath: mismatchSocket });
+    await mismatched.ping();
     await assert.rejects(
       pending!.wait({ timeoutMs: scaled(1_000) }),
       (error: unknown) =>
@@ -648,7 +686,11 @@ exec "$CTXMUXD_REAL" --socket "$socket"`,
         error.code === "readiness_mismatch" &&
         error.pending === pending,
     );
+    const mismatchedRun = await startTermIgnoringRun(mismatched);
+    assert.ok(mismatchedRun.pid);
     await pending!.shutdown();
+    assert.deepEqual(pending!.observation.childExit, { code: 0, signal: null });
+    assert.equal(processIsRunning(mismatchedRun.pid), false);
     await waitForCondition(() => !processIsRunning(pending!.childPid!));
     assert.equal(await exists(mismatchSocket), false);
     await unrelated.client.ping();
@@ -1025,6 +1067,26 @@ async function waitForNoAttachments(
   );
 }
 
+async function startTermIgnoringRun(client: CtxmuxClient) {
+  const run = await client.start(
+    defineRun(process.execPath, {
+      args: [
+        "-e",
+        `for (const signal of ["SIGHUP", "SIGINT", "SIGTERM"]) process.on(signal, () => {});
+process.stdout.write("SHUTDOWN_READY");
+setTimeout(() => process.exit(1), 10_000);`,
+      ],
+    }),
+  );
+  const attachment = await client.attach(run.id);
+  try {
+    await waitForOutput(attachment, "SHUTDOWN_READY");
+  } finally {
+    attachment.close();
+  }
+  return run;
+}
+
 async function waitForOutput(
   attachment: Attachment,
   expected: string,
@@ -1273,7 +1335,10 @@ test("invalid resource policy fails before creating a Runtime directory", async 
       stateDir,
       resourceLimits: { database_bytes: 4097 },
     }),
-    TypeError,
+    (error: unknown) =>
+      error instanceof CtxmuxActivationLaunchError &&
+      error.code === "launcher_exited" &&
+      error.stderr?.includes("database_bytes must be a multiple") === true,
   );
   await assert.rejects(lstat(stateDir), { code: "ENOENT" });
 });
@@ -1407,6 +1472,59 @@ test(
       await activation.shutdown();
       activation = undefined;
     }
+  },
+);
+
+test(
+  "SDK forwards the daemon's database and WAL byte policy",
+  { timeout: scaled(15_000) },
+  async (context) => {
+    const directory = await temporaryDirectory(
+      context,
+      "ctxmux-sdk-sqlite-policy-",
+    );
+    const databaseBytes = 64 * 1024 * 1024 + 512;
+    const socketPath = join(directory, "ctxmux.sock");
+    await assert.rejects(
+      activateRuntime({
+        executable: daemonBinary,
+        socketPath,
+        stateDir: join(directory, "small-wal-state"),
+        resourceLimits: {
+          database_bytes: databaseBytes,
+          wal_checkpoint_bytes: 4096,
+        },
+      }),
+      (error: unknown) =>
+        error instanceof CtxmuxActivationLaunchError &&
+        error.code === "launcher_exited" &&
+        error.stderr?.includes(
+          "startup epoch publication exceeds configured wal_checkpoint_bytes 4096",
+        ) === true,
+    );
+
+    const walCheckpointBytes = 1024 * 1024;
+    const activation = await activateRuntime({
+      executable: daemonBinary,
+      socketPath,
+      stateDir: join(directory, "state"),
+      resourceLimits: {
+        database_bytes: databaseBytes,
+        wal_checkpoint_bytes: walCheckpointBytes,
+      },
+    });
+    context.after(() => shutdownOwned(activation));
+    const run = await activation.client.start(
+      defineRun("/bin/echo", { args: ["policy-applied"] }),
+    );
+    await waitForCondition(
+      async () =>
+        (await activation.client.status(run.id)).state.type === "exited",
+    );
+    const { observation } = await activation.client.observeStorage(run.id);
+    assert.equal(observation.policy.database_bytes, databaseBytes);
+    assert.equal(observation.policy.wal_checkpoint_bytes, walCheckpointBytes);
+    await activation.shutdown();
   },
 );
 
