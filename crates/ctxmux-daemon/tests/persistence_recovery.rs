@@ -346,7 +346,7 @@ async fn shared_output_credit_returns_to_an_independent_run_after_commit() {
     writer_lock.execute_batch("ROLLBACK").unwrap();
     drop(writer_lock);
 
-    timeout(scaled(Duration::from_secs(5)), async {
+    let peer_result = timeout(scaled(Duration::from_secs(5)), async {
         loop {
             if let RunEvent::Output { chunk } = peer_output.next_event().await.unwrap().unwrap() {
                 assert_eq!((chunk.start_byte, chunk.end_byte), (5, 7));
@@ -355,8 +355,19 @@ async fn shared_output_credit_returns_to_an_independent_run_after_commit() {
             }
         }
     })
-    .await
-    .expect("committing the first Run wakes the original peer reader");
+    .await;
+    if peer_result.is_err() {
+        let snapshot = timeout(scaled(Duration::from_secs(1)), async {
+            (
+                client.status(first.id).await,
+                client.observe_storage(first.id).await,
+                client.status(peer.id).await,
+                client.observe_storage(peer.id).await,
+            )
+        })
+        .await;
+        panic!("committing the first Run must wake the original peer reader: {snapshot:?}");
+    }
     wait_head(&client, peer.id, 7, 7).await;
 }
 
