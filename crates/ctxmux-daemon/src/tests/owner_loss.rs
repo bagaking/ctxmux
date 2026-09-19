@@ -83,7 +83,8 @@ async fn owner_loss_case(loss: Option<ActorLossPoint>, point: CreationHookPoint)
             .unwrap();
         hook.release();
     }
-    let failure = tokio::time::timeout(Duration::from_secs(5), request)
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let failure = tokio::time::timeout_at(deadline, request)
         .await
         .unwrap()
         .unwrap()
@@ -148,14 +149,26 @@ async fn owner_loss_case(loss: Option<ActorLossPoint>, point: CreationHookPoint)
         let mut expected = b"ready\n".to_vec();
         expected.extend_from_slice(bytes);
         expect_original_raw(&server.client, run, &expected).await;
-        let observation = server
-            .client
-            .observe_storage(run.id)
-            .await
-            .unwrap()
-            .1
-            .persistence
-            .unwrap();
+        // Losing the original RPC proves no commit outcome. The writer's
+        // actual thread exit may still be completing on the same owner.
+        let observation = tokio::time::timeout_at(deadline, async {
+            loop {
+                let observation = server
+                    .client
+                    .observe_storage(run.id)
+                    .await
+                    .unwrap()
+                    .1
+                    .persistence
+                    .unwrap();
+                if loss.is_none() || observation.actor_stopped {
+                    break observation;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the original writer must actually exit within the existing deadline");
         assert_eq!(observation.actor_stopped, loss.is_some());
         if loss.is_some() {
             assert_eq!(observation.committed_output_bytes, old_head);
