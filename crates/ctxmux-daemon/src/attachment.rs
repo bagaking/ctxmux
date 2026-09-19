@@ -1489,19 +1489,27 @@ mod tests {
             );
             let (writer, reader) = tokio::net::UnixStream::pair().unwrap();
             if close_peer {
-                // A concurrent fork can still hold the peer until it execs.
-                // Shut down the socket itself before testing the failed send.
+                // Darwin can still accept a write after peer shutdown. Prime
+                // readiness and also close our own write half, so cancellation
+                // reaches a real failed write even during a concurrent fork.
+                writer.writable().await.unwrap();
                 rustix::net::shutdown(&reader, rustix::net::Shutdown::Both).unwrap();
+                rustix::net::shutdown(&writer, rustix::net::Shutdown::Write).unwrap();
             }
             let mut wire = tokio_util::codec::Framed::new(writer, super::super::codec());
             let mut peer = tokio_util::codec::Framed::new(reader, super::super::codec());
             let mut controls = super::ControlState::default();
-            let result = super::cancel_unadmitted_after_observation_close(
-                &mut wire,
-                &mut controls,
-                &mut admissions,
+            let result = tokio::time::timeout(
+                Duration::from_secs(5),
+                super::cancel_unadmitted_after_observation_close(
+                    &mut wire,
+                    &mut controls,
+                    &mut admissions,
+                ),
             )
             .await;
+            let result =
+                result.expect("cancellation must finish on both open and closed transports");
             if close_peer {
                 assert!(result.is_err(), "closed transport is a real failed send");
             } else {
