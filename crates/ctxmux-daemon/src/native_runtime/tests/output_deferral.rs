@@ -167,7 +167,7 @@ async fn shared_journal_wait_keeps_service_and_original_pty_bytes() {
     let mut read_turn = |entries: &mut [_], ready: &mut _| {
         read_ready_outputs(entries, ready, resources, &mut fair_start, || Ok(false)).unwrap();
     };
-    let journal = run.durable_output.get().unwrap().published();
+    let journal = run.durable_output().unwrap().published();
     let held = crate::mutex_lock(journal);
     read_turn(&mut entries, &mut ready);
     assert!(entries[0].output.as_ref().unwrap().pause == Some(OutputPause::ReadableJournal));

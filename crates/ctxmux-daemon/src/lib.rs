@@ -2144,6 +2144,11 @@ impl Drop for PersistentPublicationOwner<'_> {
                 Err(failure) => self.retain_aborted(&failure),
             }
         }
+        if self.phase == PersistentPublicationPhase::NotCommitted
+            && let Some((_, pending)) = &self.pending
+        {
+            pending.confirm_output_rollback();
+        }
         if matches!(
             self.phase,
             PersistentPublicationPhase::Deciding | PersistentPublicationPhase::CommittedUnpublished
@@ -2815,6 +2820,7 @@ impl RunManager {
                     if receipt.disposition() == StartDisposition::NotCommitted =>
                 {
                     let PendingPersistence::Admission {
+                        pending: original,
                         reservation,
                         flight,
                         ..
@@ -2822,6 +2828,10 @@ impl RunManager {
                     else {
                         unreachable!()
                     };
+                    if let Some(original) = original {
+                        original.confirm_output_rollback();
+                        drop(original);
+                    }
                     drop(reservation);
                     drop(flight);
                 }
@@ -3116,6 +3126,7 @@ impl RunManager {
             );
             hook.pause_once(CreationHookPoint::AfterSpawn);
             hook.pause_once(CreationHookPoint::AfterSpawnWithRunHold);
+            hook.pause_once(CreationHookPoint::PanicAfterSpawn);
         }
         let committed = match publication.commit() {
             PersistentStartCompletion::Committed(committed) => committed,
@@ -4149,9 +4160,8 @@ struct Run {
     persistence_unlocked: Notify,
     persistence_transition: Mutex<()>,
     persistence: Mutex<PersistenceBinding>,
-    /// Shares the actor's output facts without waiting for the persistence
-    /// publication transition. Initialize all observations at one boundary.
-    durable_output: OnceLock<persistence::OutputBinding>,
+    /// The creation outcome and durable output facts share one publication boundary.
+    output_publication: OnceLock<OutputPublication>,
     published_output_pressure: AtomicBool,
     attachments: AtomicUsize,
     qualification_stats: QualificationStats,
@@ -4460,6 +4470,12 @@ impl LiveEventOwner {
     fn cursor(&self) -> LiveEventCursor {
         mutex_lock(&self.state).cursor
     }
+}
+
+/// The private PTY has no durable output owner until the creation transaction settles.
+enum OutputPublication {
+    Durable(persistence::OutputBinding),
+    RolledBack,
 }
 
 /// Native persistence publication stays private until both durable COMMIT and
@@ -4863,7 +4879,7 @@ impl Run {
             output_unlocked: Notify::new(),
             persistence_unlocked: Notify::new(),
             persistence_transition: Mutex::new(()),
-            durable_output: OnceLock::new(),
+            output_publication: OnceLock::new(),
             published_output_pressure: AtomicBool::new(false),
             persistence: Mutex::new(PersistenceBinding::Disabled),
             attachments: AtomicUsize::new(0),
@@ -5190,7 +5206,7 @@ impl Run {
             output_unlocked: Notify::new(),
             persistence_unlocked: Notify::new(),
             persistence_transition: Mutex::new(()),
-            durable_output: OnceLock::new(),
+            output_publication: OnceLock::new(),
             published_output_pressure: AtomicBool::new(false),
             persistence: Mutex::new(match config.persistence_mode {
                 PersistenceMode::MemoryOnly => PersistenceBinding::Disabled,
@@ -5290,7 +5306,7 @@ impl Run {
             output_unlocked: Notify::new(),
             persistence_unlocked: Notify::new(),
             persistence_transition: Mutex::new(()),
-            durable_output: OnceLock::new(),
+            output_publication: OnceLock::new(),
             published_output_pressure: AtomicBool::new(false),
             persistence: Mutex::new(PersistenceBinding::Disabled),
             attachments: AtomicUsize::new(0),
@@ -5473,7 +5489,7 @@ impl Run {
             output_unlocked: Notify::new(),
             persistence_unlocked: Notify::new(),
             persistence_transition: Mutex::new(()),
-            durable_output: OnceLock::new(),
+            output_publication: OnceLock::new(),
             published_output_pressure: AtomicBool::new(false),
             persistence: Mutex::new(PersistenceBinding::Active(persistence)),
             attachments: AtomicUsize::new(0),
@@ -5611,7 +5627,7 @@ impl Run {
             output_unlocked: Notify::new(),
             persistence_unlocked: Notify::new(),
             persistence_transition: Mutex::new(()),
-            durable_output: OnceLock::new(),
+            output_publication: OnceLock::new(),
             published_output_pressure: AtomicBool::new(false),
             persistence: Mutex::new(PersistenceBinding::Active(persistence)),
             attachments: AtomicUsize::new(0),
@@ -5753,8 +5769,7 @@ impl Run {
         let pressured = admission_pressure
             .unwrap_or_else(|| self.published_output_pressure.load(Ordering::Relaxed))
             || self
-                .durable_output
-                .get()
+                .durable_output()
                 .is_some_and(persistence::OutputBinding::has_capacity_debt);
         if self
             .published_output_pressure
@@ -5784,8 +5799,7 @@ impl Run {
             state: mutex_lock(&self.state).clone(),
             latest_output_bytes: output.latest_output_bytes,
             durable_output_bytes: self
-                .durable_output
-                .get()
+                .durable_output()
                 .map(persistence::OutputBinding::committed),
             first_available_byte: output.first_available_byte,
             attachments: self.attachments.load(Ordering::Acquire),
@@ -6398,7 +6412,7 @@ impl Run {
         // A crash-recovered terminal Run can still own publicly visible
         // replay above the committed cursor. Its original storage debt remains
         // funded until completion, so automatic collection cannot consume it.
-        if let Some(output) = self.durable_output.get()
+        if let Some(output) = self.durable_output()
             && output.committed() < self.output.snapshot().latest_output_bytes
         {
             return None;
@@ -6466,10 +6480,17 @@ impl Run {
         };
     }
 
+    fn durable_output(&self) -> Option<&persistence::OutputBinding> {
+        match self.output_publication.get()? {
+            OutputPublication::Durable(binding) => Some(binding),
+            OutputPublication::RolledBack => None,
+        }
+    }
+
     fn bind_durable_output(&self, persistence: &PersistentRun) {
         assert!(
-            self.durable_output
-                .set(persistence.output_binding())
+            self.output_publication
+                .set(OutputPublication::Durable(persistence.output_binding()))
                 .is_ok(),
             "one committed output owner per Run"
         );
@@ -7838,6 +7859,7 @@ fn cleanup_failed_persistent_creation(
     } else {
         ErrorCode::Persistence
     };
+    pending.confirm_output_rollback();
     let storage_failure = Some(failure.storage_failure());
     let mut error = ProtocolError::new(code, failure.into_error().to_string());
     error.storage_failure = storage_failure;
@@ -9500,7 +9522,7 @@ mod tests {
             output_unlocked: Notify::new(),
             persistence_unlocked: Notify::new(),
             persistence_transition: Mutex::new(()),
-            durable_output: OnceLock::new(),
+            output_publication: OnceLock::new(),
             published_output_pressure: AtomicBool::new(false),
             persistence: Mutex::new(PersistenceBinding::Disabled),
             attachments: std::sync::atomic::AtomicUsize::new(0),
@@ -13765,7 +13787,7 @@ mod tests {
             output_unlocked: Notify::new(),
             persistence_unlocked: Notify::new(),
             persistence_transition: Mutex::new(()),
-            durable_output: OnceLock::new(),
+            output_publication: OnceLock::new(),
             published_output_pressure: AtomicBool::new(false),
             persistence: Mutex::new(PersistenceBinding::Disabled),
             attachments: AtomicUsize::new(0),

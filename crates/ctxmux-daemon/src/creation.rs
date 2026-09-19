@@ -701,6 +701,21 @@ impl PendingPublication {
             .expect("pending publication retains its Run until disposition")
     }
 
+    /// Only the creation transaction's original owner can prove that this
+    /// private output will never acquire its journal. A generic cleanup or
+    /// Drop can also run while COMMIT is still unresolved.
+    pub(crate) fn confirm_output_rollback(&self) {
+        let run = self.run();
+        assert!(
+            run.output_publication
+                .set(super::OutputPublication::RolledBack)
+                .is_ok()
+        );
+        if let Some(native) = &run.native_runs {
+            native.owner_wake().wake();
+        }
+    }
+
     /// Complete explicit rollback or transfer the still-owned publication.
     ///
     /// The caller receives the original cleanup failure while this owner keeps

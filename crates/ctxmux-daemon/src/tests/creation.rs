@@ -3445,14 +3445,24 @@ async fn rejected_persistent_fork_cleans_only_the_unpublished_child() {
         .create(
             CreateOperationKey::new("fork-parent").unwrap(),
             CreationRequest::Start {
-                spec: long_running_spec(),
+                spec: RunSpec {
+                    program: "/bin/sh".into(),
+                    args: vec![
+                        "-c".into(),
+                        "stty -echo; printf ROOT; IFS= read -r x; printf '%s' \"$x\"; exec cat"
+                            .into(),
+                    ],
+                    ..long_running_spec()
+                },
             },
         )
         .await
         .expect("publish a small live parent");
     let sentinel = UnrelatedProcess::spawn();
     let operation_key = CreateOperationKey::new("rejected-fork-owner").unwrap();
-    let spec = hup_ignoring_marker_spec(&marker);
+    let mut spec = hup_ignoring_marker_spec(&marker);
+    // The marker now proves startup bytes are already in the private PTY.
+    spec.args[1].insert_str(0, "printf PRIVATE; ");
     persistence.fail_next_start_before_commit();
     hook.arm();
     let fork_manager = Arc::clone(&manager);
@@ -3505,13 +3515,127 @@ async fn rejected_persistent_fork_cleans_only_the_unpublished_child() {
     assert!(!persistence.is_failed());
     hook.release_captured_runs();
     wait_for_rejected_children_reaped(&manager, &marker).await;
+    retry_rolled_back_fork(&manager, parent.id, operation_key, spec, &marker).await;
+    let original = manager.get(parent.id).unwrap();
+    assert_eq!(original.pid, parent.pid);
+    wait_for_exact_startup_output(&original, b"ROOT").await;
+    original.input(b"-neighbor\n".to_vec()).await.unwrap();
+    wait_for_exact_startup_output(&original, b"ROOT-neighbor").await;
+    original.stop().await.unwrap();
     manager
-        .get(parent.id)
-        .unwrap()
-        .stop()
-        .await
-        .expect("stop retained parent");
+        .shutdown_owned_controls(Duration::from_secs(5))
+        .unwrap();
     assert!(process_exists(sentinel.pid()));
+}
+
+async fn retry_rolled_back_fork(
+    manager: &Arc<RunManager>,
+    parent: RunId,
+    operation_key: CreateOperationKey,
+    spec: RunSpec,
+    marker: &std::path::Path,
+) {
+    let original_pid = read_marker_pids(marker)[0];
+    let replacement = manager
+        .create(
+            operation_key,
+            CreationRequest::Fork {
+                parent,
+                plan: ForkPlan::LevelB { spec },
+            },
+        )
+        .await
+        .expect("the original key admits a new fork after confirmed rollback");
+    assert_eq!(
+        wait_for_marker_pids(marker, 2).await,
+        [original_pid, replacement.pid.unwrap()]
+    );
+    let replacement = manager.get(replacement.id).unwrap();
+    wait_for_exact_startup_output(&replacement, b"PRIVATE").await;
+    replacement.stop().await.unwrap();
+}
+
+async fn wait_for_exact_startup_output(run: &Run, expected: &[u8]) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while run.output.snapshot().latest_output_bytes < expected.len() as u64 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("original child output becomes visible");
+    assert_eq!(
+        replay_bytes(&mutex_lock(&run.output).replay(0).chunks),
+        expected
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn before_commit_unwind_retires_private_output_only_after_original_rollback() {
+    for deferred in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let marker = temp.path().join("children");
+        let (persistence, recovered) = Persistence::open(temp.path().join("state")).unwrap();
+        let (hook, mut reached) = creation_hook(CreationHookPoint::PanicAfterSpawn, true);
+        let manager = Arc::new(RunManager {
+            creation_hook: Some(Arc::clone(&hook)),
+            ..RunManager::persistent(persistence.clone(), recovered)
+        });
+        let key = CreateOperationKey::new("unwind-private-output").unwrap();
+        let mut spec = marker_spec(&marker, true);
+        spec.args[1].insert_str(0, "printf ORIGINAL; ");
+        let request = CreationRequest::Start { spec };
+        let creation = tokio::spawn({
+            let manager = manager.clone();
+            let key = key.clone();
+            let request = request.clone();
+            async move { manager.create(key, request).await }
+        });
+        wait_for_spawned_marker(&mut reached, &marker, 1).await;
+        let original_pid = read_marker_pids(&marker)[0];
+        if deferred {
+            persistence.hold_original_rollback_for_test();
+        }
+        hook.release();
+        assert!(creation.await.unwrap().is_err());
+        if deferred {
+            {
+                let pending = mutex_lock(&manager.pending_persistence);
+                let [
+                    crate::PendingPersistence::Admission {
+                        pending: Some(original),
+                        receipt,
+                        ..
+                    },
+                ] = pending.as_slice()
+                else {
+                    panic!("original undecided creation must retain its private owner");
+                };
+                assert_ne!(receipt.disposition(), crate::StartDisposition::NotCommitted);
+                assert!(original.run().published_output.get().is_none());
+            }
+            persistence.release_original_rollback_for_test();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !mutex_lock(&manager.pending_persistence).is_empty() {
+                    manager.advance_pending_persistence();
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the original actor confirms its rollback");
+        }
+        wait_for_rejected_children_reaped(&manager, &marker).await;
+        let admitted = manager.create(key, request).await.unwrap();
+        assert_eq!(
+            wait_for_marker_pids(&marker, 2).await,
+            [original_pid, admitted.pid.unwrap()]
+        );
+        let replacement = manager.get(admitted.id).unwrap();
+        wait_for_exact_startup_output(&replacement, b"ORIGINAL").await;
+        replacement.stop().await.unwrap();
+        manager
+            .shutdown_owned_controls(Duration::from_secs(5))
+            .unwrap();
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

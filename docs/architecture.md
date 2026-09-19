@@ -677,7 +677,10 @@ The important guarantees are behavioral, not implied by lock types.
   lookup owner. The retained Run and successful key mapping share one registry lock;
   a failed unpublished launch releases its private Run and exact-key fence only
   after the daemon-wide cleanup owner proves reap and all output, lifecycle, control,
-  input, and Run owners are quiescent. Until then, a matching retry reports
+  input, and Run owners are quiescent. A confirmed rollback allows the original
+  Native reader to close a reaped, never-published child's private PTY. While
+  the transaction is unresolved, its original reader keeps any startup bytes
+  for the eventual publication. Until cleanup finishes, a matching retry reports
   temporary Backend unavailability, conflicting reuse reports
   `creation_conflict`, and unrelated keys can use released stripes and launch
   permits. A matching published Fork retry is resolved before current parent

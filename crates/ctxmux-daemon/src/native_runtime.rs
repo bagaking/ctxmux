@@ -1751,17 +1751,30 @@ fn queue_ready_terminals(
     mut probe_output: impl FnMut(&File) -> rustix::io::Result<PollFlags>,
 ) {
     for entry in entries {
-        let drain_expired = entry
-            .terminal
-            .as_ref()
-            .is_some_and(|terminal| Instant::now() >= terminal.deadline);
+        let Some(terminal) = &entry.terminal else {
+            continue;
+        };
+        let run = entry.run.upgrade();
+        if entry.output.is_some()
+            && let Some(run) = &run
+            && matches!(
+                run.output_publication.get(),
+                Some(crate::OutputPublication::RolledBack)
+            )
+        {
+            // The child has been reaped and its creation transaction rolled back.
+            // Those private bytes can no longer acquire a durable output owner.
+            run.native_output_closed(None);
+            entry.output = None;
+        }
+        let drain_expired = Instant::now() >= terminal.deadline;
         let ready = entry.output.is_none() || drain_expired;
         if !ready {
             continue;
         }
         if drain_expired && let Some(output) = &entry.output {
             let events = probe_output(&output.reader);
-            let Some(run) = entry.run.upgrade() else {
+            let Some(run) = &run else {
                 continue;
             };
             // Linux can sample readable data just before the slave sends its
@@ -1770,7 +1783,7 @@ fn queue_ready_terminals(
             // Darwin poll includes POLLIN at EOF and uses the admitted read.
             let drained = cfg!(target_os = "linux")
                 && run.persistence_mode == crate::PersistenceMode::PersistentCapable
-                && run.durable_output.get().is_none()
+                && run.output_publication.get().is_none()
                 && events == Ok(PollFlags::HUP)
                 && probe_output(&output.reader) == Ok(PollFlags::HUP);
             if drained {
@@ -1806,7 +1819,7 @@ fn queue_ready_terminals(
         let Some(terminal) = entry.terminal.take() else {
             continue;
         };
-        if let Some(run) = entry.run.upgrade() {
+        if let Some(run) = run {
             queued.push_back(WorkerJob::Finalize(FinalizeJob {
                 run,
                 state: terminal.state,
