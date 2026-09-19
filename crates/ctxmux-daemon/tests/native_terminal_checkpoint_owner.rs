@@ -592,6 +592,11 @@ async fn native_planned_exec_keeps_known_state_same_daemon_pid_child_pty_and_inp
 }
 #[tokio::test]
 async fn planned_exec_keeps_acknowledged_resizes_when_only_disk_retains_the_original_tail() {
+    check_retained_resize(None).await;
+    check_retained_resize(Some(TerminalReplyProfile::NativeDsrDa)).await;
+}
+
+async fn check_retained_resize(profile: Option<TerminalReplyProfile>) {
     let tail = b"\x1b]0;an unfinished title that crosses the short hot window";
     let expected = [b"READY".as_slice(), tail].concat();
     for hot in [expected.len(), b"READY".len()] {
@@ -600,7 +605,9 @@ async fn planned_exec_keeps_acknowledged_resizes_when_only_disk_retains_the_orig
         });
         let daemon = Daemon::with_resources(true, Some(&limits.to_string())).await;
         let client = &daemon.client;
-        let run = client.start(seed_pressure_spec()).await.unwrap();
+        let mut launch = seed_pressure_spec();
+        launch.terminal_replies = profile;
+        let run = client.start(launch).await.unwrap();
         let peer = client.start(seed_pressure_spec()).await.unwrap();
         wait_for_committed_output(client, run.id, 5).await;
         let (view, anchor) = client.attach_terminal(run.id, 0).await.unwrap();
@@ -664,6 +671,7 @@ async fn planned_exec_keeps_acknowledged_resizes_when_only_disk_retains_the_orig
             .await;
         let (history, saved) = client.attach_terminal(run.id, 0).await.unwrap();
         assert_eq!(saved.resize_revision, 2);
+        assert_eq!(saved.run.current_size, Some(next));
         let mut parser = restore(&saved);
         assert_eq!(parser.screen().size(), (next.rows, next.cols));
         assert!(!parser.is_ground());
@@ -981,7 +989,7 @@ while byte := os.read(0, 1):
     expect_raw_output(&daemon.client, neighbour.id, b"READY").await;
     expect_raw_output(&daemon.client, run.id, b"READY").await;
     let command = |key, expected_byte, cursor_policy, byte| RecoverableInput {
-        daemon_instance: runtime.daemon_instance_id.clone(),
+        daemon_instance: runtime.daemon_instance_id,
         operation_key: InputOperationKey::new(key).unwrap(),
         id: run.id,
         expected_byte,
@@ -1656,4 +1664,100 @@ while byte := os.read(0, 1):
         }]
     );
     daemon.stop_run(run.id).await;
+}
+
+#[tokio::test]
+async fn archive_and_exec_preserve_zero_input_coverage_and_confirmed_geometry() {
+    let limits = r#"{"input_queue_bytes":1,"input_result_entries":1}"#;
+    let daemon = Daemon::with_resources(true, Some(limits)).await;
+    let client = &daemon.client;
+    let original = client.runtime_info().await.unwrap();
+    let release = daemon.directory.path().join("exit");
+    let size = TerminalSize {
+        cols: 101,
+        rows: 37,
+    };
+    let mut histories = Vec::new();
+    for (data, first) in [
+        (b"ABCD".as_slice(), 0),
+        (b"\x1b[5n", 0),
+        (b"\x1b[5n\x1b[5n", 4),
+    ] {
+        let mut launch = seed_pressure_spec();
+        launch.terminal_replies = Some(TerminalReplyProfile::NativeDsrDa);
+        launch.args = vec![
+            "-c".into(),
+            r"
+import os, sys, time, tty
+tty.setraw(0)
+os.write(1, sys.argv[1].encode())
+while not os.path.exists(sys.argv[2]):
+    time.sleep(.01)
+"
+            .into(),
+            String::from_utf8(data.to_vec()).unwrap(),
+            release.to_str().unwrap().into(),
+        ];
+        let run = client.start(launch).await.unwrap();
+        wait_for_committed_output(client, run.id, data.len() as u64).await;
+        client.resize(run.id, size).await.unwrap();
+        let (_, live) = client.observe_terminal_replies(run.id, 0).await.unwrap();
+        assert_eq!(live.applied_input_bytes, 0);
+        assert_eq!(live.through_output_byte, data.len() as u64);
+        assert_eq!(live.covers_after_output_byte, first);
+        if data == b"ABCD" {
+            assert!(live.replies.is_empty());
+        } else {
+            assert_eq!(
+                live.replies,
+                [TerminalReplyReceipt {
+                    query_end_byte: data.len() as u64,
+                    outcome: TerminalReplyOutcome::NotApplied {},
+                }]
+            );
+        }
+        histories.push((run, live, data));
+    }
+    std::fs::write(&release, []).unwrap();
+    for round in 0..=1 {
+        // Observe the actual archive boundary before reading a receipt
+        // repopulates the resident cache.
+        timeout(Duration::from_secs(5), async {
+            loop {
+                let runs = client.list().await.unwrap();
+                if runs.len() == histories.len()
+                    && runs
+                        .iter()
+                        .all(|r| !r.state.is_running() && r.retained_output_bytes == 0)
+                {
+                    break;
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        if round == 1 {
+            daemon.sighup();
+            daemon
+                .wait_log("adopted inherited listener for handoff")
+                .await;
+        }
+        for (run, live, data) in &histories {
+            let info = client.status(run.id).await.unwrap();
+            assert_eq!(info.pid, run.pid);
+            assert_eq!(info.current_size, Some(size));
+            let (identity, observation) = client.observe_terminal_replies(run.id, 0).await.unwrap();
+            assert_eq!(identity, original);
+            assert_eq!(&observation, live);
+            let (history, snapshot) = client.attach(run.id, 0).await.unwrap();
+            assert!(!snapshot.run.state.is_running());
+            assert_eq!(original_bytes(&snapshot), *data);
+            drop(history);
+            assert_eq!(
+                client.status(run.id).await.unwrap().current_size,
+                Some(size)
+            );
+        }
+    }
 }

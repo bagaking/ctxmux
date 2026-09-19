@@ -14119,13 +14119,8 @@ mod tests {
             ]
         );
         let manual = clients[0].input(runs[0].id, b"z".to_vec()).await.unwrap();
-        assert_eq!(
-            manual.receipt.range,
-            AppliedInputRange {
-                start_byte: 6,
-                end_byte: 7
-            }
-        );
+        assert_eq!(manual.receipt.range.start_byte, 6);
+        assert_eq!(manual.receipt.range.end_byte, 7);
         expected.extend_from_slice(b"A:z\n");
         expect_original_raw(&clients[0], &runs[0], &expected).await;
         for (client, run) in clients.iter().zip(&runs) {
