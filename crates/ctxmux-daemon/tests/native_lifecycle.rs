@@ -6309,3 +6309,168 @@ async fn a_returned_stop_leaves_the_run_immediately_removable() {
             .unwrap_or_else(|error| panic!("attempt {attempt}: remove after Stop: {error}"));
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one original two-Run lifetime proves writer exclusion, same-owner recovery and exact cold replay"
+)]
+async fn original_owner_resumes_output_after_external_writer_release() {
+    let mut daemon = TestDaemon::start_persistent().await;
+    Arc::get_mut(&mut daemon.directory)
+        .expect("fresh fixture owns its directory")
+        .disable_cleanup(true);
+    eprintln!("WRITER_CONTENTION_FIXTURE {:?}", daemon.directory.path());
+    let identity = daemon.client.runtime_info().await.unwrap();
+    let daemon_pid = daemon.child.id();
+    let mut originals = Vec::new();
+    for _ in 0..2 {
+        let run = daemon.client.start(interactive_shell()).await.unwrap();
+        let (mut view, snapshot) = daemon.client.attach(run.id, 0).await.unwrap();
+        let mut bytes = replay_bytes(&snapshot.replay.chunks);
+        let mut cursor = snapshot.replay.latest_output_bytes;
+        wait_for_output(&mut view, &mut bytes, &mut cursor, b"READY").await;
+        daemon
+            .client
+            .input(run.id, b"before-lock\n".to_vec())
+            .await
+            .unwrap();
+        wait_for_output(&mut view, &mut bytes, &mut cursor, b"OUT:before-lock").await;
+        originals.push((run, view, bytes, cursor));
+    }
+    let writer =
+        rusqlite::Connection::open(daemon.directory.path().join("state/state.sqlite3")).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    for (run, view, bytes, cursor) in &mut originals {
+        daemon
+            .client
+            .input(run.id, b"locked\n".to_vec())
+            .await
+            .unwrap();
+        wait_for_output(view, bytes, cursor, b"OUT:locked").await;
+        let status = daemon.client.status(run.id).await.unwrap();
+        assert_eq!(status.pid, run.pid);
+        assert_eq!(status.state, RunState::Running);
+    }
+    let blocked = timeout(scaled(Duration::from_secs(5)), async {
+        loop {
+            let (_, observed) = daemon
+                .client
+                .observe_storage(originals[0].0.id)
+                .await
+                .unwrap();
+            if observed
+                .persistence
+                .as_ref()
+                .and_then(|owner| owner.storage_failure.as_ref())
+                .and_then(|failure| failure.sqlite_primary_code)
+                == Some(rusqlite::ffi::SQLITE_BUSY)
+            {
+                break observed;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("real external SQLite writer must expose its original BUSY result");
+    eprintln!(
+        "WRITER_CONTENTION_BLOCKED {}",
+        serde_json::json!({
+            "identity": identity, "daemonPid": daemon_pid,
+            "runs": originals.iter().map(|(run,_,_,cursor)|serde_json::json!({"id":run.id,"pid":run.pid,"observedCursor":cursor})).collect::<Vec<_>>(),
+            "observation": blocked,
+        })
+    );
+    assert!(!blocked.persistence.as_ref().unwrap().actor_stopped);
+    assert!(
+        blocked
+            .persistence
+            .as_ref()
+            .unwrap()
+            .first_failure
+            .is_none()
+    );
+    writer.execute_batch("ROLLBACK").unwrap();
+    drop(writer);
+    let mut last = Vec::new();
+    let resumed = timeout(scaled(Duration::from_secs(5)), async {
+        loop {
+            let mut complete = true;
+            last.clear();
+            for (run, _, _, cursor) in &originals {
+                let (_, observed) = daemon.client.observe_storage(run.id).await.unwrap();
+                let saved = observed.persistence.as_ref().unwrap();
+                assert!(!saved.actor_stopped);
+                complete &= saved.committed_output_bytes >= *cursor
+                    && saved.storage_failure.is_none()
+                    && saved.first_failure.is_none();
+                last.push(serde_json::json!({"runId":run.id,"requiredCursor":cursor,"observation":observed}));
+            }
+            if complete { break; }
+            sleep(Duration::from_millis(10)).await;
+        }
+    }).await;
+    eprintln!(
+        "WRITER_CONTENTION_RELEASED {}",
+        serde_json::json!({"completed":resumed.is_ok(),"originalDaemonPid":daemon_pid,"last":last})
+    );
+    resumed.expect("same original persistence owner must commit retained bytes after writer release without another Input");
+    let after = daemon.client.runtime_info().await.unwrap();
+    assert_eq!(after.runtime_id, identity.runtime_id);
+    assert_eq!(after.daemon_instance_id, identity.daemon_instance_id);
+    assert_eq!(daemon.child.id(), daemon_pid);
+    let expected = b"READY\r\nbefore-lock\r\nOUT:before-lock\r\nlocked\r\nOUT:locked\r\n";
+    for (run, _, _, _) in &originals {
+        let status = daemon.client.status(run.id).await.unwrap();
+        assert_eq!(status.pid, run.pid);
+        assert_eq!(status.state, RunState::Running);
+        let (_, saved) = daemon.client.attach(run.id, 0).await.unwrap();
+        assert_eq!(replay_bytes(&saved.replay.chunks), expected);
+        assert_eq!(saved.replay.latest_output_bytes, expected.len() as u64);
+        assert!(!saved.replay.truncated);
+    }
+
+    // The original actor already acknowledged all bytes before shutdown.
+    // Cold recovery verifies durable bytes, not merely the live hot buffer.
+    daemon.wait_for_interrupt_shutdown().unwrap();
+    let exited = daemon.child.wait().unwrap();
+    assert!(exited.success());
+    eprintln!(
+        "WRITER_CONTENTION_COLD_BOUNDARY {}",
+        serde_json::json!({"originalDaemonPid":daemon_pid,"exit":exited.to_string(),"directory":daemon.directory.path()})
+    );
+    let directory = Arc::clone(&daemon.directory);
+    let socket = daemon.client.socket_path().to_path_buf();
+    let ids = originals
+        .iter()
+        .map(|(run, _, _, _)| run.id)
+        .collect::<Vec<_>>();
+    drop(originals);
+    // The original directory remains retained until cold recovery is verified.
+    drop(daemon);
+    let child = Command::new(env!("CARGO_BIN_EXE_ctxmuxd"))
+        .arg("--socket")
+        .arg(&socket)
+        .arg("--state-dir")
+        .arg(directory.path().join("state"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut recovered = TestDaemon::from_spawned(child, directory, socket).await;
+    let cold = recovered.client.runtime_info().await.unwrap();
+    assert_eq!(cold.runtime_id, identity.runtime_id);
+    assert_ne!(cold.daemon_instance_id, identity.daemon_instance_id);
+    for id in ids {
+        let (_, saved) = recovered.client.attach(id, 0).await.unwrap();
+        assert_eq!(saved.run.id, id);
+        assert_eq!(replay_bytes(&saved.replay.chunks), expected);
+        assert!(!saved.replay.truncated);
+        assert_eq!(saved.run.durable_output_bytes, Some(expected.len() as u64));
+        assert_ne!(saved.run.state, RunState::Running);
+    }
+    Arc::get_mut(&mut recovered.directory)
+        .expect("cold fixture owns the original directory")
+        .disable_cleanup(false);
+}

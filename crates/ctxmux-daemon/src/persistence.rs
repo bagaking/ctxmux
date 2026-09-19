@@ -15850,6 +15850,69 @@ mod tests {
     }
 
     #[test]
+    fn maintenance_writer_contention_never_applies_before_acquiring_the_writer() {
+        let temp = TempDir::new().unwrap();
+        let state_dir = temp.path().join("state");
+        let (mut store, _) = StateStore::open(
+            &state_dir,
+            &AdmissionLimits::OPERATIONAL,
+            None,
+            Arc::new(PersistenceTestHooks::default()),
+        )
+        .unwrap();
+        let writer = Connection::open(state_dir.join("state.sqlite3")).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let mut applied = false;
+        let error = store
+            .commit_maintenance_batch_with_admission(
+                MaintenanceWitness::ActiveReplay,
+                false,
+                |_| {
+                    applied = true;
+                    Ok(false)
+                },
+            )
+            .unwrap_err()
+            .at(
+                StorageFailureStage::Append,
+                StorageTransactionOutcome::NotCommitted,
+            );
+        assert!(!applied, "the actual foreign writer excludes the SQL body");
+        assert!(store.connection.is_autocommit());
+        assert!(!store.reconciliation_pending());
+        assert!(error.is_capacity_debt());
+        assert!(error.requires_owner_recheck());
+        let detail = error.storage_failure().unwrap();
+        assert_eq!(detail.sqlite_primary_code, Some(rusqlite::ffi::SQLITE_BUSY));
+        assert_eq!(
+            detail.sqlite_extended_code,
+            Some(rusqlite::ffi::SQLITE_BUSY)
+        );
+        assert_eq!(detail.stage, Some(StorageFailureStage::Append));
+        assert_eq!(
+            detail.transaction_outcome,
+            StorageTransactionOutcome::NotCommitted
+        );
+
+        writer.execute_batch("ROLLBACK").unwrap();
+        drop(writer);
+        assert!(
+            !store
+                .commit_maintenance_batch_with_admission(
+                    MaintenanceWitness::ActiveReplay,
+                    false,
+                    |_| {
+                        applied = true;
+                        Ok(false)
+                    }
+                )
+                .unwrap()
+        );
+        assert!(applied, "the same connection can enter its original work");
+        assert!(store.connection.is_autocommit());
+    }
+
+    #[test]
     fn maintenance_active_rollback_proves_old_but_new_and_unknown_stay_fatal() {
         for outcome in ["active", "new", "hybrid", "unchanged", "read-failure"] {
             let temp = TempDir::new().unwrap();
