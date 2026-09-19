@@ -1235,6 +1235,15 @@ Memory-only mode does not advertise this capability.
 
 #### Recoverability and antifragility
 
+The page-admitted transaction owner distinguishes a typed SQLite `BUSY` at
+`BEGIN IMMEDIATE` with an inactive connection from transaction uncertainty.
+That refusal precedes its SQL body. It keeps original append/finalize bytes and
+credits as pending work, preserving the engine codes without a fatal latch,
+and uses the existing actor recheck/backoff to resume after the foreign writer
+leaves. No replacement store, actor, Run or client Input is required. This
+classification is local to transaction entry: active transactions, attempted
+`COMMIT`, corruption and foreign-store identity retain their existing fences.
+
 **可恢复、抗脆弱** are design requirements for the persistence owner. Recoverable
 means that, after a removable fault ends, the original owner can establish the
 outcome of its original work and resume the permitted operations without losing

@@ -1225,6 +1225,17 @@ busy retains its bounded-local-retry semantics. Non-transient I/O, replay
 conflicts, integrity and uncertain COMMIT still latch persistence and refuse
 later mutations.
 
+A typed SQLite `BUSY` refusal at the page-admitted transaction's `BEGIN
+IMMEDIATE`, with the original connection confirmed inactive, is temporary
+writer contention. The original actor retains accepted append/finalize work
+and its queue funding, exposes the original SQLite codes as current storage
+failure, and rechecks through its existing bounded owner backoff. It does not
+set the fatal first-failure latch. Releasing the foreign writer requires no
+new Input to resume those bytes. This classification does not cover an active
+transaction or a failed `COMMIT`; their original rollback and exact-outcome
+rules still apply. An indefinitely held writer keeps affected durable work
+pending while live controls and observations remain available.
+
 Public native `Backpressured` and `ServiceChanged` expose durable capacity debt,
 merged with existing PTY/memory pressure even for quiet live Runs with their own accepted debt. A small funding
 change alone does not publish `Serving`; original debt must actually settle.
