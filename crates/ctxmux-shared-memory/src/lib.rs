@@ -134,7 +134,8 @@ impl SharedMemory {
         Ok(())
     }
 
-    pub fn len(&self) -> usize {
+    /// Length in bytes of the live mapping.
+    pub fn byte_len(&self) -> usize {
         self.len
     }
 

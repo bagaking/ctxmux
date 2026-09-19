@@ -106,7 +106,7 @@ impl PublishedOutput {
             result.read_or_initialize(&mut memory)?;
             result.slots = usize::try_from(memory.load_cursor(SLOT_COUNT))
                 .ok()
-                .filter(|slots| *slots <= (memory.len() - HEADER) / SLOT_SIZE)
+                .filter(|slots| *slots <= (memory.byte_len() - HEADER) / SLOT_SIZE)
                 .ok_or_else(|| {
                     io::Error::new(ErrorKind::InvalidData, "invalid shared output slot count")
                 })?;
@@ -141,7 +141,7 @@ impl PublishedOutput {
     }
 
     fn read_or_initialize(&self, memory: &mut SharedMemory) -> io::Result<()> {
-        if memory.len() < HEADER {
+        if memory.byte_len() < HEADER {
             return Err(io::Error::new(
                 ErrorKind::InvalidData,
                 "short shared output header",
@@ -154,7 +154,9 @@ impl PublishedOutput {
             memory.store_cursor(DIRECTORY_DEVICE, self.device);
             memory.store_cursor(DIRECTORY_INODE, self.inode);
             memory.write_bytes(RUNTIME_ID, self.runtime.as_bytes());
-            let slots = self.slot_budget.min((memory.len() - HEADER) / SLOT_SIZE);
+            let slots = self
+                .slot_budget
+                .min((memory.byte_len() - HEADER) / SLOT_SIZE);
             memory.store_cursor(SLOT_COUNT, slots as u64);
             memory.store_cursor(0, MAGIC);
             return Ok(());
