@@ -1,10 +1,10 @@
 //! One-time conversion of a stopped schema-6 copy into the current store.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs::{self, File, OpenOptions},
     io::{self, Read, Seek, SeekFrom},
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::Path,
 };
 
@@ -136,7 +136,9 @@ fn convert_copy(source: &Path, snapshot: &Path, stage: &Path) -> Result<Conversi
     validate_replay_file_name(&replay_file)?;
     Uuid::parse_str(&epoch)?;
     let runtime_id: RuntimeId = runtime_id.parse()?;
-    validate_state_dir(&source.join(REPLAY_DIR))?;
+    let source_replay = source.join(REPLAY_DIR);
+    validate_state_dir(&source_replay)?;
+    validate_source_replay_geometry(&old, &source_replay)?;
 
     let replay = stage.join(REPLAY_DIR);
     prepare_replay_dir(&replay)?;
@@ -167,7 +169,7 @@ fn convert_copy(source: &Path, snapshot: &Path, stage: &Path) -> Result<Conversi
     let retained_bytes = copy_replay(
         &old,
         &transaction,
-        &source.join(REPLAY_DIR),
+        &source_replay,
         &replay,
         &replay_file,
         &mut runs,
@@ -232,6 +234,49 @@ fn copy_run_rows(old: &Connection, new: &Connection) -> Result<HashMap<String, R
         saved.insert(id, ReplayWindow { slot, next, end });
     }
     Ok(saved)
+}
+
+fn validate_source_replay_geometry(old: &Connection, replay: &Path) -> Result<()> {
+    // Packing rewrites physical offsets. Prove the source ranges are distinct
+    // across all Runs before the copy can obscure overlapping coordinates.
+    let mut read = old.prepare(
+        "SELECT data_file,data_offset,data_bytes FROM replay_chunks
+         ORDER BY data_file COLLATE BINARY,data_offset,ordinal",
+    )?;
+    let mut rows = read.query([])?;
+    let mut identities = HashSet::new();
+    let mut previous_file: Option<String> = None;
+    let mut previous_end = 0;
+    let mut file_size = 0;
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(0)?;
+        if previous_file.as_ref() != Some(&name) {
+            validate_replay_file_name(&name)?;
+            let path = replay.join(&name);
+            validate_state_file(&path)?;
+            let metadata = fs::symlink_metadata(&path)?;
+            ensure!(
+                identities.insert((metadata.dev(), metadata.ino())),
+                "source replay file {name:?} aliases another generation"
+            );
+            file_size = metadata.len();
+            previous_end = 0;
+        }
+        let offset = nonnegative_u64(row.get(1)?, "source extent file offset")?;
+        let bytes = nonnegative_u64(row.get(2)?, "source extent length")?;
+        ensure!(bytes > 0, "empty source replay extent in {name:?}");
+        let end = offset
+            .checked_add(bytes)
+            .context("source replay extent overflows its file offset")?;
+        ensure!(
+            offset >= previous_end,
+            "source replay extents overlap in {name:?} at byte {offset}"
+        );
+        ensure!(end <= file_size, "source replay is truncated in {name:?}");
+        previous_file = Some(name);
+        previous_end = end;
+    }
+    Ok(())
 }
 
 fn copy_replay(

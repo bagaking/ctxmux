@@ -1114,17 +1114,10 @@ async fn state_conversion_cli_publishes_only_complete_replay_and_keeps_the_sourc
     original.kill_and_wait();
 
     let database = source.join("state.sqlite3");
-    let raw = seed_schema_six_from_committed_run(&source, run.id, output.len());
+    let raw = seed_schema_six_from_committed_runs(&source, &[(run.id, output.len())]);
     assert_eq!(std::fs::read(&raw).unwrap(), output);
     let before = std::fs::read(&database).unwrap();
-    let convert = |to: &Path| {
-        std::process::Command::new(env!("CARGO_BIN_EXE_ctxmuxd"))
-            .arg("convert-state")
-            .arg(&source)
-            .arg(to)
-            .output()
-            .unwrap()
-    };
+    let convert = |to: &Path| convert_state_cli(&source, to);
 
     let lock = std::fs::File::open(source.join("state.lock")).unwrap();
     lock.try_lock().unwrap();
@@ -1179,9 +1172,115 @@ async fn state_conversion_cli_publishes_only_complete_replay_and_keeps_the_sourc
     assert_eq!(std::fs::read(database).unwrap(), before);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn state_conversion_rejects_overlapping_source_replay_and_accepts_adjacency() {
+    let tmp = TempDir::new().unwrap();
+    let source = tmp.path().join("old");
+    let destination = tmp.path().join("converted");
+    let socket = tmp.path().join("ctxmux.sock");
+    let mut original = Daemon::start(socket.clone(), &source).await;
+    let client = original.client();
+    let first = client.start(shell_spec("printf ABCDEFGH")).await.unwrap();
+    let peer = client.start(shell_spec("printf WXYZ")).await.unwrap();
+    assert_eq!(
+        wait_terminal(&client, first.id).await.durable_output_bytes,
+        Some(8)
+    );
+    assert_eq!(
+        wait_terminal(&client, peer.id).await.durable_output_bytes,
+        Some(4)
+    );
+    original.kill_and_wait();
+
+    let database = source.join("state.sqlite3");
+    let raw = seed_schema_six_from_committed_runs(&source, &[(first.id, 8), (peer.id, 4)]);
+    let payload = b"ABCDEFGHWXYZ";
+    std::fs::write(&raw, payload).unwrap();
+    let replay_file = raw.file_name().unwrap().to_str().unwrap();
+    let legacy = rusqlite::Connection::open(&database).unwrap();
+    legacy
+        .execute(
+            "UPDATE replay_chunks SET end_byte=4, data_bytes=4 WHERE ordinal=1",
+            [],
+        )
+        .unwrap();
+    legacy
+        .execute(
+            "INSERT INTO replay_chunks VALUES(3,?1,4,8,?2,4,4)",
+            rusqlite::params![first.id.to_string(), replay_file],
+        )
+        .unwrap();
+    drop(legacy);
+
+    let set_coordinate = |file, offset, ordinal| {
+        rusqlite::Connection::open(&database)
+            .unwrap()
+            .execute(
+                "UPDATE replay_chunks SET data_file=?1,data_offset=?2 WHERE ordinal=?3",
+                rusqlite::params![file, offset, ordinal],
+            )
+            .unwrap();
+    };
+    let assert_refusal = |error: &str| {
+        let before = std::fs::read(&database).unwrap();
+        let rejected = convert_state_cli(&source, &destination);
+        assert!(
+            !rejected.status.success(),
+            "published an overlapping source range"
+        );
+        assert!(
+            String::from_utf8_lossy(&rejected.stderr).contains(error),
+            "{}",
+            String::from_utf8_lossy(&rejected.stderr)
+        );
+        assert!(!destination.exists());
+        assert_eq!(std::fs::read(&database).unwrap(), before);
+        assert_eq!(std::fs::read(&raw).unwrap(), payload);
+    };
+    // The first case aliases a complete range in one Run. The second is a
+    // partial overlap between two Runs. Both have valid logical windows.
+    for (ordinal, overlap, correct) in [(3_i64, 0_i64, 4_i64), (2, 6, 8)] {
+        set_coordinate(replay_file, overlap, ordinal);
+        assert_refusal("source replay extents overlap");
+        set_coordinate(replay_file, correct, ordinal);
+    }
+
+    let alias = raw.with_file_name("alias.bin");
+    std::fs::hard_link(&raw, &alias).unwrap();
+    set_coordinate("alias.bin", 0, 2);
+    assert_refusal("aliases another generation");
+    assert_eq!(std::fs::read(alias).unwrap(), payload);
+    set_coordinate(replay_file, 8, 2);
+
+    // Consecutive physical ranges are valid even when ordinal order differs
+    // from file order. Both original Run IDs retain their exact bytes.
+    let accepted = convert_state_cli(&source, &destination);
+    assert!(
+        accepted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&accepted.stderr)
+    );
+    let receipt: serde_json::Value = serde_json::from_slice(&accepted.stdout).unwrap();
+    assert_eq!(receipt["retained_bytes"], payload.len());
+    let converted = Daemon::start(socket, &destination).await;
+    for (run, expected) in [(first, b"ABCDEFGH".as_slice()), (peer, b"WXYZ".as_slice())] {
+        let (_, snapshot) = converted.client().attach(run.id, 0).await.unwrap();
+        assert_eq!(replay_bytes(&snapshot.replay.chunks), expected);
+    }
+}
+
+fn convert_state_cli(source: &Path, destination: &Path) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_ctxmuxd"))
+        .arg("convert-state")
+        .arg(source)
+        .arg(destination)
+        .output()
+        .unwrap()
+}
+
 // Keep a real Run's committed metadata and Raw while projecting the legacy
 // tables in this test-owned copy. Packaged old daemons are exercised separately.
-fn seed_schema_six_from_committed_run(source: &Path, run: RunId, output_bytes: usize) -> PathBuf {
+fn seed_schema_six_from_committed_runs(source: &Path, runs: &[(RunId, usize)]) -> PathBuf {
     let database = source.join("state.sqlite3");
     let replay_file = {
         let connection = rusqlite::Connection::open(&database).unwrap();
@@ -1201,19 +1300,25 @@ fn seed_schema_six_from_committed_run(source: &Path, run: RunId, output_bytes: u
              PRAGMA user_version=6; UPDATE runtime_meta SET schema_version=6;",
             )
             .unwrap();
-        let bytes = i64::try_from(output_bytes).unwrap();
-        connection
-            .execute(
-                "UPDATE runs SET durable_output_bytes=?1, replay_bytes=?1",
-                [bytes],
-            )
-            .unwrap();
-        connection
-            .execute(
-                "INSERT INTO replay_chunks VALUES(1,?1,0,?2,?3,0,?2)",
-                rusqlite::params![run.to_string(), bytes, &replay_file],
-            )
-            .unwrap();
+        let mut offset = 0;
+        for (index, (run, output_bytes)) in runs.iter().enumerate() {
+            let ordinal = i64::try_from(index + 1).unwrap();
+            let id = run.to_string();
+            let bytes = i64::try_from(*output_bytes).unwrap();
+            connection
+                .execute(
+                    "UPDATE runs SET durable_output_bytes=?1, replay_bytes=?1 WHERE id=?2",
+                    rusqlite::params![bytes, &id],
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO replay_chunks VALUES(?1,?2,0,?3,?4,?5,?3)",
+                    rusqlite::params![ordinal, &id, bytes, &replay_file, offset],
+                )
+                .unwrap();
+            offset += bytes;
+        }
         replay_file
     };
     source.join("replay").join(replay_file)
