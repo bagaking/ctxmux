@@ -1442,14 +1442,13 @@ mod tests {
                 1
             );
             let (writer, reader) = tokio::net::UnixStream::pair().unwrap();
-            let mut wire = tokio_util::codec::Framed::new(writer, super::super::codec());
-            let mut peer = Some(tokio_util::codec::Framed::new(
-                reader,
-                super::super::codec(),
-            ));
             if close_peer {
-                drop(peer.take());
+                // A concurrent fork can still hold the peer until it execs.
+                // Shut down the socket itself before testing the failed send.
+                rustix::net::shutdown(&reader, rustix::net::Shutdown::Both).unwrap();
             }
+            let mut wire = tokio_util::codec::Framed::new(writer, super::super::codec());
+            let mut peer = tokio_util::codec::Framed::new(reader, super::super::codec());
             let mut controls = super::ControlState::default();
             let result = super::cancel_unadmitted_after_observation_close(
                 &mut wire,
@@ -1463,7 +1462,7 @@ mod tests {
                 result.unwrap();
                 let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
                 assert!(matches!(
-                    wire_frame(peer.as_mut().unwrap(), deadline).await,
+                    wire_frame(&mut peer, deadline).await,
                     ServerFrame::CommandResult {
                         command_id,
                         outcome: ControlOutcome::Rejected { failure },
@@ -1485,7 +1484,7 @@ mod tests {
                     .unwrap()
                 );
                 assert!(matches!(
-                    wire_frame(peer.as_mut().unwrap(), deadline).await,
+                    wire_frame(&mut peer, deadline).await,
                     ServerFrame::CommandResult {
                         command_id,
                         outcome: ControlOutcome::Rejected { failure },
@@ -1507,7 +1506,7 @@ mod tests {
                     .unwrap()
                 );
                 assert!(matches!(
-                    wire_frame(peer.as_mut().unwrap(), deadline).await,
+                    wire_frame(&mut peer, deadline).await,
                     ServerFrame::CommandResult {
                         command_id,
                         outcome: ControlOutcome::Rejected { failure },
