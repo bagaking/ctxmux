@@ -1767,7 +1767,9 @@ async fn active_durable_finalize_cannot_extend_native_owner_shutdown() {
         .expect("Stop completes after detached finalizer resumes")
         .expect("Stop waiter remains live")
         .expect("Stop returns terminal truth");
-    assert!(!manager.get(run.id).unwrap().info().state.is_running());
+    let retained = server.client.status(run.id).await.unwrap();
+    assert_eq!((retained.id, retained.pid), (run.id, run.pid));
+    assert!(matches!(retained.state, RunState::Exited { .. }));
     drop(server);
 }
 

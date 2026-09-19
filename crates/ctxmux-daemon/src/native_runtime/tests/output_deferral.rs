@@ -390,10 +390,17 @@ async fn native_output_deferral_preserves_two_real_runs() {
     expect_live_bytes(&first_view, 6, b"first").await;
 
     for (run, view) in [(first, first_view), (neighbor, neighbor_view)] {
+        let owner = manager.get(run.id).unwrap();
         view.detach().await.unwrap();
         let stopped = server.client.stop_once(run.id).await.unwrap().run;
         assert_eq!((stopped.id, stopped.pid), (run.id, run.pid));
         assert!(matches!(stopped.state, RunState::Exited { .. }));
-        assert!(manager.get(run.id).unwrap().child_reaped());
+        assert!(owner.child_reaped());
+        drop(owner);
+        let retained = server.client.status(run.id).await.unwrap();
+        assert_eq!(
+            (retained.id, retained.pid, retained.state),
+            (stopped.id, stopped.pid, stopped.state)
+        );
     }
 }
