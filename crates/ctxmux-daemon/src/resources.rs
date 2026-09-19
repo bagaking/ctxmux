@@ -2,7 +2,7 @@
 //!
 //! Byte budgets bound resident replay, memory-only metadata and storage work.
 //! Live admission follows funded descriptors. Persistent history consumes its
-//! SQLite and filesystem funding. Explicit population limits are optional
+//! `SQLite` and filesystem funding. Explicit population limits are optional
 //! operator policy. Qualification fleet sizes never set defaults.
 
 // Historical aggregate byte defaults; operator policy documented in ADR 019.

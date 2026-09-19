@@ -2805,7 +2805,8 @@ impl RunRegistry {
     }
 
     pub(crate) async fn lock_archive(&self, id: RunId) -> tokio::sync::MutexGuard<'_, ()> {
-        let stripe = (self.creation_hash.hash_one(id) % CREATION_STRIPES as u64) as usize;
+        let stripe = usize::try_from(self.creation_hash.hash_one(id) % CREATION_STRIPES as u64)
+            .expect("archive stripe index fits usize");
         self.archive_stripes[stripe].lock().await
     }
 
@@ -2843,10 +2844,7 @@ impl RunRegistry {
         sync_registry_stats(&self.qualification_stats, &state);
     }
 
-    pub(crate) fn pin_for_read(
-        &self,
-        id: RunId,
-    ) -> Result<Option<(Arc<Run>, Option<ArchiveReadGuard>)>, ProtocolError> {
+    pub(crate) fn pin_for_read(&self, id: RunId) -> Result<Option<PinnedRun>, ProtocolError> {
         let mut state = write_lock(&self.state);
         let Some(entry) = state.runs.get_mut(&id) else {
             return Ok(None);
@@ -3287,6 +3285,8 @@ fn pin_entry(id: RunId, entry: &RegistryEntry) -> Result<Arc<Run>, ProtocolError
         )),
     }
 }
+
+pub(crate) type PinnedRun = (Arc<Run>, Option<ArchiveReadGuard>);
 
 pub(crate) struct ArchiveReadGuard {
     state: Arc<RwLock<RegistryState>>,

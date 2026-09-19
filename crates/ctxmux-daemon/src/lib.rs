@@ -3797,10 +3797,7 @@ impl RunManager {
         info
     }
 
-    async fn pin_for_read(
-        &self,
-        id: RunId,
-    ) -> Result<(Arc<Run>, Option<creation::ArchiveReadGuard>), ProtocolError> {
+    async fn pin_for_read(&self, id: RunId) -> Result<creation::PinnedRun, ProtocolError> {
         if let Some(pin) = self.registry.pin_for_read(id)? {
             return Ok(pin);
         }
@@ -10613,6 +10610,10 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one original PTY and pinned reader through settlement, release, and replay"
+    )]
     async fn durable_history_releases_resident_runs_after_the_original_reader() {
         let state = tempfile::tempdir().unwrap();
         let (persistence, recovered) =
@@ -10646,12 +10647,12 @@ mod tests {
             .await
             .unwrap();
         tokio::time::timeout(Duration::from_secs(5), async {
-            while !client
+            while client
                 .status(started.id)
                 .await
                 .unwrap()
                 .durable_output_bytes
-                .is_some_and(|head| head >= 5)
+                .is_none_or(|head| head < 5)
             {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }

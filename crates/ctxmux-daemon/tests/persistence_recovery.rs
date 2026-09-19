@@ -885,6 +885,10 @@ async fn persistent_remove_withdraws_key_and_preserves_original_neighbor() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one archived population and the same original Runtime across cold restarts"
+)]
 async fn durable_history_above_the_previous_cap_is_read_on_demand() {
     let temp = TempDir::new().unwrap();
     let state_dir = temp.path().join("state");
@@ -980,7 +984,7 @@ async fn durable_history_above_the_previous_cap_is_read_on_demand() {
     different.env.insert("EXTRA".to_owned(), "value".to_owned());
     let last_key = CreateOperationKey::new("archived-key-00050000").unwrap();
     assert_archive_error(
-        client
+        &client
             .start_with_operation_key(different, last_key)
             .await
             .unwrap_err(),
@@ -1011,7 +1015,7 @@ async fn durable_history_above_the_previous_cap_is_read_on_demand() {
         .start(shell_spec("stty -echo; printf 'live-b'; read line"))
         .await
         .unwrap();
-    let mut expected_live = vec![live_a.id, live_b.id];
+    let mut expected_live = [live_a.id, live_b.id];
     expected_live.sort_unstable();
     let first_live = client.list_live_page(None, Some(1)).await.unwrap();
     assert_eq!(first_live.runs[0].id, expected_live[0]);
@@ -1052,7 +1056,7 @@ async fn durable_history_above_the_previous_cap_is_read_on_demand() {
     );
     client.remove(last_id).await.unwrap();
     assert_archive_error(
-        client.status(last_id).await.unwrap_err(),
+        &client.status(last_id).await.unwrap_err(),
         ErrorCode::RunNotFound,
     );
     daemon.kill_and_wait();
@@ -1070,11 +1074,11 @@ async fn durable_history_above_the_previous_cap_is_read_on_demand() {
         runtime.runtime_id
     );
     let enumerated = client.list().await.unwrap();
-    assert_eq!(enumerated.len() as i64, rows + 3);
+    assert_eq!(enumerated.len(), usize::try_from(rows + 3).unwrap());
     assert!(enumerated.iter().any(|run| run.id == primary.id));
     assert!(enumerated.iter().all(|run| run.retained_output_bytes == 0));
     assert_archive_error(
-        client.status(last_id).await.unwrap_err(),
+        &client.status(last_id).await.unwrap_err(),
         ErrorCode::RunNotFound,
     );
     eprintln!(
@@ -1082,9 +1086,9 @@ async fn durable_history_above_the_previous_cap_is_read_on_demand() {
     );
 }
 
-fn assert_archive_error(error: ClientError, expected: ErrorCode) {
+fn assert_archive_error(error: &ClientError, expected: ErrorCode) {
     assert!(
-        matches!(&error, ClientError::Protocol { code, .. } if *code == expected),
+        matches!(error, ClientError::Protocol { code, .. } if *code == expected),
         "{error:?}"
     );
 }
