@@ -303,7 +303,11 @@ async fn shared_journal_wait_keeps_service_and_original_pty_bytes() {
     drop(child);
 }
 
-async fn expect_live_bytes(view: &ctxmux_client::Attachment, start: u64, expected: &[u8]) {
+async fn wait_for_live_bytes(
+    view: &ctxmux_client::Attachment,
+    start: u64,
+    expected: &[u8],
+) -> Result<(), tokio::time::error::Elapsed> {
     tokio::time::timeout(Duration::from_secs(5), async {
         let mut received = Vec::new();
         while received.len() < expected.len() {
@@ -320,7 +324,149 @@ async fn expect_live_bytes(view: &ctxmux_client::Attachment, start: u64, expecte
         }
     })
     .await
-    .expect("original attachment receives the exact bytes");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shared_hot_replay_wakes_a_quiet_peer_after_commit() {
+    for cache_bytes in [1_usize, 1024] {
+        check_shared_hot_replay_wake(cache_bytes).await;
+    }
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "one held commit, two original PTYs and both replay windows share a fixture"
+)]
+async fn check_shared_hot_replay_wake(cache_bytes: usize) {
+    let state = tempfile::tempdir().unwrap();
+    let resources = crate::ResourceLimits {
+        hot_output_bytes: cache_bytes as u64,
+        run_output_bytes: cache_bytes,
+        ..crate::ResourceLimits::DEFAULT
+    };
+    let (persistence, recovered) =
+        crate::Persistence::open_with_resources(state.path().join("state"), resources, None)
+            .unwrap();
+    let manager = Arc::new(crate::RunManager::persistent(
+        persistence.clone(),
+        recovered,
+    ));
+    let server = crate::tests::InProcessServer::start(manager);
+    let client = &server.client;
+    let timeout = Duration::from_secs(5);
+    let mut runs = Vec::new();
+    for (index, repeat) in [cache_bytes, 1].into_iter().enumerate() {
+        let ready = state.path().join(format!("ready-{index}"));
+        let run = client
+            .start(ctxmux_protocol::RunSpec {
+                program: "/usr/bin/python3".to_owned(),
+                args: vec![
+                    "-u".to_owned(),
+                    "-c".to_owned(),
+                    concat!(
+                        "import os, sys, tty\n",
+                        "tty.setraw(0)\n",
+                        "ready, repeat = sys.argv[1:3]\n",
+                        "open(ready, 'xb').close()\n",
+                        "while data := os.read(0, 1):\n",
+                        " assert os.write(1, data * int(repeat)) == int(repeat)\n",
+                        " open(ready + '.wrote', 'ab').close()\n",
+                    )
+                    .to_owned(),
+                    ready.to_str().unwrap().to_owned(),
+                    repeat.to_string(),
+                ],
+                cwd: None,
+                env: BTreeMap::new(),
+                initial_size: TerminalSize::default(),
+                declared_inputs: Vec::new(),
+            })
+            .await
+            .unwrap();
+        tokio::time::timeout(timeout, async {
+            while !ready.exists() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the original PTY entered raw mode without consuming hot output");
+        let (view, snapshot) = client.attach(run.id, 0).await.unwrap();
+        assert_eq!(snapshot.replay.latest_output_bytes, 0);
+        runs.push((run, view));
+    }
+    let [(first, first_view), (peer, peer_view)] = &runs[..] else {
+        unreachable!("fixture has two real PTYs");
+    };
+    let first_payload = vec![b'a'; cache_bytes];
+    let (reached, release) = persistence.pause_next_append();
+    client.input(first.id, b"a".to_vec()).await.unwrap();
+    if tokio::task::spawn_blocking(move || reached.recv_timeout(timeout))
+        .await
+        .unwrap()
+        .is_err()
+    {
+        let wrote = state.path().join("ready-0.wrote").exists();
+        let status = client.status(first.id).await.unwrap();
+        panic!(
+            "original append did not reach the held commit, PTY write returned={wrote}, cache={cache_bytes}: {status:?}"
+        );
+    }
+    wait_for_live_bytes(first_view, 0, &first_payload)
+        .await
+        .expect("the producer's original attachment sees the complete cache-filling burst");
+    assert_eq!(
+        client.status(first.id).await.unwrap().durable_output_bytes,
+        Some(0)
+    );
+
+    let applied = client.input(peer.id, b"b".to_vec()).await.unwrap();
+    assert_eq!((applied.run.id, applied.run.pid), (peer.id, peer.pid));
+    tokio::time::timeout(timeout, async {
+        loop {
+            match peer_view.next_event().await.unwrap().unwrap() {
+                RunEvent::ServiceChanged { service }
+                    if matches!(service.output, NativeOutputStatus::Backpressured {}) =>
+                {
+                    break;
+                }
+                RunEvent::ServiceChanged { .. } => {}
+                event => panic!("the peer crossed the unfunded PTY read boundary: {event:?}"),
+            }
+        }
+    })
+    .await
+    .expect("the quiet peer waits on the first Run's cache funding");
+    let paused = client.status(peer.id).await.unwrap();
+    assert_eq!(
+        (paused.latest_output_bytes, paused.durable_output_bytes),
+        (0, Some(0))
+    );
+
+    release.send(()).unwrap();
+    // No RPC, input, or unrelated output can trigger another Native turn here.
+    if wait_for_live_bytes(peer_view, 0, b"b").await.is_err() {
+        let first = client.status(first.id).await.unwrap();
+        let peer = client.status(peer.id).await.unwrap();
+        panic!(
+            "the original quiet peer did not receive its exact byte after commit, cache={cache_bytes}: producer={first:?}, peer={peer:?}"
+        );
+    }
+    persistence.barrier().unwrap();
+    for (run, payload) in [(first, first_payload.as_slice()), (peer, b"b".as_slice())] {
+        let status = client.status(run.id).await.unwrap();
+        assert_eq!((status.id, status.pid), (run.id, run.pid));
+        assert!(status.state.is_running());
+        assert_eq!(status.durable_output_bytes, Some(payload.len() as u64));
+        let (_, snapshot) = client.attach(run.id, 0).await.unwrap();
+        assert_eq!(
+            ctxmux_client::replay_bytes(&snapshot.replay.chunks),
+            payload
+        );
+    }
+    for (run, view) in runs {
+        view.detach().await.unwrap();
+        client.stop_once(run.id).await.unwrap();
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -383,11 +529,15 @@ async fn native_output_deferral_preserves_two_real_runs() {
     );
     assert_eq!(receipt.receipt.range.start_byte, 1);
     assert_eq!(receipt.receipt.range.end_byte, 9);
-    expect_live_bytes(&neighbor_view, 6, b"neighbor").await;
+    wait_for_live_bytes(&neighbor_view, 6, b"neighbor")
+        .await
+        .expect("the neighbor receives its exact bytes");
 
     drop(resume);
     holder.join().unwrap();
-    expect_live_bytes(&first_view, 6, b"first").await;
+    wait_for_live_bytes(&first_view, 6, b"first")
+        .await
+        .expect("the original attachment receives its exact bytes");
 
     for (run, view) in [(first, first_view), (neighbor, neighbor_view)] {
         let owner = manager.get(run.id).unwrap();

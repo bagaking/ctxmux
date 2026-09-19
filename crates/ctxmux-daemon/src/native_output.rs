@@ -244,27 +244,16 @@ impl<'a> NativeOutputTurn<'a> {
             durable.request_output_wake();
             let _accepted = durable.append(self.run.id, replay);
         }
-        let protected = self.protected_from();
-        let uncommitted = self.output.latest_output_bytes().saturating_sub(protected);
-        let per_run_available = self
-            .run
-            .retention_budget
-            .per_run_limit()
-            .saturating_sub(usize::try_from(uncommitted).unwrap_or(usize::MAX));
-        let reclaimable =
-            usize::try_from(protected.saturating_sub(self.output.first_available_byte()))
-                .unwrap_or(usize::MAX)
-                .min(self.output.retained_bytes());
-        let capacity = self
-            .run
-            .retention_budget
-            .available_for_read(
-                self.run.id,
-                crate::native_runtime::OUTPUT_READ_BUFFER_BYTES
-                    .min(self.run.retention_budget.per_run_limit()),
-                reclaimable,
-            )
-            .min(per_run_available);
+        let mut capacity = self.read_capacity();
+        if capacity == 0
+            && let Some(durable) = &self.persistence
+        {
+            // A quiet peer's pending commit can hold shared hot replay funding.
+            // Register before the recheck so that its commit either makes room
+            // now or wakes this reader when the actor publishes settlement.
+            durable.request_output_wake();
+            capacity = self.read_capacity();
+        }
         let Some(owner) = journal_owner.filter(|_| capacity != 0) else {
             return Ok(capacity);
         };
@@ -302,6 +291,28 @@ impl<'a> NativeOutputTurn<'a> {
         };
         self.journal = Some(journal);
         Ok(capacity)
+    }
+    fn read_capacity(&self) -> usize {
+        let protected = self.protected_from();
+        let uncommitted = self.output.latest_output_bytes().saturating_sub(protected);
+        let per_run_available = self
+            .run
+            .retention_budget
+            .per_run_limit()
+            .saturating_sub(usize::try_from(uncommitted).unwrap_or(usize::MAX));
+        let reclaimable =
+            usize::try_from(protected.saturating_sub(self.output.first_available_byte()))
+                .unwrap_or(usize::MAX)
+                .min(self.output.retained_bytes());
+        self.run
+            .retention_budget
+            .available_for_read(
+                self.run.id,
+                crate::native_runtime::OUTPUT_READ_BUFFER_BYTES
+                    .min(self.run.retention_budget.per_run_limit()),
+                reclaimable,
+            )
+            .min(per_run_available)
     }
     pub(crate) fn journal_unavailable(&self) -> bool {
         self.journal_unavailable
