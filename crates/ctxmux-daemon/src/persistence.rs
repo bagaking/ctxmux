@@ -10403,6 +10403,78 @@ const REPLAY_RANGE_SQL: &str = "SELECT start_byte, end_byte, data_file, data_off
       AND end_byte > ?2 AND start_byte < ?3
     ORDER BY start_byte";
 
+/// Reads raw slices named by a committed index. Reuse one descriptor while
+/// consecutive extents share a generation, regardless of the index format.
+struct ReplayRangeReader<'a> {
+    directory: &'a Path,
+    opened: Option<(String, BufReader<File>, u64)>,
+    chunks: Vec<OutputChunk>,
+}
+
+impl<'a> ReplayRangeReader<'a> {
+    fn new(directory: &'a Path) -> Self {
+        Self {
+            directory,
+            opened: None,
+            chunks: Vec::new(),
+        }
+    }
+
+    fn append(
+        &mut self,
+        name: &str,
+        offset: u64,
+        mut first: u64,
+        last: u64,
+    ) -> Result<(), PersistenceError> {
+        if self.opened.as_ref().is_none_or(|(open, _, _)| open != name) {
+            validate_replay_file_name(name)?;
+            let path = self.directory.join(name);
+            validate_state_file(&path)?;
+            self.opened = Some((
+                name.to_owned(),
+                BufReader::new(
+                    File::open(&path).map_err(|source| PersistenceError::io(path, source))?,
+                ),
+                u64::MAX,
+            ));
+        }
+        let (_, reader, position) = self.opened.as_mut().expect("opened extent file");
+        let mut physical = offset;
+        while first < last {
+            let through = last.min(first.saturating_add(REPLAY_PAGE_BYTES));
+            if *position != physical {
+                reader
+                    .seek(SeekFrom::Start(physical))
+                    .map_err(|source| PersistenceError::io(self.directory, source))?;
+            }
+            let mut data =
+                vec![0; usize::try_from(through - first).expect("bounded replay page fits host")];
+            reader
+                .read_exact(&mut data)
+                .map_err(|source| PersistenceError::io(self.directory, source))?;
+            physical += data.len() as u64;
+            *position = physical;
+            if let Some(tail) = self.chunks.last_mut().filter(|tail| {
+                tail.end_byte == first
+                    && tail.data.len() + data.len()
+                        <= usize::try_from(REPLAY_PAGE_BYTES).expect("replay page fits host")
+            }) {
+                tail.data.extend_from_slice(&data);
+                tail.end_byte = through;
+            } else {
+                self.chunks.push(OutputChunk {
+                    start_byte: first,
+                    end_byte: through,
+                    data,
+                });
+            }
+            first = through;
+        }
+        Ok(())
+    }
+}
+
 fn load_replay_chunks_range(
     connection: &Connection,
     replay_dir: &Path,
@@ -10427,8 +10499,7 @@ fn load_replay_chunks_range(
             ))?
         ])
         .map_err(|error| PersistenceError::database_at(connection, error))?;
-    let mut chunks = Vec::<OutputChunk>::new();
-    let mut opened: Option<(String, BufReader<File>, u64)> = None;
+    let mut reader = ReplayRangeReader::new(replay_dir);
     while let Some(row) = rows
         .next()
         .map_err(|error| PersistenceError::database_at(connection, error))?
@@ -10451,54 +10522,10 @@ fn load_replay_chunks_range(
                 .map_err(|error| PersistenceError::database_at(connection, error))?,
             "replay offset",
         )?;
-        if opened.as_ref().is_none_or(|(file, _, _)| file != &name) {
-            validate_replay_file_name(&name)?;
-            let path = replay_dir.join(&name);
-            validate_state_file(&path)?;
-            opened = Some((
-                name,
-                BufReader::new(
-                    File::open(&path).map_err(|source| PersistenceError::io(path, source))?,
-                ),
-                u64::MAX,
-            ));
-        }
-        let (_, reader, position) = opened.as_mut().expect("opened extent file");
         let first = start.max(from);
-        let last = end.min(to);
-        let mut cursor = first;
-        while cursor < last {
-            let through = last.min(cursor.saturating_add(REPLAY_PAGE_BYTES));
-            let physical = offset + cursor - start;
-            if *position != physical {
-                reader
-                    .seek(SeekFrom::Start(physical))
-                    .map_err(|source| PersistenceError::io(replay_dir, source))?;
-            }
-            let mut data =
-                vec![0; usize::try_from(through - cursor).expect("bounded replay page fits host")];
-            reader
-                .read_exact(&mut data)
-                .map_err(|source| PersistenceError::io(replay_dir, source))?;
-            *position = physical + data.len() as u64;
-            if let Some(tail) = chunks.last_mut().filter(|tail| {
-                tail.end_byte == cursor
-                    && tail.data.len() + data.len()
-                        <= usize::try_from(REPLAY_PAGE_BYTES).expect("replay page fits host")
-            }) {
-                tail.data.extend_from_slice(&data);
-                tail.end_byte = through;
-            } else {
-                chunks.push(OutputChunk {
-                    start_byte: cursor,
-                    end_byte: through,
-                    data,
-                });
-            }
-            cursor = through;
-        }
+        reader.append(&name, offset + first - start, first, end.min(to))?;
     }
-    Ok(chunks)
+    Ok(reader.chunks)
 }
 
 fn validate_persistent_start(info: &RunInfo) -> Result<&RunSpec, PersistenceError> {
@@ -10896,6 +10923,60 @@ impl ReplayFileWriter {
     }
 }
 
+#[derive(Clone, Copy)]
+enum ReplayPlacement {
+    Overlap { prefix_bytes: usize },
+    Verify,
+    Append,
+    AdvanceFloor,
+}
+
+fn place_replay_chunk(
+    id: RunId,
+    replay: &OutputReplay,
+    chunk: &OutputChunk,
+    floor: i64,
+    head: i64,
+) -> Result<(i64, i64, ReplayPlacement), PersistenceError> {
+    let data_len = u64::try_from(chunk.data.len())
+        .map_err(|_| PersistenceError::Mutation("output chunk is too large".to_owned()))?;
+    if chunk.end_byte <= chunk.start_byte || chunk.end_byte - chunk.start_byte != data_len {
+        return Err(PersistenceError::Mutation(format!(
+            "Run {id} replay range [{}, {}) does not match its bytes",
+            chunk.start_byte, chunk.end_byte
+        )));
+    }
+    let start = i64::try_from(chunk.start_byte)
+        .map_err(|_| PersistenceError::Mutation("output start byte exceeds SQLite".to_owned()))?;
+    let end = i64::try_from(chunk.end_byte)
+        .map_err(|_| PersistenceError::Mutation("output end byte exceeds SQLite".to_owned()))?;
+    let placement = if start < head && end > head {
+        ReplayPlacement::Overlap {
+            prefix_bytes: usize::try_from(head - start).map_err(|_| {
+                PersistenceError::Mutation("overlap length exceeds memory".to_owned())
+            })?,
+        }
+    } else if end <= head {
+        if start < floor {
+            return Err(PersistenceError::Mutation(format!(
+                "Run {id} cannot verify evicted replay range [{}, {})",
+                chunk.start_byte, chunk.end_byte
+            )));
+        }
+        ReplayPlacement::Verify
+    } else if start == head {
+        ReplayPlacement::Append
+    } else if replay.truncated && chunk.start_byte == replay.first_available_byte {
+        // The producer proves that its missing prefix was retired.
+        ReplayPlacement::AdvanceFloor
+    } else {
+        return Err(PersistenceError::Mutation(format!(
+            "Run {id} durable replay gap: got {start}, expected {head}"
+        )));
+    };
+    Ok((start, end, placement))
+}
+
 /// Commit one chunk against the durable window: verify it, jump the floor for
 /// a proven-unrecoverable gap, or buffer it into the row being packed.
 fn apply_replay_chunk(
@@ -10906,24 +10987,15 @@ fn apply_replay_chunk(
     chunk: &OutputChunk,
     cursors: &mut ReplayCursors<'_>,
 ) -> Result<(), PersistenceError> {
-    let data_len = u64::try_from(chunk.data.len())
-        .map_err(|_| PersistenceError::Mutation("output chunk is too large".to_owned()))?;
-    if chunk.end_byte <= chunk.start_byte || chunk.end_byte - chunk.start_byte != data_len {
-        return Err(PersistenceError::Mutation(format!(
-            "Run {id} replay range [{}, {}) does not match its bytes",
-            chunk.start_byte, chunk.end_byte
-        )));
-    }
-    let start_byte = i64::try_from(chunk.start_byte)
-        .map_err(|_| PersistenceError::Mutation("output start byte exceeds SQLite".to_owned()))?;
-    let end_byte = i64::try_from(chunk.end_byte)
-        .map_err(|_| PersistenceError::Mutation("output end byte exceeds SQLite".to_owned()))?;
-
-    // Cache blocks and durable extents need not have the same boundaries.
-    // Verify the committed prefix before advancing only the fresh suffix.
-    if start_byte < cursors.durable_head && end_byte > cursors.durable_head {
-        let prefix_bytes = usize::try_from(cursors.durable_head - start_byte)
-            .map_err(|_| PersistenceError::Mutation("overlap length exceeds memory".to_owned()))?;
+    let (start_byte, end_byte, placement) = place_replay_chunk(
+        id,
+        replay,
+        chunk,
+        cursors.durable_oldest,
+        cursors.durable_head,
+    )?;
+    // Reconcile the already committed prefix before advancing its fresh suffix.
+    if let ReplayPlacement::Overlap { prefix_bytes } = placement {
         apply_replay_chunk(
             transaction,
             id,
@@ -10949,13 +11021,7 @@ fn apply_replay_chunk(
             cursors,
         );
     }
-    if end_byte <= cursors.durable_head {
-        if start_byte < cursors.durable_oldest {
-            return Err(PersistenceError::Mutation(format!(
-                "Run {id} cannot verify evicted replay range [{}, {})",
-                chunk.start_byte, chunk.end_byte
-            )));
-        }
+    if matches!(placement, ReplayPlacement::Verify) {
         // This range is already durable, so it is compared against storage
         // rather than written. Any buffered bytes must land first: they are
         // durable by `durable_head` but not yet a row, and the lookup would
@@ -10977,35 +11043,7 @@ fn apply_replay_chunk(
         return Ok(());
     }
 
-    if start_byte != cursors.durable_head {
-        // A forward jump is normally corruption. There is exactly one way it is
-        // honest: the producer's bounded log no longer HOLDS the missing bytes,
-        // because the daemon-wide reclaimer evicted them to stay inside the
-        // frozen per-Run retention ceiling. The offer says so itself -- it
-        // starts exactly at the log's surviving front and carries `truncated` --
-        // and no future replay can ever produce those bytes, so refusing only
-        // latches persistence off for every Run in the daemon while losing the
-        // same bytes anyway.
-        //
-        // This is deliberately NOT "accept gaps": a chunk starting ABOVE
-        // `first_available_byte` is a real contiguity bug (the producer still
-        // holds the bytes and failed to send them), and it still fails here.
-        // Only the case the producer can PROVE is unrecoverable is admitted, and
-        // it is recorded rather than papered over -- `replay_truncated` is the
-        // same flag the durable pruner sets when it evicts, so a reader cannot
-        // mistake the gap for continuous output.
-        let evicted_beyond_recovery =
-            replay.truncated && chunk.start_byte == replay.first_available_byte;
-        if !evicted_beyond_recovery {
-            return Err(PersistenceError::Mutation(format!(
-                "Run {id} durable replay gap: got {start_byte}, expected {}",
-                cursors.durable_head
-            )));
-        }
-        // `replay_truncated` is derived from `replay.truncated`, which this
-        // branch requires, so the flag needs no extra bookkeeping here. The
-        // WINDOW does, and `reset_window_to` moves it.
-        //
+    if matches!(placement, ReplayPlacement::AdvanceFloor) {
         // Buffered bytes must become rows before that call: they are below the
         // new floor's predecessor and belong either in the prefix being dropped
         // or in the surviving sum, and the re-`SELECT` only sees rows.
