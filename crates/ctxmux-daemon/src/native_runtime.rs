@@ -235,6 +235,8 @@ struct OwnerDiagnostics {
     #[cfg(test)]
     poll_error: Mutex<Option<Errno>>,
     #[cfg(test)]
+    idle_poll_observer: Mutex<Option<mpsc::Sender<bool>>>,
+    #[cfg(test)]
     before_output_retry: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
     before_completion: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -1926,6 +1928,15 @@ fn poll_outputs(
                 .expect("native poll duration fits Timespec")
         })
     };
+    #[cfg(test)]
+    if poll_fds.len() == 1 && !wake.notified {
+        let mut observer = mutex_lock(&diagnostics.idle_poll_observer);
+        if !wake_reader.control_pending.load(Ordering::Acquire)
+            && let Some(observer) = observer.take()
+        {
+            let _ = observer.send(timeout.is_none());
+        }
+    }
     // Poll errno injection is test-only; the shipped syscall has no override.
     #[cfg(test)]
     let injected = mutex_lock(&diagnostics.poll_error).take();
@@ -2665,6 +2676,9 @@ mod tests {
         let mut byte = [0];
         reader.socket.read_exact(&mut byte).unwrap();
         assert_eq!(byte, [1]);
+        // A parallel PTY spawn can hold a copy of the reader until exec.
+        // Shut down the peer itself before releasing our descriptor.
+        reader.socket.shutdown(std::net::Shutdown::Both).unwrap();
         drop(reader);
 
         std::thread::scope(|scope| {
@@ -3915,17 +3929,23 @@ mod tests {
             runs.push(run);
         }
 
-        // Let every registration drain and the owner settle into its blocking
-        // poll, then measure across a window many multiples of the old 20 ms
-        // sweep. `register_for_test` opens /dev/null as the reader, which reports
-        // EOF-readable once and is then dropped from the poll set, so a settled
-        // idle owner holds only watched entries with no armed deadline.
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while owner.diagnostic_snapshot().registrations < RUNS {
-            assert!(Instant::now() < deadline, "owner drained all registrations");
-            std::thread::sleep(Duration::from_millis(1));
+        // Registration is counted before its lifecycle pass. The final control
+        // wake and the /dev/null EOFs must drain before the idle observation.
+        let (observe, idle_poll) = mpsc::channel();
+        {
+            let mut observer = crate::mutex_lock(&owner.inner.diagnostics.idle_poll_observer);
+            *observer = Some(observe);
+            // Keep publication and the wake ordered against the poll observer.
+            owner.owner_wake().wake();
         }
+        assert!(
+            idle_poll
+                .recv_timeout(Duration::from_secs(2))
+                .expect("owner reached poll after draining registration work"),
+            "the idle poll must have no timeout"
+        );
         let baseline = owner.diagnostic_snapshot();
+        assert_eq!(baseline.registrations, RUNS);
         let baseline_probes = probes.load(Ordering::Acquire);
         std::thread::sleep(Duration::from_millis(400));
         let after = owner.diagnostic_snapshot();
@@ -3935,9 +3955,8 @@ mod tests {
             0,
             "an idle watched Run ran a terminal peek without any exit readiness"
         );
-        // 400 ms across 128 idle Runs would be ~2500 timed wakeups under the old
-        // sweep. The owner must be genuinely blocked in poll, not spinning: allow
-        // a small constant for registration settle races only.
+        // The old sweep would run about 20 passes and peek about 2,500 times
+        // in 400 ms. Keep the poll-return bound as a separate check for spin.
         assert!(
             after.poll_returns - baseline.poll_returns <= 2,
             "idle watched owner is not blocked in poll: {} extra poll returns",
