@@ -1566,6 +1566,10 @@ async fn durable_finalize_keeps_reads_responsive_and_late_output_memory_only() {
     }
     drop(events);
     drop(event_guard);
+    assert!(
+        recorded.collection_ordinal().is_none(),
+        "a released worker and a Run with uncommitted memory replay have distinct owners"
+    );
     drop(recorded);
     drop(registration_run);
     drop(registration_control);
@@ -1880,14 +1884,12 @@ async fn committed_creation_survives_a_post_commit_failure_and_restart() {
         .expect_err("committed key rejects a different request");
     assert_eq!(conflict.code, ErrorCode::CreationConflict);
     assert_eq!(wait_for_marker_pids(&marker, 1).await, vec![original_pid]);
-    manager
-        .get(original.id)
-        .expect("resolve committed Run")
-        .stop()
-        .await
-        .expect("stop committed Run");
-    wait_for_run_terminal_async(&manager.get(original.id).unwrap()).await;
-    assert!(!manager.get(original.id).unwrap().info().state.is_running());
+    let run = manager.get(original.id).expect("resolve committed Run");
+    run.stop().await.expect("stop committed Run");
+    wait_for_run_terminal_async(&run).await;
+    let terminal = run.info().state;
+    assert!(matches!(terminal, RunState::Exited { .. }));
+    drop(run);
     wait_for_run_workers(&manager).await;
     drop(manager);
     drop(persistence);
@@ -1909,12 +1911,7 @@ async fn committed_creation_survives_a_post_commit_failure_and_restart() {
     assert_eq!(recovered.len(), 1);
     assert_eq!(recovered[0].operation_key, operation_key);
     assert_eq!(recovered[0].info.id, original.id);
-    assert_eq!(
-        recovered[0].info.state,
-        RunState::Interrupted {
-            reason: InterruptionReason::DaemonRestart
-        }
-    );
+    assert_eq!(recovered[0].info.state, terminal);
     let restarted = Arc::new(RunManager::persistent(persistence, recovered));
     let retry_after_restart = restarted
         .create(operation_key, CreationRequest::Start { spec })
@@ -2547,7 +2544,10 @@ async fn wait_for_run_workers(manager: &RunManager) {
     tokio::time::timeout(Duration::from_secs(5), async {
         while runs.iter().any(|run| {
             Arc::strong_count(run) != 2
-                    || run.collection_ordinal().is_none()
+                    || run.is_running()
+                    || run
+                        .native_control()
+                        .is_ok_and(|control| control.closed_quiescence_result().is_err())
                     // A final completion can still briefly upgrade its Weak
                     // after publication. Await retirement in the native owner,
                     // rather than mistaking a momentary Arc count for its fence.
@@ -3552,12 +3552,17 @@ async fn shutdown_reports_an_exact_unresolved_cleanup_fence() {
     let ServerError::Shutdown { failures } = error else {
         panic!("cleanup failure uses the shutdown aggregate");
     };
+    let original_id = {
+        let captured = crate::mutex_lock(&hook.captured_runs);
+        assert_eq!(captured.len(), 1);
+        captured[0].id
+    };
     assert!(!failures.contains(operation_key.as_str()));
-    assert!(failures.contains("unpublished Run"));
-    assert!(failures.contains("exact-key fence"));
+    assert!(failures.contains(&format!("unpublished Run {original_id} exact-key fence")));
     assert!(
         failures.contains("child waiter has not yet proven reap")
-            || failures.contains("reader, waiter, or external owners"),
+            || failures.contains("reader, waiter, or external owners")
+            || failures.contains(&format!("Run {original_id} native control cleanup retains")),
         "shutdown reports the exact unresolved cleanup owner: {failures}"
     );
     hook.release_captured_runs();
