@@ -6447,7 +6447,7 @@ impl Run {
     /// Wait for a reaped Run's terminal publication and Native entry retirement
     /// within the original visibility deadline.
     ///
-    /// Publication runs on a `ctxmux-native-blocking` worker, and for a
+    /// Publication runs on a `ctxmux-native-finalizer` worker, and for a
     /// persistent Run it sits behind a durable finalize ordered after the
     /// appends already queued: measured 1-6 ms quiet, 0.3-3.6 s under a loud
     /// fleet. `remove` reads the very `state` publication writes

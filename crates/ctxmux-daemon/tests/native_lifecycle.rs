@@ -6231,7 +6231,7 @@ async fn a_returned_stop_is_removable_while_the_fleet_is_loud() {
 ///
 /// agentmux stops a Run and removes it on the next line, over a long-lived
 /// connection. The remove came back `InvalidRunState` ("still running"):
-/// terminal publication runs on a `ctxmux-native-blocking` worker with no
+/// terminal publication runs on a `ctxmux-native-finalizer` worker with no
 /// ordering against the Stop reply, so `remove` could read a Run the daemon
 /// still considered live. A cold CLI never saw it -- ~12 ms of process spawn
 /// between the two commands hid the window that a warm client lands inside.

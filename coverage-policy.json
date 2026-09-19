@@ -103,6 +103,7 @@
         "crates/ctxmux-daemon/src/native_service.rs",
         "crates/ctxmux-daemon/src/published_output.rs",
         "crates/ctxmux-daemon/src/native_runtime.rs",
+        "crates/ctxmux-daemon/src/native_runtime/workers.rs",
         "crates/ctxmux-daemon/src/native_session.rs",
         "crates/ctxmux-daemon/src/native_spawn_env.rs",
         "crates/ctxmux-daemon/src/handoff.rs",
@@ -131,6 +132,7 @@
       "floor_class": "runtime",
       "paths": [
         "crates/ctxmux-daemon/src/persistence.rs",
+        "crates/ctxmux-daemon/src/persistence/reclaim.rs",
         "crates/ctxmux-sqlite-status/src/lib.rs"
       ]
     },

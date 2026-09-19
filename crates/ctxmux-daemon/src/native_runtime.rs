@@ -1,7 +1,7 @@
 //! Daemon-wide ownership of native PTY input, output and child lifecycle work.
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::VecDeque,
     fs::File,
     io::{self, Read, Write},
     os::unix::net::UnixStream,
@@ -32,6 +32,9 @@ use crate::{
     native_session::NativeSession,
     qualification_stats::GaugeGuard,
 };
+
+mod workers;
+use workers::{WorkerKind, Workers};
 
 // Persistence finalization is serialized by the persistence actor. Keep a
 // separate bounded handoff budget so blocked publication cannot consume native
@@ -184,7 +187,10 @@ struct OwnerDiagnostics {
     poll_returns: AtomicUsize,
     lifecycle_probes: AtomicUsize,
     registrations: AtomicUsize,
-    fail_next_worker_spawn: AtomicUsize,
+    #[cfg(test)]
+    fail_next_worker_dispatch: AtomicBool,
+    #[cfg(test)]
+    worker_postlude: Mutex<Option<tests::WorkerPostlude>>,
     #[cfg(test)]
     poll_error: Mutex<Option<Errno>>,
     #[cfg(test)]
@@ -391,7 +397,6 @@ impl NativeRunOwner {
         // natural exit without a relay. `serve` flips it via `mark_signal_driven`
         // once the SIGCHLD relay is attached.
         let signal_driven = Arc::new(AtomicBool::new(false));
-        let owner_wake = wake.clone();
         let owner_cleanup = cleanup_admission.clone();
         let owner_diagnostics = Arc::clone(&diagnostics);
         let owner_signal_driven = Arc::clone(&signal_driven);
@@ -404,27 +409,35 @@ impl NativeRunOwner {
         )));
         let owner_state = Arc::clone(&state);
         let (started_tx, started_rx) = mpsc::channel();
-        let initial_state = match thread::Builder::new()
-            .name("ctxmux-native-owner".to_owned())
-            .spawn(move || {
-                if started_rx.recv().is_err() {
-                    return;
-                }
-                owner_main(
-                    &receiver,
-                    wake_reader,
-                    &owner_wake,
-                    &owner_cleanup,
-                    &owner_diagnostics,
-                    &owner_signal_driven,
-                    resources,
-                    &owner_completion,
-                    &owner_state,
-                    &owner_finished,
-                );
-            }) {
+        let owner_thread =
+            Workers::start(resources.cleanup_workers, resources.finalize_workers, &wake).and_then(
+                |workers| {
+                    thread::Builder::new()
+                        .name("ctxmux-native-owner".to_owned())
+                        .spawn(move || {
+                            if started_rx.recv().is_err() {
+                                return;
+                            }
+                            owner_main(
+                                &receiver,
+                                wake_reader,
+                                &owner_cleanup,
+                                &owner_diagnostics,
+                                &owner_signal_driven,
+                                resources,
+                                &owner_completion,
+                                &owner_state,
+                                &owner_finished,
+                                workers,
+                            );
+                        })
+                },
+            );
+        let initial_state = match owner_thread {
             Ok(thread) => OwnerState::Running { commands, thread },
             Err(error) => {
+                *mutex_lock(&completion) = Some(NativeServiceFailure::OwnerStopped);
+                completion_finished.store(true, Ordering::Release);
                 OwnerState::Failed(format!("failed to start daemon-wide native owner: {error}"))
             }
         };
@@ -667,11 +680,11 @@ impl NativeRunOwner {
     }
 
     #[cfg(test)]
-    pub(crate) fn fail_next_worker_spawn(&self) {
+    pub(crate) fn fail_next_worker_dispatch(&self) {
         self.inner
             .diagnostics
-            .fail_next_worker_spawn
-            .store(1, Ordering::Release);
+            .fail_next_worker_dispatch
+            .store(true, Ordering::Release);
         self.inner.wake.wake();
     }
 }
@@ -774,6 +787,14 @@ struct Watching {
     _guard: GaugeGuard,
 }
 
+impl Watching {
+    fn preserve_on_owner_stop(self) {
+        self.control
+            .retain_owner_stopped_child(self.child.into_child());
+        std::mem::forget(self.control);
+    }
+}
+
 struct PendingStopAdmission {
     reply: tokio::sync::oneshot::Sender<StopOwnerResult>,
     deadline: Instant,
@@ -811,22 +832,27 @@ enum WorkerJob {
     Finalize(FinalizeJob),
 }
 
+impl WorkerJob {
+    fn run_id(&self) -> RunId {
+        match self {
+            Self::Cleanup(job) => job.run_id,
+            Self::Finalize(job) => job.run_id,
+        }
+    }
+
+    fn kind(&self) -> WorkerKind {
+        match self {
+            Self::Cleanup(_) => WorkerKind::Cleanup,
+            Self::Finalize(_) => WorkerKind::Finalize,
+        }
+    }
+}
+
 struct FinalizeJob {
     run_id: RunId,
     run: Arc<Run>,
     state: RunState,
     wait_failure: NativeWaitFailure,
-}
-
-struct CleanupCompletion {
-    job_id: u64,
-    run_id: RunId,
-    outcome: WorkerOutcome,
-}
-
-enum WorkerOutcome {
-    Cleanup(CleanupOutcome),
-    Finalized,
 }
 
 enum CleanupOutcome {
@@ -861,7 +887,6 @@ fn stop_admission_failure(run_id: RunId, detail: &str) -> ControlFailure {
 fn owner_main(
     commands: &mpsc::Receiver<OwnerCommand>,
     mut wake_reader: UnixStream,
-    wake: &OwnerWake,
     cleanup_admission: &CleanupAdmission,
     diagnostics: &OwnerDiagnostics,
     signal_driven: &AtomicBool,
@@ -869,14 +894,10 @@ fn owner_main(
     owner_completion: &Mutex<Option<NativeServiceFailure>>,
     owner_state: &Mutex<OwnerState>,
     owner_finished: &AtomicBool,
+    mut workers: Workers,
 ) {
-    let (completion_tx, completion_rx) = mpsc::channel();
     let mut entries = Vec::<NativeEntry>::new();
     let mut queued = VecDeque::<WorkerJob>::new();
-    let mut active = HashMap::<u64, thread::JoinHandle<()>>::new();
-    let mut active_cleanups = 0_usize;
-    let mut active_finalizers = 0_usize;
-    let mut next_job_id = 0_u64;
     // Start "woken" so the first iteration drains the registrations that raced
     // the thread's startup. Thereafter a pass runs only on a real edge: the wake
     // pipe fired (a command, a worker completion, a registration, or the
@@ -898,23 +919,9 @@ fn owner_main(
         loop {
             if readiness.take_lifecycle_due() {
                 if drain_commands(commands, &mut entries, diagnostics, &mut wake_reader) {
-                    detach_active_workers(&mut active);
-                    drain_completions(
-                        &completion_rx,
-                        &mut entries,
-                        &mut active,
-                        &mut active_cleanups,
-                        &mut active_finalizers,
-                    );
                     return NativeServiceFailure::OwnerStopped;
                 }
-                drain_completions(
-                    &completion_rx,
-                    &mut entries,
-                    &mut active,
-                    &mut active_cleanups,
-                    &mut active_finalizers,
-                );
+                drain_completions(&mut workers, &mut entries);
                 // Peek every watched leader on each edge. SIGCHLD is process-wide and
                 // carries no pid we consult, so an exit signal means only "some
                 // watched child may now be terminal" — hence the whole set is
@@ -927,17 +934,12 @@ fn owner_main(
                 diagnostics.lifecycle_probes.fetch_add(1, Ordering::AcqRel);
                 drive_lifecycle(&mut entries, &mut queued, cleanup_admission);
             }
-            start_worker_jobs(
+            dispatch_worker_jobs(
                 &mut queued,
-                &mut active,
-                &mut active_cleanups,
-                &mut active_finalizers,
-                &completion_tx,
-                wake,
+                &mut workers,
+                #[cfg(test)]
                 diagnostics,
                 &mut entries,
-                &mut next_job_id,
-                resources,
             );
             // An already visible owner wake goes before the same poll's PTY
             // batch. Registrations append or fence entries without shifting
@@ -973,17 +975,12 @@ fn owner_main(
                 let mut readiness = [PollFd::new(reader, PollFlags::IN)];
                 poll(&mut readiness, Some(&Timespec::default()))
             });
-            start_worker_jobs(
+            dispatch_worker_jobs(
                 &mut queued,
-                &mut active,
-                &mut active_cleanups,
-                &mut active_finalizers,
-                &completion_tx,
-                wake,
+                &mut workers,
+                #[cfg(test)]
                 diagnostics,
                 &mut entries,
-                &mut next_job_id,
-                resources,
             );
             let mut closed_runs = Vec::new();
             entries.retain(|entry| {
@@ -1036,6 +1033,9 @@ fn owner_main(
     for entry in &mut entries {
         complete_stopped_entry(entry, reason);
     }
+    // Keep shutdown lifecycle facts intact. Workers may finish admitted work,
+    // and unread results retain original child authority when discarded.
+    drop(workers);
     // Accepted registrations retain authority even if their producer sent only
     // after completion. Fence each arrival before waiting for another command.
     while let Ok(command) = commands.recv() {
@@ -1415,116 +1415,76 @@ fn drive_lifecycle(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn start_worker_jobs(
+fn dispatch_worker_jobs(
     queued: &mut VecDeque<WorkerJob>,
-    active: &mut HashMap<u64, thread::JoinHandle<()>>,
-    active_cleanups: &mut usize,
-    active_finalizers: &mut usize,
-    completion_tx: &mpsc::Sender<CleanupCompletion>,
-    wake: &OwnerWake,
-    diagnostics: &OwnerDiagnostics,
+    workers: &mut Workers,
+    #[cfg(test)] diagnostics: &OwnerDiagnostics,
     entries: &mut [NativeEntry],
-    next_job_id: &mut u64,
-    resources: crate::ResourceLimits,
 ) {
-    while let Some(index) = queued.iter().position(|job| match job {
-        WorkerJob::Cleanup(_) => *active_cleanups < resources.cleanup_workers,
-        WorkerJob::Finalize(_) => *active_finalizers < resources.finalize_workers,
-    }) {
-        let job = queued
-            .remove(index)
-            .expect("eligible native worker job remains queued");
-        *next_job_id = next_job_id.checked_add(1).expect("cleanup job id overflow");
-        let job_id = *next_job_id;
-        let run_id = match &job {
-            WorkerJob::Cleanup(job) => job.run_id,
-            WorkerJob::Finalize(job) => job.run_id,
+    while let Some(index) = queued
+        .iter()
+        .position(|job| workers.has_capacity(job.kind()))
+    {
+        let job = queued.remove(index).expect("eligible lifecycle job");
+        let run_id = job.run_id();
+        let kind = job.kind();
+        let lifecycle = match kind {
+            WorkerKind::Cleanup => Lifecycle::Cleaning,
+            WorkerKind::Finalize => Lifecycle::Finalizing,
         };
-        let worker_lifecycle = match &job {
-            WorkerJob::Cleanup(_) => Lifecycle::Cleaning,
-            WorkerJob::Finalize(_) => Lifecycle::Finalizing,
+        let request = workers::Request {
+            job,
+            #[cfg(test)]
+            postlude: mutex_lock(&diagnostics.worker_postlude).take_if(|postlude| {
+                postlude.run_id == run_id && matches!(kind, WorkerKind::Finalize)
+            }),
         };
-        let holder = Arc::new(Mutex::new(Some(job)));
-        let worker_holder = Arc::clone(&holder);
-        let completion_tx = completion_tx.clone();
-        let completion_wake = wake.clone();
-        let fail_spawn = diagnostics
-            .fail_next_worker_spawn
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |remaining| {
-                remaining.checked_sub(1)
-            })
-            .is_ok();
-        let spawn = if fail_spawn {
-            Err(io::Error::other("injected native worker spawn failure"))
+        #[cfg(test)]
+        let submitted = if diagnostics
+            .fail_next_worker_dispatch
+            .swap(false, Ordering::AcqRel)
+        {
+            Err(request.job)
         } else {
-            thread::Builder::new()
-                .name("ctxmux-native-blocking".to_owned())
-                .spawn(move || {
-                    let job = mutex_lock(&worker_holder)
-                        .take()
-                        .expect("cleanup worker takes exactly one job");
-                    let outcome = match job {
-                        WorkerJob::Cleanup(job) => WorkerOutcome::Cleanup(execute_cleanup(job)),
-                        WorkerJob::Finalize(job) => {
-                            job.run.publish_terminal(job.state);
-                            WorkerOutcome::Finalized
-                        }
-                    };
-                    let _ = completion_tx.send(CleanupCompletion {
-                        job_id,
-                        run_id,
-                        outcome,
-                    });
-                    completion_wake.wake();
-                })
+            workers.submit(kind, request)
         };
-        match spawn {
-            Ok(handle) => {
-                let previous = active.insert(job_id, handle);
-                debug_assert!(previous.is_none());
-                match &worker_lifecycle {
-                    Lifecycle::Cleaning => *active_cleanups += 1,
-                    Lifecycle::Finalizing => *active_finalizers += 1,
-                    _ => unreachable!("native worker job has a lifecycle owner"),
-                }
-                set_lifecycle(entries, run_id, worker_lifecycle);
+        #[cfg(not(test))]
+        let submitted = workers.submit(kind, request);
+        match submitted {
+            Ok(()) => set_lifecycle(entries, run_id, lifecycle),
+            Err(WorkerJob::Cleanup(job)) => {
+                let outcome = fail_cleanup(job, "original Native cleanup could not reach a worker");
+                apply_cleanup_outcome(entries, run_id, outcome);
             }
-            Err(error) => {
-                let job = mutex_lock(&holder)
-                    .take()
-                    .expect("failed spawn leaves cleanup job with caller");
-                match job {
-                    WorkerJob::Cleanup(job) => {
-                        let outcome = fail_cleanup_spawn(job, &error);
-                        apply_cleanup_outcome(entries, run_id, outcome);
-                    }
-                    WorkerJob::Finalize(job) => {
-                        job.wait_failure.record(
-                            run_id,
-                            &format!("failed to start native terminal finalizer: {error}"),
-                        );
-                        set_lifecycle(entries, run_id, Lifecycle::Done);
-                    }
-                }
+            Err(WorkerJob::Finalize(job)) => {
+                job.wait_failure.record(
+                    run_id,
+                    "original Native terminal publication could not reach a worker",
+                );
+                set_lifecycle(entries, run_id, Lifecycle::Done);
             }
         }
     }
 }
 
 fn execute_cleanup(mut job: CleanupJob) -> CleanupOutcome {
-    let result = job.watching.child.with_mut(|child| match &mut job.kind {
-        CleanupKind::Stop(_) | CleanupKind::Unpublished => {
-            job.watching
+    let result = crate::diagnostics::catch_native_unwind(AssertUnwindSafe(|| {
+        job.watching.child.with_mut(|child| match &mut job.kind {
+            CleanupKind::Stop(_) | CleanupKind::Unpublished => {
+                job.watching
+                    .session
+                    .stop(child, STOP_GRACEFUL_TIMEOUT, STOP_FORCED_TIMEOUT)
+            }
+            CleanupKind::Natural { .. } => job
+                .watching
                 .session
-                .stop(child, STOP_GRACEFUL_TIMEOUT, STOP_FORCED_TIMEOUT)
-        }
-        CleanupKind::Natural { .. } => job
-            .watching
-            .session
-            .finish_after_direct_exit(child, Instant::now() + STOP_FORCED_TIMEOUT)
-            .map(|(status, disposition)| (disposition, status)),
-    });
+                .finish_after_direct_exit(child, Instant::now() + STOP_FORCED_TIMEOUT)
+                .map(|(status, disposition)| (disposition, status)),
+        })
+    }));
+    let Ok(result) = result else {
+        return fail_cleanup(job, "original Native cleanup worker unwound");
+    };
 
     match result {
         Ok((disposition, status)) => {
@@ -1541,8 +1501,13 @@ fn execute_cleanup(mut job: CleanupJob) -> CleanupOutcome {
                 CleanupKind::Unpublished => {}
             }
             job.watching.control.mark_closed();
-            if let Some(after_wait) = job.after_wait.take() {
-                after_wait();
+            if let Some(after_wait) = job.after_wait.take()
+                && crate::diagnostics::catch_native_unwind(AssertUnwindSafe(after_wait)).is_err()
+            {
+                let _ = crate::diagnostics::record(format_args!(
+                    "ctxmuxd Native post-wait hook unwound for {} after reap",
+                    job.run_id
+                ));
             }
             CleanupOutcome::Terminal {
                 state: exit_state(&status),
@@ -1581,60 +1546,42 @@ fn execute_cleanup(mut job: CleanupJob) -> CleanupOutcome {
     }
 }
 
-fn fail_cleanup_spawn(mut job: CleanupJob, error: &io::Error) -> CleanupOutcome {
-    let message = format!("failed to start bounded native cleanup owner: {error}");
+fn fail_cleanup(mut job: CleanupJob, message: &str) -> CleanupOutcome {
     match job.kind {
         CleanupKind::Stop(reply) => {
-            let _ = reply.send(StopOwnerResult::Unknown(message.clone()));
+            let _ = reply.send(StopOwnerResult::Unknown(message.to_owned()));
         }
         CleanupKind::Natural { stop } => {
             if let Some(reply) = stop {
-                let _ = reply.send(StopOwnerResult::Unknown(message.clone()));
+                let _ = reply.send(StopOwnerResult::Unknown(message.to_owned()));
             }
         }
-        CleanupKind::Unpublished => job.watching.control.record_cleanup_error(message.clone()),
+        CleanupKind::Unpublished => job
+            .watching
+            .control
+            .record_cleanup_error(message.to_owned()),
     }
     job.watching
         .control
-        .mark_wait_authority_lost(message.clone(), job.watching.child.into_child());
-    job.watching.wait_failure.record(job.run_id, &message);
+        .mark_wait_authority_lost(message.to_owned(), job.watching.child.into_child());
+    job.watching.wait_failure.record(job.run_id, message);
     job.after_wait.take();
     CleanupOutcome::AuthorityLost {
         control: job.watching.control,
     }
 }
 
-fn drain_completions(
-    completions: &mpsc::Receiver<CleanupCompletion>,
-    entries: &mut [NativeEntry],
-    active: &mut HashMap<u64, thread::JoinHandle<()>>,
-    active_cleanups: &mut usize,
-    active_finalizers: &mut usize,
-) {
-    while let Ok(completion) = completions.try_recv() {
-        if let Some(worker) = active.remove(&completion.job_id) {
-            let _ = worker.join();
-        }
-        match &completion.outcome {
-            WorkerOutcome::Cleanup(_) => {
-                *active_cleanups = active_cleanups
-                    .checked_sub(1)
-                    .expect("native cleanup worker count cannot underflow");
-            }
-            WorkerOutcome::Finalized => {
-                *active_finalizers = active_finalizers
-                    .checked_sub(1)
-                    .expect("native finalizer worker count cannot underflow");
-            }
-        }
-        match completion.outcome {
-            WorkerOutcome::Cleanup(outcome) => {
+fn drain_completions(workers: &mut Workers, entries: &mut [NativeEntry]) {
+    while let Some(mut completion) = workers.next_completion() {
+        match completion.take() {
+            workers::Outcome::Cleaned(outcome) => {
                 apply_cleanup_outcome(entries, completion.run_id, outcome);
             }
-            WorkerOutcome::Finalized => {
+            workers::Outcome::Finalized => {
                 set_lifecycle(entries, completion.run_id, Lifecycle::Done);
             }
         }
+        workers.finish(completion);
     }
 }
 
@@ -2060,10 +2007,6 @@ fn read_ready_outputs(
     Ok(())
 }
 
-fn detach_active_workers(active: &mut HashMap<u64, thread::JoinHandle<()>>) {
-    active.clear();
-}
-
 fn preserve_shutdown_authority(entries: &mut Vec<NativeEntry>, queued: &mut VecDeque<WorkerJob>) {
     // Owner completion is not evidence of waitid failure or child exit. Keep
     // the actual holders (including unread PTY bytes) alive until process exit;
@@ -2071,10 +2014,7 @@ fn preserve_shutdown_authority(entries: &mut Vec<NativeEntry>, queued: &mut VecD
     // This retained cost is real and is not silently reclaimed as a reaped Run.
     for job in queued.drain(..) {
         if let WorkerJob::Cleanup(job) = job {
-            job.watching
-                .control
-                .retain_owner_stopped_child(job.watching.child.into_child());
-            std::mem::forget(job.watching.control);
+            job.watching.preserve_on_owner_stop();
         }
     }
     for mut entry in entries.drain(..) {
@@ -2312,7 +2252,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn cleanup_spawn_failure_fail_stops_the_production_owner() {
+    async fn cleanup_dispatch_failure_preserves_original_child_authority() {
         let owner = NativeRunOwner::default();
         let failure = NativeWaitFailure::default();
         let id = RunId::new();
@@ -2328,13 +2268,13 @@ mod tests {
             )
             .map_err(|error| error.into_parts().0)
             .expect("register production cleanup failure fixture");
-        owner.fail_next_worker_spawn();
+        owner.fail_next_worker_dispatch();
         let error = control
             .begin_stop()
             .expect("reserve cleanup before Stop mutation")
             .resolve(Duration::from_secs(1))
             .await
-            .expect_err("injected worker spawn failure is explicit");
+            .expect_err("injected worker dispatch failure is explicit");
         assert_eq!(error.disposition, CommandDisposition::Unknown);
         assert_eq!(error.error.code, ErrorCode::Io);
         tokio::time::timeout(Duration::from_secs(1), async {
@@ -2343,7 +2283,7 @@ mod tests {
             }
         })
         .await
-        .expect("spawn failure transfers child authority fail-stop");
+        .expect("dispatch failure transfers child authority fail-stop");
     }
 
     fn spawn_actual_service_run(
@@ -2376,6 +2316,80 @@ mod tests {
             || {},
         )
         .unwrap()
+    }
+
+    pub(super) struct WorkerPostlude {
+        pub(super) run_id: RunId,
+        entered: tokio::sync::oneshot::Sender<()>,
+        release: mpsc::Receiver<()>,
+    }
+
+    impl WorkerPostlude {
+        pub(super) fn wait(self) {
+            if self.entered.send(()).is_ok() {
+                let _ = self.release.recv();
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_finishing_worker_does_not_hold_the_shared_native_owner() {
+        let owner = NativeRunOwner::with_resources(crate::ResourceLimits {
+            finalize_workers: 1,
+            ..crate::ResourceLimits::DEFAULT
+        });
+        let fixture = "stty raw -echo; printf READY; exec /bin/cat";
+        let first = spawn_actual_service_run(&owner, fixture, NativeWaitFailure::default());
+        let neighbor = spawn_actual_service_run(&owner, fixture, NativeWaitFailure::default());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while first.info().latest_output_bytes != 5 || neighbor.info().latest_output_bytes != 5
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let (entered, parked) = tokio::sync::oneshot::channel();
+        let (release, released) = mpsc::channel();
+        *crate::mutex_lock(&owner.inner.diagnostics.worker_postlude) = Some(WorkerPostlude {
+            run_id: first.id,
+            entered,
+            release: released,
+        });
+        first.stop().await.expect("reap the first original child");
+        tokio::time::timeout(Duration::from_secs(2), parked)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(first.child_reaped());
+        assert!(!first.native_control().unwrap().entry_retired());
+
+        let receipt = neighbor
+            .stop()
+            .await
+            .expect("neighbor retains its original Stop window");
+        assert!(neighbor.child_reaped());
+        assert!(matches!(
+            receipt,
+            ctxmux_protocol::ControlReceipt::Stop { .. }
+        ));
+        assert!(
+            neighbor.is_running(),
+            "the occupied finalize slot cannot be reused"
+        );
+        assert_eq!(
+            ctxmux_client::replay_bytes(&neighbor.lock_owner(&neighbor.output).replay(0).chunks),
+            b"READY"
+        );
+        release.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !first.terminal_visibility_ready() || !neighbor.terminal_visibility_ready() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
