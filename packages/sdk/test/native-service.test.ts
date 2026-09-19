@@ -10,8 +10,13 @@ import {
   CtxmuxClient,
   CtxmuxCommandError,
   CtxmuxInvalidFrameError,
+  CtxmuxUnsupportedCapabilityError,
+  NATIVE_TERMINAL_REPLY_VERSION,
   PROTOCOL_VERSION,
+  RUNTIME_CAPABILITY_NATIVE_INPUT_RECEIPT,
+  RUNTIME_CAPABILITY_NATIVE_TERMINAL_REPLIES,
   RUNTIME_CAPABILITY_NATIVE_RECOVERABLE_INPUT,
+  createOperationKey,
   inputOperationKey,
   type ControlFailure,
   type DiagnosticsSnapshot,
@@ -778,5 +783,221 @@ test("recoverable lookup pressure preserves Unknown without replaying the reques
       error.code === "control_backpressure" &&
       error.disposition === "unknown" &&
       error.confirmedInputBytes === null,
+  );
+});
+
+const OTHER_ID = "018f47f2-9df7-7f5f-8f2d-d3353f114ae9";
+const REPLY_CAPABILITY = {
+  [RUNTIME_CAPABILITY_NATIVE_TERMINAL_REPLIES]:
+    NATIVE_TERMINAL_REPLY_VERSION + 1,
+};
+
+test("terminal reply ownership and observation require the dispatch Hello", async (context) => {
+  const spec = { ...run().spec!, terminal_replies: "native_dsr_da" as const };
+  for (const invoke of [
+    (client: CtxmuxClient) => client.start(spec),
+    (client: CtxmuxClient) => client.fork(ID, { type: "level_b", spec }),
+    (client: CtxmuxClient) => client.observeTerminalReplies(ID, 0),
+  ]) {
+    const client = await fixture(context, null, []);
+    await assert.rejects(
+      invoke(client),
+      (error: unknown) =>
+        error instanceof CtxmuxUnsupportedCapabilityError &&
+        error.capability === RUNTIME_CAPABILITY_NATIVE_TERMINAL_REPLIES &&
+        error.requiredVersion === NATIVE_TERMINAL_REPLY_VERSION &&
+        error.advertisedVersion === undefined,
+    );
+  }
+});
+
+test("newer capabilities satisfy terminal reply and input receipt queries", async (context) => {
+  const observation = {
+    run_id: ID,
+    process_id: 42,
+    covers_after_output_byte: 0,
+    through_output_byte: 0,
+    applied_input_bytes: 0,
+    replies: [],
+  };
+  const replies = await fixture(
+    context,
+    { type: "observe_terminal_replies", id: ID, after_output_byte: 0 },
+    [{ type: "response", response: { type: "terminal_replies", observation } }],
+    PROTOCOL_VERSION,
+    false,
+    REPLY_CAPABILITY,
+  );
+  assert.deepEqual(
+    (await replies.observeTerminalReplies(ID, 0)).observation,
+    observation,
+  );
+
+  const operationKey = inputOperationKey("native-query");
+  const key = {
+    daemon_instance: ID,
+    id: ID,
+    operation_key: operationKey,
+    expected_byte: 0,
+  };
+  const outcome = { state: "pending" };
+  const receipts = await fixture(
+    context,
+    { type: "observe_input_receipt", key },
+    [{ type: "response", response: { type: "input_receipt", key, outcome } }],
+    PROTOCOL_VERSION,
+    false,
+    { [RUNTIME_CAPABILITY_NATIVE_INPUT_RECEIPT]: 2 },
+  );
+  assert.deepEqual(
+    await receipts.observeInputReceipt({
+      daemonInstance: ID,
+      runId: ID,
+      operationKey,
+      expectedByte: 0,
+    }),
+    outcome,
+  );
+});
+
+test("creation confirms the selected terminal reply owner and rejects downgraded forks", async (context) => {
+  const operationKey = createOperationKey("explicit-owner");
+  const spec = {
+    ...run().spec!,
+    terminal_replies: "xterm_sixel_identity" as const,
+  };
+  const request = { type: "start", operation_key: operationKey, spec };
+  for (const result of [run(), { ...run(), spec }]) {
+    const client = await fixture(
+      context,
+      request,
+      [{ type: "response", response: { type: "started", run: result } }],
+      PROTOCOL_VERSION,
+      false,
+      REPLY_CAPABILITY,
+    );
+    const created = client.start(spec, operationKey);
+    if (result.spec?.terminal_replies === undefined) {
+      await assert.rejects(created, CtxmuxInvalidFrameError);
+    } else {
+      assert.deepEqual(await created, result);
+    }
+  }
+  const plan = { type: "level_b" as const, spec };
+  const downgraded = {
+    ...run(),
+    spec,
+    lineage: { parent: OTHER_ID, fidelity: "level_a" },
+  };
+  const client = await fixture(
+    context,
+    { type: "fork", parent: OTHER_ID, operation_key: operationKey, plan },
+    [{ type: "response", response: { type: "forked", run: downgraded } }],
+    PROTOCOL_VERSION,
+    false,
+    REPLY_CAPABILITY,
+  );
+  await assert.rejects(
+    client.fork(OTHER_ID, plan, operationKey),
+    CtxmuxInvalidFrameError,
+  );
+});
+
+test("a matching Status or control receipt kind cannot substitute another Run", async (context) => {
+  const other = { ...run(), id: OTHER_ID };
+  const reader = await fixture(context, { type: "status", id: ID }, [
+    status(other),
+  ]);
+  await assert.rejects(reader.status(ID), CtxmuxInvalidFrameError);
+  const size = { cols: 80, rows: 24 };
+  for (const [request, receipt] of [
+    [
+      { type: "resize", id: ID, size },
+      { type: "resize", applied_size: size },
+    ],
+    [
+      { type: "signal", id: ID, signal: "interrupt" },
+      { type: "signal", signal: "interrupt" },
+    ],
+  ] as const) {
+    const client = await fixture(context, request, [
+      {
+        type: "response",
+        response: { type: "control_accepted", run: other, receipt },
+      },
+    ]);
+    await assert.rejects(
+      request.type === "resize"
+        ? client.resize(ID, size)
+        : client.interrupt(ID),
+      (error: unknown) =>
+        error instanceof CtxmuxCommandError && error.disposition === "unknown",
+    );
+  }
+});
+
+test("JavaScript callers must explicitly choose the recoverable Input cursor policy", async () => {
+  const client = new CtxmuxClient({ socketPath: "unused.sock" });
+  for (const cursorPolicy of [undefined, "automatic"]) {
+    await assert.rejects(
+      client.recoverableInput({
+        daemonInstance: ID,
+        runId: ID,
+        operationKey: inputOperationKey("cursor"),
+        expectedByte: 0,
+        data: "a",
+        // @ts-expect-error A JavaScript caller can omit or misspell this required field.
+        cursorPolicy,
+      }),
+      { name: "TypeError", message: /cursorPolicy/ },
+    );
+  }
+});
+
+test("a later caller mutation cannot relax an exact Input cursor", async (context) => {
+  const operation = {
+    daemonInstance: ID,
+    runId: ID,
+    operationKey: inputOperationKey("exact"),
+    expectedByte: 0,
+    cursorPolicy: "exact" as const,
+    data: "a",
+  };
+  const later = run();
+  later.applied_input_bytes = 2;
+  later.native_service!.input.completed_input_bytes = 2;
+  const client = await fixture(
+    context,
+    {
+      type: "recoverable_input",
+      operation: {
+        daemon_instance: ID,
+        operation_key: "exact",
+        id: ID,
+        expected_byte: 0,
+        cursor_policy: "exact",
+        data: [97],
+      },
+    },
+    [
+      {
+        type: "response",
+        response: {
+          type: "input_applied",
+          run: later,
+          range: { start_byte: 1, end_byte: 2 },
+        },
+      },
+    ],
+    PROTOCOL_VERSION,
+    false,
+    { [RUNTIME_CAPABILITY_NATIVE_RECOVERABLE_INPUT]: 1 },
+  );
+  const pending = client.recoverableInput(operation);
+  Object.assign(operation, { cursorPolicy: "allow_terminal_replies" });
+  await assert.rejects(
+    pending,
+    (error: unknown) =>
+      error instanceof CtxmuxCommandError && error.disposition === "unknown",
   );
 });
