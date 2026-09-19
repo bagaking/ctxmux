@@ -5607,8 +5607,11 @@ impl Run {
         }
     }
 
-    fn native_output_pressure(&self, pressured: bool) {
-        let pressured = pressured
+    fn native_output_pressure(&self, admission_pressure: Option<bool>) {
+        // Until the journal can grant a turn, its lock says nothing about
+        // available space. Retain the last observation and check durable debt.
+        let pressured = admission_pressure
+            .unwrap_or_else(|| self.published_output_pressure.load(Ordering::Relaxed))
             || self
                 .durable_output
                 .get()

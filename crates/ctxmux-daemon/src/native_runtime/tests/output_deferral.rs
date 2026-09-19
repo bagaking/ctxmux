@@ -68,7 +68,7 @@ fn assert_target_wakes(reader: &mut UnixStream) {
 fn unrelated_unlock_preserves_output_deferral() {
     let (run, mut reader) = deferral_wake_fixture();
     let held = run.lock_owner(&run.output);
-    assert!(run.try_output_turn().is_none());
+    assert_eq!(run.try_output_turn().err().unwrap().pressure(), Some(true));
     assert_no_wake(&mut reader);
     drop(held);
     assert_target_wakes(&mut reader);
@@ -78,7 +78,7 @@ fn unrelated_unlock_preserves_output_deferral() {
 fn unrelated_unlock_preserves_binding_deferral() {
     let (run, mut reader) = deferral_wake_fixture();
     let held = run.lock_owner(&run.persistence);
-    assert!(run.try_output_turn().is_none());
+    assert_eq!(run.try_output_turn().err().unwrap().pressure(), Some(true));
     assert_no_wake(&mut reader);
     drop(held);
     assert_target_wakes(&mut reader);
@@ -88,7 +88,7 @@ fn unrelated_unlock_preserves_binding_deferral() {
 fn unrelated_unlock_preserves_transition_deferral() {
     let (run, mut reader) = deferral_wake_fixture();
     let held = run.lock_owner(&run.persistence_transition);
-    assert!(run.try_output_turn().is_none());
+    assert_eq!(run.try_output_turn().err().unwrap().pressure(), Some(true));
     drop(run.lock_owner(&run.output));
     assert_no_wake(&mut reader);
     drop(held);

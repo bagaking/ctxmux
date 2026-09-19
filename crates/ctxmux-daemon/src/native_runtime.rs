@@ -1636,7 +1636,7 @@ fn queue_ready_terminals(
             let Some(run) = entry.run.upgrade() else {
                 continue;
             };
-            let Some(mut turn) = run.try_output_turn() else {
+            let Ok(mut turn) = run.try_output_turn() else {
                 // Busy is not source loss. Only its actual guard release can
                 // wake this reader; do not publish Gap or drop unread bytes.
                 if let Some(terminal) = entry.terminal.as_mut() {
@@ -1781,26 +1781,33 @@ fn poll_outputs(
         if let Some(output) = &mut entry.output
             && let Some(run) = entry.run.upgrade()
         {
-            if (output.paused || output.pending_offer)
+            let pressure = if (output.paused || output.pending_offer)
                 && output
                     .shared_output_retry
                     .is_none_or(|retry| retry <= Instant::now())
             {
                 output.shared_output_retry = None;
-                if let Some(mut turn) = run.try_output_turn() {
-                    output.paused = turn.capacity() == 0;
-                    output.pending_offer = turn.has_unoffered();
-                    if turn.journal_unavailable() {
-                        output.shared_output_retry =
-                            Some(Instant::now() + SHARED_OUTPUT_RECHECK_INTERVAL);
+                match run.try_output_turn() {
+                    Ok(mut turn) => {
+                        output.paused = turn.capacity() == 0;
+                        output.pending_offer = turn.has_unoffered();
+                        if turn.journal_unavailable() {
+                            output.shared_output_retry =
+                                Some(Instant::now() + SHARED_OUTPUT_RECHECK_INTERVAL);
+                        }
+                        Some(output.paused)
                     }
-                } else {
-                    output.paused = true;
+                    Err(wait) => {
+                        output.paused = true;
+                        wait.pressure()
+                    }
                 }
-            }
+            } else {
+                Some(output.paused)
+            };
             // A disk-pressure transition wakes this existing owner even when
             // the child is quiet. No additional output-turn lock is acquired.
-            run.native_output_pressure(output.paused);
+            run.native_output_pressure(pressure);
         }
     }
     let deadline = poll_deadline(entries, signal_driven);
@@ -1939,46 +1946,45 @@ fn read_ready_outputs(
                 .control
                 .progress_input(resources.input_turn_commands, resources.input_turn_bytes);
         }
-        if !output_ready || entries[index].output.is_none() {
+        if !output_ready {
             continue;
         }
-        let Some(run) = entries[index].run.upgrade() else {
-            entries[index].output = None;
+        let entry = &mut entries[index];
+        let Some(output) = entry.output.as_mut() else {
+            continue;
+        };
+        let Some(run) = entry.run.upgrade() else {
+            entry.output = None;
             continue;
         };
         // Acquire the complete output admission turn before touching the PTY.
         // A slow export or persistence transition stays local to this Run.
-        let Some(mut turn) = run.try_output_turn() else {
-            if let Some(output) = &mut entries[index].output {
+        let mut turn = match run.try_output_turn() {
+            Ok(turn) => turn,
+            Err(wait) => {
                 output.paused = true;
+                run.native_output_pressure(wait.pressure());
+                continue;
             }
-            run.native_output_pressure(true);
-            continue;
         };
         let capacity = turn.capacity().min(OUTPUT_READ_BUFFER_BYTES);
-        run.native_output_pressure(capacity == 0);
+        run.native_output_pressure(Some(capacity == 0));
         if capacity == 0 {
-            if let Some(output) = &mut entries[index].output {
-                output.paused = true;
-                if turn.journal_unavailable() {
-                    output.shared_output_retry =
-                        Some(Instant::now() + SHARED_OUTPUT_RECHECK_INTERVAL);
-                }
+            output.paused = true;
+            if turn.journal_unavailable() {
+                output.shared_output_retry = Some(Instant::now() + SHARED_OUTPUT_RECHECK_INTERVAL);
             }
             continue;
         }
-        let Some(output) = entries[index].output.as_mut() else {
-            continue;
-        };
         let mut buffer = [0_u8; OUTPUT_READ_BUFFER_BYTES];
         match output.reader.read(&mut buffer[..capacity]) {
             Ok(0) => {
                 run.native_output_closed(None);
-                entries[index].output = None;
+                entry.output = None;
             }
             Ok(read) => {
                 output.pending_offer = turn.record(&buffer[..read]);
-                if let Some(terminal) = entries[index].terminal.as_mut() {
+                if let Some(terminal) = entry.terminal.as_mut() {
                     terminal.deadline = Instant::now() + OUTPUT_DRAIN_TIMEOUT;
                 }
             }
@@ -1989,7 +1995,7 @@ fn read_ready_outputs(
                 ) => {}
             Err(error) if error.raw_os_error() == Some(Errno::IO.raw_os_error()) => {
                 run.native_output_closed(None);
-                entries[index].output = None;
+                entry.output = None;
             }
             Err(error) => {
                 run.native_output_closed(Some(&error.to_string()));
@@ -1997,7 +2003,7 @@ fn read_ready_outputs(
                     "ctxmuxd PTY read failed for {}: {error}",
                     run.id
                 ));
-                entries[index].output = None;
+                entry.output = None;
             }
         }
     }

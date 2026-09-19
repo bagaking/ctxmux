@@ -51,6 +51,20 @@ pub(crate) struct OutputDeferrals {
     transition: AtomicBool,
 }
 
+pub(crate) enum OutputTurnWait {
+    RunOwner,
+    SharedJournal,
+}
+
+impl OutputTurnWait {
+    pub(crate) const fn pressure(self) -> Option<bool> {
+        match self {
+            Self::RunOwner => Some(true),
+            Self::SharedJournal => None,
+        }
+    }
+}
+
 pub(crate) struct RunOwnerGuard<'a, T> {
     guard: Option<MutexGuard<'a, T>>,
     run: &'a Run,
@@ -150,36 +164,44 @@ impl Run {
                 .map_or(0, PersistentRun::retention_protected_from),
         )
     }
-    pub(crate) fn try_output_turn(&self) -> Option<NativeOutputTurn<'_>> {
+    pub(crate) fn try_output_turn(&self) -> Result<NativeOutputTurn<'_>, OutputTurnWait> {
         let transition = if self.persistence_mode == PersistenceMode::PersistentCapable {
-            Some(self.try_owner(&self.persistence_transition)?)
+            Some(
+                self.try_owner(&self.persistence_transition)
+                    .ok_or(OutputTurnWait::RunOwner)?,
+            )
         } else {
             None
         };
-        let output = self.try_owner(&self.output)?;
+        let output = self
+            .try_owner(&self.output)
+            .ok_or(OutputTurnWait::RunOwner)?;
         let persistence = if self.persistence_mode == PersistenceMode::PersistentCapable {
-            self.try_owner(&self.persistence)?.active().cloned()
+            self.try_owner(&self.persistence)
+                .ok_or(OutputTurnWait::RunOwner)?
+                .active()
+                .cloned()
         } else {
             None
         };
         let journal = if let Some(owner) = self.durable_output.get() {
             let owner = owner.published();
-            let durable = persistence.as_ref()?;
+            let durable = persistence.as_ref().ok_or(OutputTurnWait::RunOwner)?;
             let guard = if let Some(guard) = self.try_owner(owner) {
                 guard
             } else {
                 durable.request_output_wake();
-                self.try_owner(owner)?
+                self.try_owner(owner).ok_or(OutputTurnWait::SharedJournal)?
             };
             Some(guard)
         } else if self.persistence_mode == PersistenceMode::PersistentCapable {
             // An unpublished start has no exact durable Run identity. The
             // original native activation wakes this reader once it owns one.
-            return None;
+            return Err(OutputTurnWait::RunOwner);
         } else {
             None
         };
-        Some(NativeOutputTurn {
+        Ok(NativeOutputTurn {
             run: self,
             journal,
             journal_unavailable: false,
