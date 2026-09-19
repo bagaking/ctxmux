@@ -643,7 +643,12 @@ The important guarantees are behavioral, not implied by lock types.
   per daemon and take effect at startup. The PTY owner dispatches bounded work
   and applies its results. A group holds its original slot until the result is
   applied. Child cleanup requires its existing permit and terminal publication
-  uses the separate finalization group. During shutdown, an unread cleanup
+  uses the separate finalization group. The PTY owner retains a reaped child's
+  exit status until that group accepts it. A closed publication mailbox is
+  replaced within the configured worker budget. While worker creation is
+  under host pressure, the owner keeps serving the other Runs and schedules
+  its next admission attempt. On shutdown it settles pending publications
+  whose PTY output was already drained. During shutdown, an unread cleanup
   result retains the original child authority when the child has not been
   proved reaped. Unavailable owner state remains observable on the original
   Run.
