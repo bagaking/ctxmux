@@ -53,6 +53,20 @@ struct FenceSnapshot {
     cleaning: bool,
 }
 
+impl FenceSnapshot {
+    fn assert_unread_output_at_hangup(&self) {
+        use rustix::event::PollFlags;
+
+        assert!(
+            self.cleaning
+                && self
+                    .reader_flags
+                    .is_some_and(|flags| flags.contains(PollFlags::IN | PollFlags::HUP)),
+            "expected unread output on a hung-up PTY at the cleanup fence: {self:?}"
+        );
+    }
+}
+
 pub(in crate::native_runtime) struct FenceObserver {
     run_id: RunId,
     report: tokio::sync::oneshot::Sender<FenceSnapshot>,
@@ -514,11 +528,36 @@ fn check_cold_recovery(state: &Path, original: &RunInfo, rolled_back: RunId) {
     assert!(saved.source_gap_after_byte.is_none());
 }
 
+fn rerun_without_other_tests(test_name: &str) -> bool {
+    const ISOLATED: &str = "CTXMUX_ISOLATED_PTY_FENCE";
+    if std::env::var_os(ISOLATED).is_some() {
+        return false;
+    }
+
+    // Open the PTY in the isolated process. An unrelated fork in the test
+    // runner could otherwise keep the slave open until exec.
+    let module = module_path!().split_once("::").unwrap().1;
+    let test = format!("{module}::{test_name}");
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([test.as_str(), "--exact", "--nocapture"])
+        .env(ISOLATED, "1")
+        .output()
+        .unwrap();
+    assert!(
+        child.status.success() && String::from_utf8_lossy(&child.stdout).contains("1 passed"),
+        "isolated PTY fence {test_name} failed: {}",
+        String::from_utf8_lossy(&child.stderr)
+    );
+    true
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn rollback_and_original_terminal_share_the_same_shutdown_handoff() {
     use ctxmux_protocol::StorageTransactionOutcome;
-    use rustix::event::PollFlags;
 
+    if rerun_without_other_tests("rollback_and_original_terminal_share_the_same_shutdown_handoff") {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let state = dir.path().join("state");
     let marker = dir.path().join("private.pid");
@@ -567,13 +606,7 @@ async fn rollback_and_original_terminal_share_the_same_shutdown_handoff() {
     fence_live_owner(owner, Fence::ShutdownCommand);
     await_owner_retirement(owner).await;
     let snapshot = at_fence.await.unwrap();
-    assert!(
-        snapshot.cleaning
-            && snapshot
-                .reader_flags
-                .unwrap()
-                .contains(PollFlags::IN | PollFlags::HUP)
-    );
+    snapshot.assert_unread_output_at_hangup();
     pub_job.release.send(()).unwrap();
     private_job.release.send(()).unwrap();
     assert!(!pub_job.delivered.recv_timeout(LIMIT).unwrap());
@@ -607,11 +640,13 @@ async fn rollback_and_original_terminal_share_the_same_shutdown_handoff() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn shutdown_cleanup_before_creation_rollback_releases_original_reader() {
     use ctxmux_protocol::StorageTransactionOutcome;
-    use rustix::{
-        event::PollFlags,
-        process::{Pid, Signal, kill_process},
-    };
+    use rustix::process::{Pid, Signal, kill_process};
 
+    if rerun_without_other_tests(
+        "shutdown_cleanup_before_creation_rollback_releases_original_reader",
+    ) {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let state = dir.path().join("state");
     let marker = dir.path().join("private.pid");
@@ -654,13 +689,7 @@ async fn shutdown_cleanup_before_creation_rollback_releases_original_reader() {
     fence_live_owner(owner, Fence::BrokenWakePeer);
     await_owner_retirement(owner).await;
     let snapshot = at_fence.await.unwrap();
-    assert!(
-        snapshot.cleaning
-            && snapshot
-                .reader_flags
-                .unwrap()
-                .contains(PollFlags::IN | PollFlags::HUP)
-    );
+    snapshot.assert_unread_output_at_hangup();
     private_cleanup.release.send(()).unwrap();
     assert!(!private_cleanup.delivered.recv_timeout(LIMIT).unwrap());
     assert!(private.output_publication.get().is_none());
@@ -707,6 +736,12 @@ async fn shutdown_cleanup_before_creation_rollback_releases_original_reader() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn shutdown_recovers_late_creation_commit_with_original_startup_output() {
+    if rerun_without_other_tests(
+        "shutdown_recovers_late_creation_commit_with_original_startup_output",
+    ) {
+        return;
+    }
+
     verify_reaped_creation_output(
         crate::CreationHookPoint::AfterSpawnWithRunHold,
         false,
@@ -717,6 +752,9 @@ async fn shutdown_recovers_late_creation_commit_with_original_startup_output() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn shutdown_recovers_bound_creation_after_shared_journal_unlocks() {
+    if rerun_without_other_tests("shutdown_recovers_bound_creation_after_shared_journal_unlocks") {
+        return;
+    }
     verify_reaped_creation_output(
         crate::CreationHookPoint::BeforePersistentRegistryConsume,
         true,
@@ -727,6 +765,11 @@ async fn shutdown_recovers_bound_creation_after_shared_journal_unlocks() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn shutdown_consumes_cleanup_delivered_after_original_creation_publishes() {
+    if rerun_without_other_tests(
+        "shutdown_consumes_cleanup_delivered_after_original_creation_publishes",
+    ) {
+        return;
+    }
     verify_reaped_creation_output(
         crate::CreationHookPoint::BeforePersistentRegistryConsume,
         true,
@@ -744,10 +787,7 @@ async fn verify_reaped_creation_output(
     hold_journal: bool,
     deliver_after_publication: bool,
 ) {
-    use rustix::{
-        event::PollFlags,
-        process::{Pid, Signal, kill_process},
-    };
+    use rustix::process::{Pid, Signal, kill_process};
 
     let dir = tempfile::tempdir().unwrap();
     let state = dir.path().join("state");
@@ -786,14 +826,7 @@ async fn verify_reaped_creation_output(
     });
     fence_live_owner(owner, Fence::BrokenWakePeer);
     await_owner_retirement(owner).await;
-    let fence = at_fence.await.unwrap();
-    assert!(
-        fence.cleaning
-            && fence
-                .reader_flags
-                .unwrap()
-                .contains(PollFlags::IN | PollFlags::HUP)
-    );
+    at_fence.await.unwrap().assert_unread_output_at_hangup();
     let guard = journal.map(mutex_lock);
     let wait = hold_journal.then(|| {
         let (signal, wait) = mpsc::channel();
