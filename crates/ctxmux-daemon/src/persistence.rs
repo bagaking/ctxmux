@@ -13704,7 +13704,7 @@ mod tests {
         hooks
             .filesystem_observation_failed
             .store(unknown_funding, Ordering::Release);
-        let (mut reopened, recovered) =
+        let (reopened, recovered) =
             StateStore::open(&state_dir, &AdmissionLimits::OPERATIONAL, None, hooks).unwrap();
         assert_eq!(recovered.len(), 2);
         let original = recovered.iter().find(|run| run.info.id == ids[0]).unwrap();
@@ -13885,15 +13885,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(store.replay_window(original).unwrap(), expected);
-        assert_eq!(
-            ctxmux_client::replay_bytes(
-                &store
-                    .read_packed_page(original, initial_head - 1, initial_head + 1)
-                    .unwrap()
-                    .chunks
-            ),
-            b"az"
-        );
+        let recovered_tail = store
+            .read_packed_page(original, initial_head - 1, initial_head + 1)
+            .unwrap();
+        assert_eq!(ctxmux_client::replay_bytes(&recovered_tail.chunks), b"az");
         assert_eq!(
             ctxmux_client::replay_bytes(
                 &store
