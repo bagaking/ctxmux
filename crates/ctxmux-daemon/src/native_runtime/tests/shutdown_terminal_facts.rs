@@ -453,6 +453,16 @@ fn park_cleanup(owner: &NativeRunOwner, run_id: RunId) -> ParkedCleanup {
     }
 }
 
+async fn reaped_state(
+    reached: tokio::sync::oneshot::Receiver<(RunState, Option<Instant>)>,
+) -> RunState {
+    tokio::time::timeout(LIMIT, reached)
+        .await
+        .unwrap()
+        .unwrap()
+        .0
+}
+
 async fn start_marked_private(
     client: ctxmux_client::Client,
     marker: std::path::PathBuf,
@@ -541,14 +551,7 @@ async fn rollback_and_original_terminal_share_the_same_shutdown_handoff() {
     let original = finalization::start_shell(&server.client).await;
     let pub_job = park_cleanup(owner, original.id);
     finalization::input(&server.client, &original, b"original\n").await;
-    assert_eq!(
-        tokio::time::timeout(LIMIT, pub_job.reached)
-            .await
-            .unwrap()
-            .unwrap()
-            .0,
-        EXIT
-    );
+    assert_eq!(reaped_state(pub_job.reached).await, EXIT);
     wait_for_durable_eof(&server.client, &original).await;
 
     hook.arm();
@@ -566,11 +569,7 @@ async fn rollback_and_original_terminal_share_the_same_shutdown_handoff() {
     assert!(
         matches!(err, ctxmux_client::ClientError::Protocol{storage_failure:Some(ref s),..} if s.transaction_outcome==StorageTransactionOutcome::NotCommitted)
     );
-    let private_status = tokio::time::timeout(LIMIT, private_job.reached)
-        .await
-        .unwrap()
-        .unwrap()
-        .0;
+    let private_status = reaped_state(private_job.reached).await;
     assert!(private.child_reaped());
     assert!(matches!(
         private.output_publication.get(),
@@ -645,14 +644,7 @@ async fn shutdown_cleanup_before_creation_rollback_releases_original_reader() {
     let original = finalization::start_shell(&server.client).await;
     let original_cleanup = park_cleanup(owner, original.id);
     finalization::input(&server.client, &original, b"original\n").await;
-    assert_eq!(
-        tokio::time::timeout(LIMIT, original_cleanup.reached)
-            .await
-            .unwrap()
-            .unwrap()
-            .0,
-        EXIT
-    );
+    assert_eq!(reaped_state(original_cleanup.reached).await, EXIT);
     wait_for_durable_eof(&server.client, &original).await;
 
     hook.arm();
@@ -667,11 +659,7 @@ async fn shutdown_cleanup_before_creation_rollback_releases_original_reader() {
     let private_cleanup = park_cleanup(owner, private.id);
     let child_pid = Pid::from_raw(private.pid.unwrap().try_into().unwrap()).unwrap();
     kill_process(child_pid, Signal::TERM).unwrap();
-    let private_exit = tokio::time::timeout(LIMIT, private_cleanup.reached)
-        .await
-        .unwrap()
-        .unwrap()
-        .0;
+    let private_exit = reaped_state(private_cleanup.reached).await;
     assert!(private.child_reaped());
     assert!(private.output_publication.get().is_none());
     let (report, at_fence) = tokio::sync::oneshot::channel();

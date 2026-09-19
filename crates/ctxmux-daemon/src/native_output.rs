@@ -184,7 +184,9 @@ impl Run {
         } else {
             None
         };
-        let journal_owner = self.durable_output().map(|binding| binding.published());
+        let journal_owner = self
+            .durable_output()
+            .map(crate::persistence::OutputBinding::published);
         if self.persistence_mode == PersistenceMode::PersistentCapable
             && (persistence.is_none() || journal_owner.is_none())
         {
