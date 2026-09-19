@@ -4581,6 +4581,148 @@ mod tests {
         (late, registration)
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn terminal_drain_with_hangup_preserves_the_original_pending_tail() {
+        use std::os::fd::AsRawFd as _;
+
+        let owner = NativeRunOwner::default();
+        let commands = borrow_owner_commands(&owner);
+        let (run, registration) = capture_registration(&owner, &commands, || {
+            spawn_actual_run(
+                &owner,
+                "printf 'original-tail'",
+                NativeWaitFailure::default(),
+                crate::PersistenceMode::PersistentCapable,
+            )
+        });
+        drop(commands);
+        let original = run.info();
+        let mut entries = [registration.into_entry()];
+        assert!(
+            matches!(&entries[0].lifecycle, super::Lifecycle::Watching(watching)
+            if watching.child.process_id() == original.pid)
+        );
+        let resources = crate::ResourceLimits::DEFAULT;
+        let (wake, mut wake_reader) = super::OwnerWake::pair().unwrap();
+        let admission = super::CleanupAdmission::new(resources.cleanup_workers, wake);
+        let mut queued = super::VecDeque::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while queued.is_empty() {
+            super::drive_lifecycle(&mut entries, &mut queued, &admission);
+            assert!(Instant::now() < deadline, "the original child must exit");
+            std::thread::yield_now();
+        }
+        let Some(super::WorkerJob::Cleanup(job)) = queued.pop_front() else {
+            panic!("the original child must be reaped by its actual session");
+        };
+        super::apply_cleanup_outcome(&mut entries, run.id, super::execute_cleanup(job));
+        assert!(run.native_control().unwrap().reap_result().is_ok());
+        assert_eq!(run.info().latest_output_bytes, 0);
+
+        // Enter the exact expired turn with the original reader and with its
+        // final bytes still awaiting durable activation. Simulate one stale
+        // HUP-only snapshot, then return the same reader's real readiness.
+        entries[0].terminal.as_mut().unwrap().deadline = Instant::now();
+        let reader_fd = entries[0].output.as_ref().unwrap().reader.as_raw_fd();
+        let mut probes = 0;
+        super::queue_ready_terminals(&mut entries, &mut queued, |reader| {
+            assert_eq!(reader.as_raw_fd(), reader_fd);
+            let mut readiness = [super::PollFd::new(reader, super::PollFlags::IN)];
+            super::poll(&mut readiness, Some(&super::Timespec::default()))?;
+            let events = readiness[0].revents();
+            assert!(events.contains(super::PollFlags::IN | super::PollFlags::HUP));
+            probes += 1;
+            Ok(if probes == 1 {
+                super::PollFlags::HUP
+            } else {
+                events
+            })
+        });
+        assert_eq!(probes, 2, "one hangup observation cannot close the reader");
+        assert!(
+            queued.is_empty(),
+            "buffered bytes must precede terminal publication"
+        );
+        assert!(entries[0].output.is_some());
+
+        let temp = tempfile::tempdir().unwrap();
+        let state = temp.path().join("state");
+        let (persistence, recovered) = crate::Persistence::open(&state).unwrap();
+        assert!(recovered.is_empty());
+        let key = ctxmux_protocol::CreateOperationKey::new("unbound-pty-hangup").unwrap();
+        let committed = persistence
+            .insert_start(&key, &run.persistence_start_info())
+            .unwrap();
+        run.install_committed_persistence(committed.durable.clone());
+        run.activate_persistence_after_publication();
+        for _ in 0..2 {
+            let mut readiness = super::poll_outputs(
+                &mut entries,
+                &mut wake_reader,
+                &super::AtomicBool::new(true),
+                &super::OwnerDiagnostics::default(),
+                resources,
+                Vec::new(),
+            )
+            .unwrap();
+            super::read_ready_outputs(&mut entries, &mut readiness, resources, &mut 0, || {
+                Ok(false)
+            })
+            .unwrap();
+        }
+        assert!(entries[0].output.is_none());
+        super::queue_ready_terminals(&mut entries, &mut queued, |_| {
+            unreachable!("reader is closed")
+        });
+        let Some(super::WorkerJob::Finalize(job)) = queued.pop_front() else {
+            panic!("the real reaped child must finalize");
+        };
+        assert_eq!(job.run.info().id, original.id);
+        assert_eq!(job.run.info().pid, original.pid);
+        job.run.publish_terminal(job.state);
+        drop(job.run);
+        drop(entries);
+        drop(committed);
+        verify_saved_original_tail(run, persistence, state, &key, &original);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn verify_saved_original_tail(
+        run: Arc<crate::Run>,
+        persistence: crate::Persistence,
+        state: std::path::PathBuf,
+        key: &ctxmux_protocol::CreateOperationKey,
+        original: &ctxmux_protocol::RunInfo,
+    ) {
+        persistence.barrier().unwrap();
+        assert_eq!(
+            ctxmux_client::replay_bytes(&run.lock_owner(&run.output).replay(0).chunks),
+            b"original-tail"
+        );
+        drop(run);
+        persistence.assert_exclusive_owner();
+        drop(persistence);
+        let (_, recovered) = crate::Persistence::open(state).unwrap();
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(&recovered[0].operation_key, key);
+        assert_eq!(
+            (recovered[0].info.id, recovered[0].info.pid),
+            (original.id, original.pid)
+        );
+        assert_eq!(
+            recovered[0].info.state,
+            RunState::Exited {
+                code: 0,
+                signal: None
+            }
+        );
+        assert_eq!(
+            ctxmux_client::replay_bytes(&recovered[0].replay.chunks),
+            b"original-tail"
+        );
+    }
+
     #[test]
     fn a_late_owner_wake_leaves_the_ready_peer_for_the_next_turn() {
         let owner = NativeRunOwner::default();
