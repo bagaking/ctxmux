@@ -2040,7 +2040,7 @@ async fn barrier_surfaces_a_poisoned_slot_so_the_upgrade_fail_stops() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn persistent_replacement_removes_exact_run_and_key_in_the_same_epoch() {
+async fn persistent_capacity_requires_explicit_removal_of_the_exact_run_and_key() {
     let temp = tempfile::tempdir().expect("create collection fixture");
     let state_dir = temp.path().join("state");
     let marker = temp.path().join("starts.log");
@@ -2061,7 +2061,7 @@ async fn persistent_replacement_removes_exact_run_and_key_in_the_same_epoch() {
         )
         .await
         .expect("create collection candidate");
-    wait_for_run_terminal_async(&manager.get(first.id).unwrap()).await;
+    wait_for_retained_terminal(&manager, first.id).await;
     assert_eq!(
         wait_for_marker_pids(&marker, 1).await,
         vec![first.pid.unwrap()]
@@ -2069,6 +2069,19 @@ async fn persistent_replacement_removes_exact_run_and_key_in_the_same_epoch() {
     wait_for_run_workers(&manager).await;
 
     let replacement_key = CreateOperationKey::new("retained-replacement").unwrap();
+    let rejected = manager
+        .create(
+            replacement_key.clone(),
+            CreationRequest::Start {
+                spec: short_lived_spec(),
+            },
+        )
+        .await
+        .expect_err("a full durable store retains its original history");
+    assert_eq!(rejected.code, ErrorCode::RunCapacity);
+    assert_persistent_run_key_present(&state_dir, first.id, &operation_key);
+    assert_eq!(manager.public_info(first.id).await.unwrap().pid, first.pid);
+    manager.remove(first.id).await.unwrap();
     let replacement = manager
         .create(
             replacement_key.clone(),
@@ -2077,16 +2090,19 @@ async fn persistent_replacement_removes_exact_run_and_key_in_the_same_epoch() {
             },
         )
         .await
-        .expect("replace exact terminal durable history");
-    wait_for_run_terminal_async(&manager.get(replacement.id).unwrap()).await;
+        .expect("explicit removal frees capacity for the original rejected key");
+    wait_for_retained_terminal(&manager, replacement.id).await;
     wait_for_run_workers(&manager).await;
     assert_eq!(
-        manager.info(first.id).unwrap_err().code,
+        manager.public_info(first.id).await.unwrap_err().code,
         ErrorCode::RunNotFound
     );
     assert_eq!(
         manager
-            .list_all()
+            .list_public(None, None)
+            .await
+            .unwrap()
+            .0
             .iter()
             .map(|run| run.id)
             .collect::<Vec<_>>(),
@@ -2095,6 +2111,7 @@ async fn persistent_replacement_removes_exact_run_and_key_in_the_same_epoch() {
     assert_persistent_run_key_absent(&state_dir, first.id, &operation_key);
     assert_persistent_run_key_present(&state_dir, replacement.id, &replacement_key);
 
+    manager.remove(replacement.id).await.unwrap();
     let recreated = manager
         .create(
             operation_key.clone(),
@@ -2103,7 +2120,7 @@ async fn persistent_replacement_removes_exact_run_and_key_in_the_same_epoch() {
         .await
         .expect("the removed exact key elects a new same-epoch Run");
     assert_ne!(recreated.id, first.id);
-    wait_for_run_terminal_async(&manager.get(recreated.id).unwrap()).await;
+    wait_for_retained_terminal(&manager, recreated.id).await;
     wait_for_run_workers(&manager).await;
     let pids = wait_for_marker_pids(&marker, 2).await;
     assert_eq!(pids, vec![first.pid.unwrap(), recreated.pid.unwrap()]);
@@ -2117,12 +2134,15 @@ async fn persistent_replacement_removes_exact_run_and_key_in_the_same_epoch() {
     assert_eq!(retried.id, recreated.id);
     assert_eq!(wait_for_marker_pids(&marker, 2).await, pids);
     assert_eq!(
-        manager.info(replacement.id).unwrap_err().code,
+        manager.public_info(replacement.id).await.unwrap_err().code,
         ErrorCode::RunNotFound
     );
     assert_eq!(
         manager
-            .list_all()
+            .list_public(None, None)
+            .await
+            .unwrap()
+            .0
             .iter()
             .map(|run| run.id)
             .collect::<Vec<_>>(),
@@ -2160,7 +2180,10 @@ async fn assert_persistent_replacement_restart(
     assert_eq!(&recovered[0].operation_key, operation_key);
     let restarted = Arc::new(RunManager::persistent(persistence, recovered));
     for id in removed {
-        assert!(restarted.get(id).is_err());
+        assert_eq!(
+            restarted.public_info(id).await.unwrap_err().code,
+            ErrorCode::RunNotFound
+        );
     }
     let recovered_retry = restarted
         .create(
@@ -2173,7 +2196,10 @@ async fn assert_persistent_replacement_restart(
     assert_eq!(wait_for_marker_pids(marker, 2).await, pids);
     assert_eq!(
         restarted
-            .list_all()
+            .list_public(None, None)
+            .await
+            .unwrap()
+            .0
             .iter()
             .map(|run| run.id)
             .collect::<Vec<_>>(),
@@ -2252,7 +2278,12 @@ async fn retained_state_converges_across_three_turnover_windows_and_restart() {
         for window in 0..TURNOVER_WINDOWS {
             for offset in 0..TURNOVER_RECORDS {
                 let index = TURNOVER_RECORDS * (window + 1) + offset;
-                retained.pop_front().expect("one oldest Run is replaced");
+                let oldest = retained
+                    .pop_front()
+                    .expect("one oldest Run leaves the window");
+                if persistent {
+                    manager.remove(oldest.id).await.unwrap();
+                }
                 retained.push_back(
                     create_turnover_run(&manager, &creation_hook, &marker, mode, index).await,
                 );
@@ -2268,7 +2299,7 @@ async fn retained_state_converges_across_three_turnover_windows_and_restart() {
             .await;
 
             if persistent && window == 1 {
-                let before_restart = turnover_tuples(&manager, &retained);
+                let before_restart = turnover_tuples(&manager, &retained).await;
                 drop(manager);
                 let (persistence, recovered) = Persistence::open_with_test_limits(
                     state_dir.clone(),
@@ -2285,7 +2316,7 @@ async fn retained_state_converges_across_three_turnover_windows_and_restart() {
                     .registry
                     .set_record_capacity_for_test(TURNOVER_RECORDS);
                 manager = restarted;
-                assert_eq!(turnover_tuples(&manager, &retained), before_restart);
+                assert_eq!(turnover_tuples(&manager, &retained).await, before_restart);
                 assert_turnover_boundary(&manager, &retained, &creation_hook, &marker, true, true)
                     .await;
             }
@@ -2316,7 +2347,7 @@ async fn create_turnover_run(
         physical_spawns_before + 1,
         "one fresh creation owns exactly one physical spawn"
     );
-    wait_for_run_terminal_async(&manager.get(info.id).unwrap()).await;
+    wait_for_retained_terminal(manager, info.id).await;
     wait_for_run_workers(manager).await;
     assert_eq!(
         wait_for_marker_pids(marker, physical_spawns_before + 1)
@@ -2341,23 +2372,27 @@ async fn assert_turnover_boundary(
     recovered: bool,
 ) {
     assert_eq!(retained.len(), TURNOVER_RECORDS);
-    assert_eq!(manager.list_all().len(), TURNOVER_RECORDS);
+    let (runs, next) = manager.list_public(None, None).await.unwrap();
+    assert_eq!(runs.len(), TURNOVER_RECORDS);
+    assert!(next.is_none());
     assert_eq!(
-        manager
-            .list_all()
-            .into_iter()
-            .map(|info| info.id)
-            .collect::<HashSet<_>>(),
+        runs.into_iter().map(|info| info.id).collect::<HashSet<_>>(),
         retained.iter().map(|run| run.id).collect::<HashSet<_>>()
     );
     let physical_spawns_before_retries = creation_hook.physical_spawn_count();
     for expected in retained {
-        let info = manager.info(expected.id).expect("retained Run is visible");
+        let info = manager
+            .public_info(expected.id)
+            .await
+            .expect("retained Run is visible");
         assert!(!info.state.is_running());
         if persistent {
             assert_eq!(info.durable_output_bytes, Some(info.latest_output_bytes));
         }
-        let run = manager.get(expected.id).expect("pin retained turnover Run");
+        let (run, archive) = manager
+            .pin_for_read(expected.id)
+            .await
+            .expect("pin retained turnover Run");
         if recovered {
             assert!(
                 run.incarnation_control.is_none(),
@@ -2365,10 +2400,16 @@ async fn assert_turnover_boundary(
             );
         }
         assert_eq!(
-            replay_bytes(&mutex_lock(&run.output).replay(0).chunks),
+            replay_bytes(
+                &run.attachment_replay_page(0, info.latest_output_bytes)
+                    .await
+                    .unwrap()
+                    .chunks
+            ),
             expected.payload
         );
         drop(run);
+        drop(archive);
         let retried = manager
             .create(
                 expected.operation_key.clone(),
@@ -2391,28 +2432,36 @@ async fn assert_turnover_boundary(
     );
 }
 
-fn turnover_tuples(manager: &RunManager, retained: &VecDeque<TurnoverRun>) -> Vec<TurnoverTuple> {
-    let mut tuples = retained
-        .iter()
-        .map(|expected| {
-            let info = manager
-                .info(expected.id)
-                .expect("retained tuple is visible");
-            let run = manager.get(expected.id).expect("pin retained tuple Run");
-            let replay = mutex_lock(&run.output).replay(0);
-            TurnoverTuple {
-                id: info.id,
-                operation_key: expected.operation_key.as_str().to_owned(),
-                state: info.state,
-                lineage: info.lineage,
-                first_available_byte: replay.first_available_byte,
-                latest_output_bytes: replay.latest_output_bytes,
-                durable_output_bytes: info.durable_output_bytes,
-                truncated: replay.truncated,
-                replay: replay_bytes(&replay.chunks),
-            }
-        })
-        .collect::<Vec<_>>();
+async fn turnover_tuples(
+    manager: &RunManager,
+    retained: &VecDeque<TurnoverRun>,
+) -> Vec<TurnoverTuple> {
+    let mut tuples = Vec::with_capacity(retained.len());
+    for expected in retained {
+        let info = manager
+            .public_info(expected.id)
+            .await
+            .expect("retained tuple is visible");
+        let (run, _archive) = manager
+            .pin_for_read(expected.id)
+            .await
+            .expect("pin retained tuple Run");
+        let replay = run
+            .attachment_replay_page(0, info.latest_output_bytes)
+            .await
+            .unwrap();
+        tuples.push(TurnoverTuple {
+            id: info.id,
+            operation_key: expected.operation_key.as_str().to_owned(),
+            state: info.state,
+            lineage: info.lineage,
+            first_available_byte: replay.first_available_byte,
+            latest_output_bytes: replay.latest_output_bytes,
+            durable_output_bytes: info.durable_output_bytes,
+            truncated: replay.truncated,
+            replay: replay_bytes(&replay.chunks),
+        });
+    }
     tuples.sort_by_key(|tuple| tuple.id.to_string());
     tuples
 }
@@ -2532,6 +2581,11 @@ async fn wait_for_run_terminal_async(run: &Arc<Run>) {
     })
     .await
     .expect("Run publishes terminal state");
+}
+
+async fn wait_for_retained_terminal(manager: &RunManager, id: RunId) {
+    let (run, _archive) = manager.pin_for_read(id).await.expect("pin retained Run");
+    wait_for_run_terminal_async(&run).await;
 }
 
 async fn stop_run_and_wait(manager: &RunManager, id: RunId) {
@@ -3188,12 +3242,12 @@ async fn trigger_persistent_commit_unwind(
     let state_dir = temp.path().join(format!("state-{index}"));
     let marker = temp.path().join(format!("committed-unwind-{index}.log"));
     let (persistence, recovered) =
-        Persistence::open_with_test_limits(state_dir.clone(), 1, 64 * 1024 * 1024)
+        Persistence::open_with_test_limits(state_dir.clone(), 2, 64 * 1024 * 1024)
             .expect("open committed unwind persistence");
     assert!(recovered.is_empty());
     let (hook, mut reached) = creation_hook(point, false);
     let manager = Arc::new(RunManager {
-        registry: RunRegistry::with_record_capacity(1),
+        registry: RunRegistry::with_record_capacity(2),
         creation_hook: Some(Arc::clone(&hook)),
         ..RunManager::persistent(persistence.clone(), recovered)
     });
@@ -3207,8 +3261,8 @@ async fn trigger_persistent_commit_unwind(
             },
         )
         .await
-        .expect("create one exact terminal replacement candidate");
-    wait_for_run_terminal_async(&manager.get(old.id).unwrap()).await;
+        .expect("retain one older terminal Run");
+    wait_for_retained_terminal(&manager, old.id).await;
     wait_for_run_workers(&manager).await;
     hook.arm();
     let operation_key = CreateOperationKey::new(format!("committed-unwind-{index}")).unwrap();
@@ -3250,7 +3304,7 @@ async fn trigger_persistent_commit_unwind(
 
 #[allow(
     clippy::too_many_lines,
-    reason = "one exact replacement boundary retains its original reservation across unwind, shutdown and cold reopen"
+    reason = "one exact reservation is observed across unwind, shutdown and cold reopen"
 )]
 async fn assert_persistent_commit_unwind_converges(
     index: usize,
@@ -3270,14 +3324,9 @@ async fn assert_persistent_commit_unwind_converges(
         spec,
         committed_pid,
     } = fixture;
-    assert_eq!(
-        manager
-            .list_all()
-            .iter()
-            .map(|info| info.id)
-            .collect::<Vec<_>>(),
-        vec![old.id]
-    );
+    let original = manager.public_info(old.id).await.unwrap();
+    assert_eq!((original.id, original.pid), (old.id, old.pid));
+    assert!(!original.state.is_running());
     assert!(matches!(
         mutex_lock(&manager.pending_persistence).as_slice(),
         [crate::PendingPersistence::Fenced {
@@ -3294,8 +3343,8 @@ async fn assert_persistent_commit_unwind_converges(
     let old_retry = manager
         .create(old_key.clone(), CreationRequest::Start { spec: old_spec })
         .await
-        .expect_err("durably removed old key remains fenced in this incarnation");
-    assert_eq!(old_retry.code, ErrorCode::BackendUnavailable);
+        .expect("original older history remains separately observable");
+    assert_eq!((old_retry.id, old_retry.pid), (old.id, old.pid));
     let retry = manager
         .create(
             operation_key.clone(),
@@ -3315,7 +3364,7 @@ async fn assert_persistent_commit_unwind_converges(
         .expect_err("the original reserved record still consumes its exact capacity");
     assert_eq!(unrelated.code, ErrorCode::RunCapacity);
     assert_eq!(read_marker_pids(&marker), vec![committed_pid]);
-    assert_persistent_run_key_absent(&state_dir, old.id, &old_key);
+    assert_persistent_run_key_present(&state_dir, old.id, &old_key);
     assert_eq!(persistent_key_count(&state_dir, &operation_key), 1);
     hook.release_captured_runs();
     let shutdown = manager
@@ -3340,16 +3389,24 @@ async fn assert_persistent_commit_unwind_converges(
 
     let (persistence, recovered) =
         Persistence::open(&state_dir).expect("restart resolves committed unwind from SQLite");
-    assert_eq!(recovered.len(), 1);
-    assert_eq!(recovered[0].operation_key, operation_key);
-    assert_ne!(recovered[0].info.id, old.id);
+    assert_eq!(recovered.len(), 2);
+    assert!(
+        recovered
+            .iter()
+            .any(|row| row.operation_key == old_key && row.info.id == old.id)
+    );
+    let original = recovered
+        .iter()
+        .find(|row| row.operation_key == operation_key)
+        .unwrap();
+    assert_ne!(original.info.id, old.id);
     assert_eq!(
-        recovered[0].info.state,
+        original.info.state,
         RunState::Interrupted {
             reason: InterruptionReason::DaemonRestart
         }
     );
-    let recovered_id = recovered[0].info.id;
+    let recovered_id = original.info.id;
     let restarted = Arc::new(RunManager::persistent(persistence, recovered));
     let converged = restarted
         .create(operation_key, CreationRequest::Start { spec })
