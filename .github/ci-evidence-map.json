@@ -46,7 +46,7 @@
     {
       "id": "cli-screen-projection",
       "kind": "test",
-      "path": "crates/ctxmux/src/screen.rs",
+      "path": "crates/ctxmux/src/terminal_presentation.rs",
       "invariants": [
         "interactive attach paints retained terminal state and applies ordered output without replaying stale control history"
       ],
@@ -1507,6 +1507,1026 @@
           "platforms": ["ubuntu-24.04"]
         }
       ]
+    },
+    {
+      "id": "cli-blocked-input-detach",
+      "kind": "test",
+      "path": "crates/ctxmux/tests/blocked_input_detach.rs",
+      "invariants": [
+        "A blocked controlling PTY detaches promptly and reports locally queued input that has no applied receipt"
+      ],
+      "selection_ref": "scripts/check.sh",
+      "selection_anchor": "cargo test --workspace --all-targets",
+      "reach": [
+        {
+          "job": "critical",
+          "platforms": ["ubuntu-24.04", "macos-15"]
+        },
+        {
+          "job": "coverage",
+          "platforms": ["ubuntu-24.04"]
+        }
+      ]
+    },
+    {
+      "id": "cli-saved-cursor-resize",
+      "kind": "test",
+      "path": "crates/ctxmux/tests/saved_cursor_resize.rs",
+      "invariants": [
+        "Physical terminal projection preserves the saved cursor across clipping, alternate screen transitions and resize"
+      ],
+      "selection_ref": "scripts/check.sh",
+      "selection_anchor": "cargo test --workspace --all-targets",
+      "reach": [
+        {
+          "job": "critical",
+          "platforms": ["ubuntu-24.04", "macos-15"]
+        },
+        {
+          "job": "coverage",
+          "platforms": ["ubuntu-24.04"]
+        }
+      ]
+    },
+    {
+      "id": "rust-terminal-seed-admission",
+      "kind": "test",
+      "path": "crates/ctxmux-client/src/terminal_seed.rs",
+      "invariants": [
+        "Terminal seed allocation follows local policy and leaves the original seed admissible after a local refusal"
+      ],
+      "selection_ref": "scripts/check.sh",
+      "selection_anchor": "cargo test --workspace --all-targets",
+      "reach": [
+        {
+          "job": "critical",
+          "platforms": ["ubuntu-24.04", "macos-15"]
+        },
+        {
+          "job": "coverage",
+          "platforms": ["ubuntu-24.04"]
+        }
+      ]
+    },
+    {
+      "id": "rust-creation-observation",
+      "kind": "test",
+      "path": "crates/ctxmux-client/tests/creation_observation.rs",
+      "invariants": [
+        "Creation observation checks the dispatch Hello, exact key and optional capability before sending a request"
+      ],
+      "selection_ref": "scripts/check.sh",
+      "selection_anchor": "cargo test --workspace --all-targets",
+      "reach": [
+        {
+          "job": "critical",
+          "platforms": ["ubuntu-24.04", "macos-15"]
+        },
+        {
+          "job": "coverage",
+          "platforms": ["ubuntu-24.04"]
+        }
+      ]
+    },
+    {
+      "id": "daemon-diagnostic-funding",
+      "kind": "test",
+      "path": "crates/ctxmux-daemon/src/diagnostics.rs",
+      "invariants": [
+        "A blocked, closed or recovered diagnostic sink preserves exact loss and releases the original queue funding"
+      ],
+      "selection_ref": "scripts/check.sh",
+      "selection_anchor": "cargo test --workspace --all-targets",
+      "reach": [
+        {
+          "job": "critical",
+          "platforms": ["ubuntu-24.04", "macos-15"]
+        },
+        {
+          "job": "coverage",
+          "platforms": ["ubuntu-24.04"]
+        }
+      ]
+    },
+    {
+      "id": "daemon-foreground-observation",
+      "kind": "test",
+      "path": "crates/ctxmux-daemon/src/foreground_observation.rs",
+      "invariants": [
+        "Native foreground observation preserves worker and response funding through timeout and requester cancellation"
+      ],
+      "selection_ref": "scripts/check.sh",
+      "selection_anchor": "cargo test --workspace --all-targets",
+      "reach": [
+        {
+          "job": "critical",
+          "platforms": ["ubuntu-24.04", "macos-15"]
+        },
+        {
+          "job": "coverage",
+          "platforms": ["ubuntu-24.04"]
+        }
+      ]
+    },
+    {
+      "id": "daemon-hot-replay-retention",
+      "kind": "test",
+      "path": "crates/ctxmux-daemon/src/hot_replay_tests.rs",
+      "invariants": [
+        "Hot replay pressure ranks the original retained byte windows without touching an unrelated busy terminal"
+      ],
+      "selection_ref": "scripts/check.sh",
+      "selection_anchor": "cargo test --workspace --all-targets",
+      "reach": [
+        {
+          "job": "critical",
+          "platforms": ["ubuntu-24.04", "macos-15"]
+        },
+        {
+          "job": "coverage",
+          "platforms": ["ubuntu-24.04"]
+        }
+      ]
+    },
+    {
+      "id": "daemon-live-event-journal",
+      "kind": "test",
+      "path": "crates/ctxmux-daemon/src/live_event_journal.rs",
+      "invariants": [
+        "Live event retention keeps exact ordered receiver cursors and releases only retired backlog funding"
+      ],
+      "selection_ref": "scripts/check.sh",
+      "selection_anchor": "cargo test --workspace --all-targets",
+      "reach": [
+        {
+          "job": "critical",
+          "platforms": ["ubuntu-24.04", "macos-15"]
+        },
+        {
+          "job": "coverage",
+          "platforms": ["ubuntu-24.04"]
+        }
+      ]
+    },
+    {
+      "id": "native-output-deferral",
+      "kind": "test",
+      "path": "crates/ctxmux-daemon/src/native_runtime/tests/output_deferral.rs",
+      "invariants": [
+        "A held output binding or journal defers its original PTY bytes while an independent Native Run continues"
+      ],
+      "selection_ref": "scripts/check.sh",
+      "selection_anchor": "cargo test --workspace --all-targets",
+      "reach": [
+        {
+          "job": "critical",
+          "platforms": ["ubuntu-24.04", "macos-15"]
+        },
+        {
+          "job": "coverage",
+          "platforms": ["ubuntu-24.04"]
+        }
+      ]
+    },
+    {
+      "id": "native-retirement-isolation",
+      "kind": "test",
+      "path": "crates/ctxmux-daemon/src/native_runtime/tests/retirement.rs",
+      "invariants": [
+        "A retired Native Run keeps its original metadata without delaying another Run’s public Stop"
+      ],
+      "selection_ref": "scripts/check.sh",
+      "selection_anchor": "cargo test --workspace --all-targets",
+      "reach": [
+        {
+          "job": "critical",
+          "platforms": ["ubuntu-24.04", "macos-15"]
+        },
+        {
+          "job": "coverage",
+          "platforms": ["ubuntu-24.04"]
+        }
+      ]
+    },
+    {
+      "id": "native-linux-shutdown-terminal-facts",
+      "kind": "test",
+      "path": "crates/ctxmux-daemon/src/native_runtime/tests/shutdown_terminal_facts.rs",
+      "invariants": [
+        "Linux shutdown retains terminal facts and exact original PTY bytes across queued cleanup, owner loss and late publication"
+      ],
+      "selection_ref": "scripts/check.sh",
+      "selection_anchor": "cargo test --workspace --all-targets",
+      "reach": [
+        {
+          "job": "critical",
+          "platforms": ["ubuntu-24.04", "macos-15"]
+        },
+        {
+          "job": "coverage",
+          "platforms": ["ubuntu-24.04"]
+        }
+      ]
+    },
+    {
+      "id": "daemon-native-service-facts",
+      "kind": "test",
+      "path": "crates/ctxmux-daemon/src/native_service.rs",
+      "invariants": [
+        "Policy pressure cannot replace confirmed closed or unavailable Native output facts"
+      ],
+      "selection_ref": "scripts/check.sh",
+      "selection_anchor": "cargo test --workspace --all-targets",
+      "reach": [
+        {
+          "job": "critical",
+          "platforms": ["ubuntu-24.04", "macos-15"]
+        },
+        {
+          "job": "coverage",
+          "platforms": ["ubuntu-24.04"]
+        }
+      ]
+    },
+    {
+      "id": "persistence-packed-replay",
+      "kind": "test",
+      "path": "crates/ctxmux-daemon/src/persistence/packed_replay.rs",
+      "invariants": [
+        "Packed replay recovers clipped history and rejects missing bindings, internal holes and short referenced files"
+      ],
+      "selection_ref": "scripts/check.sh",
+      "selection_anchor": "cargo test --workspace --all-targets",
+      "reach": [
+        {
+          "job": "critical",
+          "platforms": ["ubuntu-24.04", "macos-15"]
+        },
+        {
+          "job": "coverage",
+          "platforms": ["ubuntu-24.04"]
+        }
+      ]
+    },
+    {
+      "id": "persistence-replay-compaction",
+      "kind": "test",
+      "path": "crates/ctxmux-daemon/src/persistence/replay_compact.rs",
+      "invariants": [
+        "Raw compaction preserves exact retained and detached extent geometry"
+      ],
+      "selection_ref": "scripts/check.sh",
+      "selection_anchor": "cargo test --workspace --all-targets",
+      "reach": [
+        {
+          "job": "critical",
+          "platforms": ["ubuntu-24.04", "macos-15"]
+        },
+        {
+          "job": "coverage",
+          "platforms": ["ubuntu-24.04"]
+        }
+      ]
+    },
+    {
+      "id": "persistence-replay-coordinates",
+      "kind": "test",
+      "path": "crates/ctxmux-daemon/src/persistence/replay_coordinates.rs",
+      "invariants": [
+        "Packed coordinates round-trip exact ordered extents and reject gap, overlap and foreign slot identity"
+      ],
+      "selection_ref": "scripts/check.sh",
+      "selection_anchor": "cargo test --workspace --all-targets",
+      "reach": [
+        {
+          "job": "critical",
+          "platforms": ["ubuntu-24.04", "macos-15"]
+        },
+        {
+          "job": "coverage",
+          "platforms": ["ubuntu-24.04"]
+        }
+      ]
+    },
+    {
+      "id": "persistence-replay-index",
+      "kind": "test",
+      "path": "crates/ctxmux-daemon/src/persistence/replay_index.rs",
+      "invariants": [
+        "Reclamation and bounded reads operate on the original Run extents with exact floors and remaining debt"
+      ],
+      "selection_ref": "scripts/check.sh",
+      "selection_anchor": "cargo test --workspace --all-targets",
+      "reach": [
+        {
+          "job": "critical",
+          "platforms": ["ubuntu-24.04", "macos-15"]
+        },
+        {
+          "job": "coverage",
+          "platforms": ["ubuntu-24.04"]
+        }
+      ]
+    },
+    {
+      "id": "persistence-published-output",
+      "kind": "test",
+      "path": "crates/ctxmux-daemon/src/published_output.rs",
+      "invariants": [
+        "Same-boot reopen recovers only the original sealed shared-output suffix and releases its namespace"
+      ],
+      "selection_ref": "scripts/check.sh",
+      "selection_anchor": "cargo test --workspace --all-targets",
+      "reach": [
+        {
+          "job": "critical",
+          "platforms": ["ubuntu-24.04", "macos-15"]
+        },
+        {
+          "job": "coverage",
+          "platforms": ["ubuntu-24.04"]
+        }
+      ]
+    },
+    {
+      "id": "daemon-terminal-checkpoint",
+      "kind": "test",
+      "path": "crates/ctxmux-daemon/src/terminal_checkpoint.rs",
+      "invariants": [
+        "Terminal checkpoints preserve confirmed byte and resize positions, color state, geometry and history"
+      ],
+      "selection_ref": "scripts/check.sh",
+      "selection_anchor": "cargo test --workspace --all-targets",
+      "reach": [
+        {
+          "job": "critical",
+          "platforms": ["ubuntu-24.04", "macos-15"]
+        },
+        {
+          "job": "coverage",
+          "platforms": ["ubuntu-24.04"]
+        }
+      ]
+    },
+    {
+      "id": "daemon-creation-recovery",
+      "kind": "test",
+      "path": "crates/ctxmux-daemon/src/tests/creation_recovery.rs",
+      "invariants": [
+        "Unknown Start outcomes resolve against the original Run and keep terminal and shutdown ownership"
+      ],
+      "selection_ref": "scripts/check.sh",
+      "selection_anchor": "cargo test --workspace --all-targets",
+      "reach": [
+        {
+          "job": "critical",
+          "platforms": ["ubuntu-24.04", "macos-15"]
+        },
+        {
+          "job": "coverage",
+          "platforms": ["ubuntu-24.04"]
+        }
+      ]
+    },
+    {
+      "id": "daemon-creation-retirement",
+      "kind": "test",
+      "path": "crates/ctxmux-daemon/src/tests/creation_retirement.rs",
+      "invariants": [
+        "Concurrent retirement uses one exact original key and preserves unresolved creation and healthy controls"
+      ],
+      "selection_ref": "scripts/check.sh",
+      "selection_anchor": "cargo test --workspace --all-targets",
+      "reach": [
+        {
+          "job": "critical",
+          "platforms": ["ubuntu-24.04", "macos-15"]
+        },
+        {
+          "job": "coverage",
+          "platforms": ["ubuntu-24.04"]
+        }
+      ]
+    },
+    {
+      "id": "daemon-native-owner-io",
+      "kind": "test",
+      "path": "crates/ctxmux-daemon/src/tests/native_owner_io.rs",
+      "invariants": [
+        "Wake EOF, a real OS error and poll failure retain distinct public Native owner outcomes"
+      ],
+      "selection_ref": "scripts/check.sh",
+      "selection_anchor": "cargo test --workspace --all-targets",
+      "reach": [
+        {
+          "job": "critical",
+          "platforms": ["ubuntu-24.04", "macos-15"]
+        },
+        {
+          "job": "coverage",
+          "platforms": ["ubuntu-24.04"]
+        }
+      ]
+    },
+    {
+      "id": "daemon-native-owner-loss",
+      "kind": "test",
+      "path": "crates/ctxmux-daemon/src/tests/owner_loss.rs",
+      "invariants": [
+        "Persistence or publication owner loss preserves original effects and leaves two Native Runs available"
+      ],
+      "selection_ref": "scripts/check.sh",
+      "selection_anchor": "cargo test --workspace --all-targets",
+      "reach": [
+        {
+          "job": "critical",
+          "platforms": ["ubuntu-24.04", "macos-15"]
+        },
+        {
+          "job": "coverage",
+          "platforms": ["ubuntu-24.04"]
+        }
+      ]
+    },
+    {
+      "id": "daemon-persistence-reconciliation",
+      "kind": "test",
+      "path": "crates/ctxmux-daemon/src/tests/persistence_reconciliation.rs",
+      "invariants": [
+        "Unknown append, removal and finalize settle the original durable facts without replacing Runs or replaying physical effects"
+      ],
+      "selection_ref": "scripts/check.sh",
+      "selection_anchor": "cargo test --workspace --all-targets",
+      "reach": [
+        {
+          "job": "critical",
+          "platforms": ["ubuntu-24.04", "macos-15"]
+        },
+        {
+          "job": "coverage",
+          "platforms": ["ubuntu-24.04"]
+        }
+      ]
+    },
+    {
+      "id": "daemon-diagnostic-backpressure",
+      "kind": "test",
+      "path": "crates/ctxmux-daemon/tests/diagnostic_backpressure.rs",
+      "invariants": [
+        "Two real Runs remain available through full, recovered or closed stderr and exact diagnostic loss is reported"
+      ],
+      "selection_ref": "scripts/check.sh",
+      "selection_anchor": "cargo test --workspace --all-targets",
+      "reach": [
+        {
+          "job": "critical",
+          "platforms": ["ubuntu-24.04", "macos-15"]
+        },
+        {
+          "job": "coverage",
+          "platforms": ["ubuntu-24.04"]
+        }
+      ]
+    },
+    {
+      "id": "daemon-diagnostic-isolation",
+      "kind": "test",
+      "path": "crates/ctxmux-daemon/tests/diagnostic_isolation.rs",
+      "invariants": [
+        "Closed stderr leaves two real Runs and their clients serving"
+      ],
+      "selection_ref": "scripts/check.sh",
+      "selection_anchor": "cargo test --workspace --all-targets",
+      "reach": [
+        {
+          "job": "critical",
+          "platforms": ["ubuntu-24.04", "macos-15"]
+        },
+        {
+          "job": "coverage",
+          "platforms": ["ubuntu-24.04"]
+        }
+      ]
+    },
+    {
+      "id": "daemon-public-input-channel",
+      "kind": "test",
+      "path": "crates/ctxmux-daemon/tests/input_channel.rs",
+      "invariants": [
+        "The public input channel keeps its original Run and typed queue refusal without replay"
+      ],
+      "selection_ref": "scripts/check.sh",
+      "selection_anchor": "cargo test --workspace --all-targets",
+      "reach": [
+        {
+          "job": "critical",
+          "platforms": ["ubuntu-24.04", "macos-15"]
+        },
+        {
+          "job": "coverage",
+          "platforms": ["ubuntu-24.04"]
+        }
+      ]
+    },
+    {
+      "id": "daemon-native-owner-isolation",
+      "kind": "test",
+      "path": "crates/ctxmux-daemon/tests/native_owner_isolation.rs",
+      "invariants": [
+        "A Run-local derivation fault preserves two real PTYs, ordered output and Input"
+      ],
+      "selection_ref": "scripts/check.sh",
+      "selection_anchor": "cargo test --workspace --all-targets",
+      "reach": [
+        {
+          "job": "critical",
+          "platforms": ["ubuntu-24.04", "macos-15"]
+        },
+        {
+          "job": "coverage",
+          "platforms": ["ubuntu-24.04"]
+        }
+      ]
+    },
+    {
+      "id": "native-checkpoint-codec",
+      "kind": "test",
+      "path": "crates/ctxmux-daemon/tests/native_terminal_checkpoint_codec.rs",
+      "invariants": [
+        "Real terminal seeds preserve normal and alternate history, wide cells and incomplete control fences"
+      ],
+      "selection_ref": "scripts/check.sh",
+      "selection_anchor": "cargo test --workspace --all-targets",
+      "reach": [
+        {
+          "job": "critical",
+          "platforms": ["ubuntu-24.04", "macos-15"]
+        },
+        {
+          "job": "coverage",
+          "platforms": ["ubuntu-24.04"]
+        }
+      ]
+    },
+    {
+      "id": "native-checkpoint-owner",
+      "kind": "test",
+      "path": "crates/ctxmux-daemon/tests/native_terminal_checkpoint_owner.rs",
+      "invariants": [
+        "A new attachment and planned exec preserve the original terminal history, resize order and Native PTY identity"
+      ],
+      "selection_ref": "scripts/check.sh",
+      "selection_anchor": "cargo test --workspace --all-targets",
+      "reach": [
+        {
+          "job": "critical",
+          "platforms": ["ubuntu-24.04", "macos-15"]
+        },
+        {
+          "job": "coverage",
+          "platforms": ["ubuntu-24.04"]
+        }
+      ]
+    },
+    {
+      "id": "daemon-public-input-range",
+      "kind": "test",
+      "path": "crates/ctxmux-daemon/tests/ordinary_input_range.rs",
+      "invariants": [
+        "Each ordinary Native Input command owns its exact applied byte range"
+      ],
+      "selection_ref": "scripts/check.sh",
+      "selection_anchor": "cargo test --workspace --all-targets",
+      "reach": [
+        {
+          "job": "critical",
+          "platforms": ["ubuntu-24.04", "macos-15"]
+        },
+        {
+          "job": "coverage",
+          "platforms": ["ubuntu-24.04"]
+        }
+      ]
+    },
+    {
+      "id": "daemon-readiness-observer",
+      "kind": "test",
+      "path": "crates/ctxmux-daemon/tests/readiness_observer.rs",
+      "invariants": [
+        "A closed readiness pipe or socket preserves the original Runtime and new PTY service"
+      ],
+      "selection_ref": "scripts/check.sh",
+      "selection_anchor": "cargo test --workspace --all-targets",
+      "reach": [
+        {
+          "job": "critical",
+          "platforms": ["ubuntu-24.04", "macos-15"]
+        },
+        {
+          "job": "coverage",
+          "platforms": ["ubuntu-24.04"]
+        }
+      ]
+    },
+    {
+      "id": "inherited-fd-poll-buffer",
+      "kind": "test",
+      "path": "crates/ctxmux-inherited-fd/src/poll_buffer.rs",
+      "invariants": [
+        "Poll buffer storage is reused after the original descriptors close"
+      ],
+      "selection_ref": "scripts/check.sh",
+      "selection_anchor": "cargo test --workspace --all-targets",
+      "reach": [
+        {
+          "job": "critical",
+          "platforms": ["ubuntu-24.04", "macos-15"]
+        },
+        {
+          "job": "coverage",
+          "platforms": ["ubuntu-24.04"]
+        }
+      ]
+    },
+    {
+      "id": "macos-foreground-identity",
+      "kind": "test",
+      "path": "crates/ctxmux-process-stats/src/foreground.rs",
+      "invariants": [
+        "macOS foreground evidence uses a real opaque identity and cannot infer an unavailable image from name or birth"
+      ],
+      "selection_ref": "scripts/check.sh",
+      "selection_anchor": "cargo test --workspace --all-targets",
+      "reach": [
+        {
+          "job": "critical",
+          "platforms": ["ubuntu-24.04", "macos-15"]
+        },
+        {
+          "job": "coverage",
+          "platforms": ["ubuntu-24.04"]
+        }
+      ]
+    },
+    {
+      "id": "native-shared-memory",
+      "kind": "test",
+      "path": "crates/ctxmux-shared-memory/src/lib.rs",
+      "invariants": [
+        "Confirmed cursor and unaligned bytes survive closure of the last shared mapping"
+      ],
+      "selection_ref": "scripts/check.sh",
+      "selection_anchor": "cargo test --workspace --all-targets",
+      "reach": [
+        {
+          "job": "critical",
+          "platforms": ["ubuntu-24.04", "macos-15"]
+        },
+        {
+          "job": "coverage",
+          "platforms": ["ubuntu-24.04"]
+        }
+      ]
+    },
+    {
+      "id": "sdk-activation-observation",
+      "kind": "test",
+      "path": "packages/sdk/test/activation-observation.test.ts",
+      "invariants": [
+        "Cancelled SDK activation and Hello observations retain the original real Runtime, child and independent Run owners"
+      ],
+      "selection_ref": "packages/sdk/package.json",
+      "selection_anchor": "test/activation-observation.test.ts",
+      "reach": [
+        {
+          "job": "critical",
+          "platforms": ["ubuntu-24.04", "macos-15"]
+        },
+        {
+          "job": "coverage",
+          "platforms": ["ubuntu-24.04"]
+        }
+      ]
+    },
+    {
+      "id": "cli-readiness-observation",
+      "kind": "test",
+      "path": "packages/sdk/test/cli-readiness.test.ts",
+      "invariants": [
+        "The CLI bounds silent or partial Hello and later selects the original daemon without replacing it"
+      ],
+      "selection_ref": "packages/sdk/package.json",
+      "selection_anchor": "test/cli-readiness.test.ts",
+      "reach": [
+        {
+          "job": "critical",
+          "platforms": ["ubuntu-24.04", "macos-15"]
+        },
+        {
+          "job": "coverage",
+          "platforms": ["ubuntu-24.04"]
+        }
+      ]
+    },
+    {
+      "id": "sdk-native-creation-observation",
+      "kind": "test",
+      "path": "packages/sdk/test/creation-observation.e2e.test.ts",
+      "invariants": [
+        "Fresh SDK and CLI consumers recover the original creation and its history without replaying the effect"
+      ],
+      "selection_ref": "packages/sdk/package.json",
+      "selection_anchor": "test/creation-observation.e2e.test.ts",
+      "reach": [
+        {
+          "job": "critical",
+          "platforms": ["ubuntu-24.04", "macos-15"]
+        },
+        {
+          "job": "coverage",
+          "platforms": ["ubuntu-24.04"]
+        }
+      ]
+    },
+    {
+      "id": "sdk-creation-observation",
+      "kind": "test",
+      "path": "packages/sdk/test/creation-observation.test.ts",
+      "invariants": [
+        "The SDK binds retained and absent creation evidence to the original key and dispatch Hello"
+      ],
+      "selection_ref": "packages/sdk/package.json",
+      "selection_anchor": "test/creation-observation.test.ts",
+      "reach": [
+        {
+          "job": "critical",
+          "platforms": ["ubuntu-24.04", "macos-15"]
+        },
+        {
+          "job": "coverage",
+          "platforms": ["ubuntu-24.04"]
+        }
+      ]
+    },
+    {
+      "id": "sdk-native-creation-retirement",
+      "kind": "test",
+      "path": "packages/sdk/test/creation-retirement.e2e.test.ts",
+      "invariants": [
+        "SDK and CLI retirement preserve exact keys and retained Runs across healthy exec and cold recovery"
+      ],
+      "selection_ref": "packages/sdk/package.json",
+      "selection_anchor": "test/creation-retirement.e2e.test.ts",
+      "reach": [
+        {
+          "job": "critical",
+          "platforms": ["ubuntu-24.04", "macos-15"]
+        },
+        {
+          "job": "coverage",
+          "platforms": ["ubuntu-24.04"]
+        }
+      ]
+    },
+    {
+      "id": "sdk-creation-retirement",
+      "kind": "test",
+      "path": "packages/sdk/test/creation-retirement.test.ts",
+      "invariants": [
+        "Retirement dispatch and read distinguish exact key effects, unavailable capability and malformed receipts"
+      ],
+      "selection_ref": "packages/sdk/package.json",
+      "selection_anchor": "test/creation-retirement.test.ts",
+      "reach": [
+        {
+          "job": "critical",
+          "platforms": ["ubuntu-24.04", "macos-15"]
+        },
+        {
+          "job": "coverage",
+          "platforms": ["ubuntu-24.04"]
+        }
+      ]
+    },
+    {
+      "id": "sdk-native-foreground-observation",
+      "kind": "test",
+      "path": "packages/sdk/test/foreground-observation.test.ts",
+      "invariants": [
+        "Exact Native foreground identity survives real exec and an unfunded observation does not affect either original Run"
+      ],
+      "selection_ref": "packages/sdk/package.json",
+      "selection_anchor": "test/foreground-observation.test.ts",
+      "reach": [
+        {
+          "job": "critical",
+          "platforms": ["ubuntu-24.04", "macos-15"]
+        },
+        {
+          "job": "coverage",
+          "platforms": ["ubuntu-24.04"]
+        }
+      ]
+    },
+    {
+      "id": "sdk-foreground-transport",
+      "kind": "test",
+      "path": "packages/sdk/test/foreground-transport.test.ts",
+      "invariants": [
+        "Foreground transport binds the requested Run to its Hello and rejects guessed or foreign physical evidence"
+      ],
+      "selection_ref": "packages/sdk/package.json",
+      "selection_anchor": "test/foreground-transport.test.ts",
+      "reach": [
+        {
+          "job": "critical",
+          "platforms": ["ubuntu-24.04", "macos-15"]
+        },
+        {
+          "job": "coverage",
+          "platforms": ["ubuntu-24.04"]
+        }
+      ]
+    },
+    {
+      "id": "sdk-native-gap-observation",
+      "kind": "test",
+      "path": "packages/sdk/test/gap-observation.e2e.test.ts",
+      "invariants": [
+        "A slow view observes the exact retained suffix and two real Runs keep serving controls"
+      ],
+      "selection_ref": "packages/sdk/package.json",
+      "selection_anchor": "test/gap-observation.e2e.test.ts",
+      "reach": [
+        {
+          "job": "critical",
+          "platforms": ["ubuntu-24.04", "macos-15"]
+        },
+        {
+          "job": "coverage",
+          "platforms": ["ubuntu-24.04"]
+        }
+      ]
+    },
+    {
+      "id": "sdk-gap-observation",
+      "kind": "test",
+      "path": "packages/sdk/test/gap-observation.test.ts",
+      "invariants": [
+        "The SDK separates advertised heads, delivered bytes and bounded replay from typed Gap causes"
+      ],
+      "selection_ref": "packages/sdk/package.json",
+      "selection_anchor": "test/gap-observation.test.ts",
+      "reach": [
+        {
+          "job": "critical",
+          "platforms": ["ubuntu-24.04", "macos-15"]
+        },
+        {
+          "job": "coverage",
+          "platforms": ["ubuntu-24.04"]
+        }
+      ]
+    },
+    {
+      "id": "sdk-native-input-channel",
+      "kind": "test",
+      "path": "packages/sdk/test/input-channel.e2e.test.ts",
+      "invariants": [
+        "The SDK preserves 134 exact ordered Native Input receipts through a bounded channel under delayed acknowledgement"
+      ],
+      "selection_ref": "packages/sdk/package.json",
+      "selection_anchor": "test/input-channel.e2e.test.ts",
+      "reach": [
+        {
+          "job": "critical",
+          "platforms": ["ubuntu-24.04", "macos-15"]
+        },
+        {
+          "job": "coverage",
+          "platforms": ["ubuntu-24.04"]
+        }
+      ]
+    },
+    {
+      "id": "sdk-native-input-receipt",
+      "kind": "test",
+      "path": "packages/sdk/test/input-receipt.e2e.test.ts",
+      "invariants": [
+        "A lost acknowledgement resolves from the exact Run and operation without sending Input again"
+      ],
+      "selection_ref": "packages/sdk/package.json",
+      "selection_anchor": "test/input-receipt.e2e.test.ts",
+      "reach": [
+        {
+          "job": "critical",
+          "platforms": ["ubuntu-24.04", "macos-15"]
+        },
+        {
+          "job": "coverage",
+          "platforms": ["ubuntu-24.04"]
+        }
+      ]
+    },
+    {
+      "id": "sdk-native-service-facts",
+      "kind": "test",
+      "path": "packages/sdk/test/native-service.test.ts",
+      "invariants": [
+        "The SDK validates independent Native state, failure and geometry evidence for the original Run"
+      ],
+      "selection_ref": "packages/sdk/package.json",
+      "selection_anchor": "test/native-service.test.ts",
+      "reach": [
+        {
+          "job": "critical",
+          "platforms": ["ubuntu-24.04", "macos-15"]
+        },
+        {
+          "job": "coverage",
+          "platforms": ["ubuntu-24.04"]
+        }
+      ]
+    },
+    {
+      "id": "sdk-native-ordinary-input-range",
+      "kind": "test",
+      "path": "packages/sdk/test/ordinary-input-range.e2e.test.ts",
+      "invariants": [
+        "SDK clients and an attachment each observe exact Native applied Input ranges"
+      ],
+      "selection_ref": "packages/sdk/package.json",
+      "selection_anchor": "test/ordinary-input-range.e2e.test.ts",
+      "reach": [
+        {
+          "job": "critical",
+          "platforms": ["ubuntu-24.04", "macos-15"]
+        },
+        {
+          "job": "coverage",
+          "platforms": ["ubuntu-24.04"]
+        }
+      ]
+    },
+    {
+      "id": "sdk-storage-observation",
+      "kind": "test",
+      "path": "packages/sdk/test/storage-observation.test.ts",
+      "invariants": [
+        "Storage observations distinguish cursor facts, process and transaction outcomes, and cancellation of the exact reader"
+      ],
+      "selection_ref": "packages/sdk/package.json",
+      "selection_anchor": "test/storage-observation.test.ts",
+      "reach": [
+        {
+          "job": "critical",
+          "platforms": ["ubuntu-24.04", "macos-15"]
+        },
+        {
+          "job": "coverage",
+          "platforms": ["ubuntu-24.04"]
+        }
+      ]
+    },
+    {
+      "id": "sdk-terminal-checkpoint",
+      "kind": "test",
+      "path": "packages/sdk/test/terminal-checkpoint.test.ts",
+      "invariants": [
+        "Terminal restore separates the synthetic seed from original bytes, historical geometry and resize revisions"
+      ],
+      "selection_ref": "packages/sdk/package.json",
+      "selection_anchor": "test/terminal-checkpoint.test.ts",
+      "reach": [
+        {
+          "job": "critical",
+          "platforms": ["ubuntu-24.04", "macos-15"]
+        },
+        {
+          "job": "coverage",
+          "platforms": ["ubuntu-24.04"]
+        }
+      ]
+    },
+    {
+      "id": "sdk-native-terminal-read-position",
+      "kind": "test",
+      "path": "packages/sdk/test/terminal-read-position.e2e.test.ts",
+      "invariants": [
+        "A real PTY restores the original reader cut and survives token expiry while its neighbor serves"
+      ],
+      "selection_ref": "packages/sdk/package.json",
+      "selection_anchor": "test/terminal-read-position.e2e.test.ts",
+      "reach": [
+        {
+          "job": "critical",
+          "platforms": ["ubuntu-24.04", "macos-15"]
+        },
+        {
+          "job": "coverage",
+          "platforms": ["ubuntu-24.04"]
+        }
+      ]
     }
   ],
   "non_required_evidence": {
@@ -1516,6 +2536,21 @@
         "id": "remote-real-openssh-vertical",
         "path": "crates/ctxmux-daemon/tests/remote_real_openssh.rs",
         "reason": "Carries the owner-host vertical over the real system ssh client, which needs an SSH boundary to an owner host that a PR runner does not have. Driven by scripts/check-remote-runtime.sh --stage partition, which fails rather than skips when that boundary is absent, so remote cannot be reported as qualified by a run that never spoke SSH. The stand-in supervision lane in remote_owner_host_endpoint.rs remains required PR evidence."
+      },
+      {
+        "id": "source-bound-native-format-handoff",
+        "path": "crates/ctxmux-daemon/tests/support/source_bound_native_handoff.rs",
+        "reason": "These two live PTY handoff tests require separately rebuilt historical and selected Native images. They retain their explicit ignored selectors in native_lifecycle. Its ordinary lifecycle, publication and handoff tests remain required CI evidence."
+      },
+      {
+        "id": "source-bound-completed-native-owner",
+        "path": "crates/ctxmux-daemon/tests/support/source_bound_stopped_owner.rs",
+        "reason": "This proof requires the private source variant whose real owner thread completes at construction. The two-Run isolation test remains required in its original integration target."
+      },
+      {
+        "id": "source-bound-foreground-handoff",
+        "path": "crates/ctxmux-daemon/src/tests/source_bound_foreground_handoff.rs",
+        "reason": "This macOS proof requires an explicit older daemon executable bound to the test. Ordinary foreground worker funding and cancellation tests remain required."
       }
     ],
     "conditional": [],
