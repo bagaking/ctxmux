@@ -10093,7 +10093,7 @@ mod tests {
             }
         }
 
-        async fn abort_and_wait(mut self) {
+        pub(super) async fn abort_and_wait(mut self) {
             self.task.abort();
             assert!(
                 (&mut self.task)
@@ -10147,7 +10147,7 @@ mod tests {
         (InProcessServer::start(manager), hook, reached_rx)
     }
 
-    async fn wait_for_exit(client: &Client, id: ctxmux_protocol::RunId) {
+    pub(super) async fn wait_for_exit(client: &Client, id: ctxmux_protocol::RunId) {
         tokio::time::timeout(Duration::from_secs(5), async {
             while client
                 .status(id)
@@ -12104,7 +12104,7 @@ mod tests {
         }
     }
 
-    async fn expect_original_raw(client: &Client, original: &RunInfo, expected: &[u8]) {
+    pub(super) async fn expect_original_raw(client: &Client, original: &RunInfo, expected: &[u8]) {
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 let (view, snapshot) = client.attach(original.id, 0).await.unwrap();

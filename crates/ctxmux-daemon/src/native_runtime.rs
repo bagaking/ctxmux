@@ -231,6 +231,8 @@ struct OwnerDiagnostics {
     #[cfg(test)]
     fail_next_worker_dispatch: AtomicBool,
     #[cfg(test)]
+    finalizer_fault: Mutex<Option<(RunId, tests::finalization::Fault)>>,
+    #[cfg(test)]
     worker_postlude: Mutex<Option<tests::WorkerPostlude>>,
     #[cfg(test)]
     poll_error: Mutex<Option<Errno>>,
@@ -1514,13 +1516,25 @@ fn dispatch_worker_jobs(
             }),
         };
         #[cfg(test)]
-        let submitted = if diagnostics
-            .fail_next_worker_dispatch
-            .swap(false, Ordering::AcqRel)
-        {
-            Err(request.job)
-        } else {
-            workers.submit(kind, request)
+        let submitted = {
+            use tests::finalization::Fault;
+            let fault = if matches!(kind, WorkerKind::Finalize) {
+                mutex_lock(&diagnostics.finalizer_fault).take_if(|(id, _)| *id == run_id)
+            } else {
+                None
+            };
+            if matches!(fault, Some((_, Fault::DisconnectLane))) {
+                workers.disconnect_idle_finalizer();
+            }
+            if matches!(fault, Some((_, Fault::RefuseOnce)))
+                || diagnostics
+                    .fail_next_worker_dispatch
+                    .swap(false, Ordering::AcqRel)
+            {
+                Err(request.job)
+            } else {
+                workers.submit(kind, request)
+            }
         };
         #[cfg(not(test))]
         let submitted = workers.submit(kind, request);
@@ -2262,6 +2276,7 @@ mod tests {
         NativeWaitFailure, Run, native_control::NativeControlOwner, native_session::NativeSession,
     };
 
+    pub(super) mod finalization;
     mod output_deferral;
     mod retirement;
     pub(super) use retirement::{RetirementHold, hold_retirement};
@@ -4852,6 +4867,55 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn terminal_drain_with_hangup_preserves_the_original_pending_tail() {
+        with_queued_original_tail(|_, _, mut queued| {
+            let Some(super::WorkerJob::Finalize(job)) = queued.pop_front() else {
+                panic!("the original drained Run must finalize");
+            };
+            job.run.publish_terminal(job.state);
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn queued_terminal_at_shutdown_publishes_once_and_recovers_the_original_tail() {
+        with_queued_original_tail(|run, mut entries, mut queued| {
+            let reason = ctxmux_protocol::NativeServiceFailure::OwnerStopped;
+            super::complete_stopped_entry(&mut entries[0], reason);
+            let (_guard, mut subscription) = run.subscribe();
+            super::preserve_shutdown_authority(&mut entries, &mut queued);
+            assert!(run.terminal_visibility_ready());
+            let mut exits = Vec::new();
+            while let Ok(event) = subscription.receiver.try_recv() {
+                if let Some(crate::RunEvent::Exited { state }) = event.event().as_deref() {
+                    exits.push(state.clone());
+                }
+            }
+            assert_eq!(exits, [run.info().state]);
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    fn reap_original_child(
+        entries: &mut [super::NativeEntry],
+        admission: &super::CleanupAdmission,
+        deadline: Instant,
+    ) {
+        let mut queued = super::VecDeque::new();
+        while queued.is_empty() {
+            super::drive_lifecycle(entries, &mut queued, admission);
+            assert!(Instant::now() < deadline, "the original child must exit");
+            std::thread::yield_now();
+        }
+        let Some(super::WorkerJob::Cleanup(job)) = queued.pop_front() else {
+            panic!("the original child must be reaped by its actual session");
+        };
+        super::apply_cleanup_outcome(entries, job.run_id, super::execute_cleanup(job));
+    }
+
+    #[cfg(target_os = "linux")]
+    fn with_queued_original_tail(
+        finish: impl FnOnce(&Arc<Run>, Vec<super::NativeEntry>, super::VecDeque<super::WorkerJob>),
+    ) {
         use std::os::fd::AsRawFd as _;
 
         let owner = NativeRunOwner::default();
@@ -4866,7 +4930,7 @@ mod tests {
         });
         drop(commands);
         let original = run.info();
-        let mut entries = [registration.into_entry()];
+        let mut entries = vec![registration.into_entry()];
         assert!(
             matches!(&entries[0].lifecycle, super::Lifecycle::Watching(watching)
             if watching.child.process_id() == original.pid)
@@ -4874,17 +4938,9 @@ mod tests {
         let resources = crate::ResourceLimits::DEFAULT;
         let (wake, mut wake_reader) = super::OwnerWake::pair().unwrap();
         let admission = super::CleanupAdmission::new(resources.cleanup_workers, wake);
-        let mut queued = super::VecDeque::new();
         let deadline = Instant::now() + Duration::from_secs(5);
-        while queued.is_empty() {
-            super::drive_lifecycle(&mut entries, &mut queued, &admission);
-            assert!(Instant::now() < deadline, "the original child must exit");
-            std::thread::yield_now();
-        }
-        let Some(super::WorkerJob::Cleanup(job)) = queued.pop_front() else {
-            panic!("the original child must be reaped by its actual session");
-        };
-        super::apply_cleanup_outcome(&mut entries, run.id, super::execute_cleanup(job));
+        reap_original_child(&mut entries, &admission, deadline);
+        let mut queued = super::VecDeque::new();
         assert!(run.native_control().unwrap().reap_result().is_ok());
         assert_eq!(run.info().latest_output_bytes, 0);
 
@@ -4950,14 +5006,12 @@ mod tests {
         super::queue_ready_terminals(&mut entries, &mut queued, |_| {
             unreachable!("reader is closed")
         });
-        let Some(super::WorkerJob::Finalize(job)) = queued.pop_front() else {
+        let Some(super::WorkerJob::Finalize(job)) = queued.front() else {
             panic!("the real reaped child must finalize");
         };
         assert_eq!(job.run.info().id, original.id);
         assert_eq!(job.run.info().pid, original.pid);
-        job.run.publish_terminal(job.state);
-        drop(job.run);
-        drop(entries);
+        finish(&run, entries, queued);
         drop(committed);
         verify_saved_original_tail(run, persistence, state, &key, &original);
     }

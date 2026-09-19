@@ -142,6 +142,14 @@ impl Workers {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn disconnect_idle_finalizer(&mut self) {
+        assert_eq!(self.finalize.active, 0);
+        let (closed, receiver) = mpsc::sync_channel(self.finalize.limit);
+        drop(receiver);
+        self.finalize.requests = closed;
+    }
+
     pub(super) fn next_completion(&self) -> Option<Completion> {
         self.completions.try_recv().ok()
     }

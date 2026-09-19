@@ -166,6 +166,26 @@
       ]
     },
     {
+      "id": "native-terminal-publication",
+      "kind": "test",
+      "path": "crates/ctxmux-daemon/src/native_runtime/tests/finalization.rs",
+      "invariants": [
+        "a rejected terminal publication preserves exit status, durable bytes and a responsive neighbor on the original owner"
+      ],
+      "selection_ref": "scripts/check.sh",
+      "selection_anchor": "cargo test --workspace --all-targets",
+      "reach": [
+        {
+          "job": "critical",
+          "platforms": ["ubuntu-24.04", "macos-15"]
+        },
+        {
+          "job": "coverage",
+          "platforms": ["ubuntu-24.04"]
+        }
+      ]
+    },
+    {
       "id": "native-spawn-environment",
       "kind": "test",
       "path": "crates/ctxmux-daemon/src/native_spawn_env.rs",
