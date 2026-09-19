@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use super::creation::creation_hook;
 use super::*;
 use ctxmux_protocol::{CreationObservation, StorageTransactionOutcome};
@@ -222,24 +224,50 @@ async fn original_start_case(committed: bool, ended: bool) {
     );
 }
 
+async fn start_unconfirmed_shutdown_child(
+    manager: &RunManager,
+    client: &Client,
+    persistence: &Persistence,
+    root: &Path,
+    command: &str,
+) -> (CreateOperationKey, Arc<Run>) {
+    persistence.hold_start_commit_probe_for_test(true);
+    let key = CreateOperationKey::new("shutdown-original").unwrap();
+    let mut spec = shell(command);
+    spec.cwd = Some(root.to_string_lossy().into_owned());
+    client
+        .start_with_operation_key(spec, key.clone())
+        .await
+        .unwrap_err();
+    let original = original_pending(manager);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let ready = root.join("original-ready");
+        while !ready.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the original child completed its fixture before shutdown");
+    (key, original)
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn shutdown_keeps_original_pending_child_and_never_reopens_admission() {
     let directory = tempfile::tempdir().unwrap();
-    let (persistence, recovered) = Persistence::open(directory.path().join("state")).unwrap();
+    let state = directory.path().join("state");
+    let (persistence, recovered) = Persistence::open(&state).unwrap();
     let manager = Arc::new(RunManager::persistent(persistence.clone(), recovered));
     let server = InProcessServer::start(Arc::clone(&manager));
-    persistence.hold_start_commit_probe_for_test(true);
-    let key = CreateOperationKey::new("shutdown-original").unwrap();
-    server
-        .client
-        .start_with_operation_key(
-            shell("stty -echo -onlcr; printf 'held\\n'; exec cat"),
-            key.clone(),
-        )
-        .await
-        .unwrap_err();
-    let original = original_pending(&manager);
-    let id = original.id;
+    let neighbor = server.client.start(long_running_spec()).await.unwrap();
+    let (key, original) = start_unconfirmed_shutdown_child(
+        &manager,
+        &server.client,
+        &persistence,
+        directory.path(),
+        "stty -echo -onlcr; printf 'held\\n'; : > original-ready; exec cat",
+    )
+    .await;
+    let identity = original.info();
     let shutdown_manager = Arc::clone(&manager);
     let shutdown = tokio::task::spawn_blocking(move || {
         shutdown_manager.shutdown_owned_controls(Duration::from_secs(8))
@@ -253,13 +281,25 @@ async fn shutdown_keeps_original_pending_child_and_never_reopens_admission() {
     .unwrap();
     persistence.release_start_commit_probe_for_test();
     shutdown.await.unwrap().unwrap();
+
     let observed = observe_original(&server.client, &key).await;
-    assert_eq!(observed.id, id);
+    assert_eq!((observed.id, observed.pid), (identity.id, identity.pid));
     assert!(
         !observed.state.is_running(),
-        "cleanup outcome is published, never revived"
+        "shutdown owes the real terminal state"
     );
-    assert!(manager.creation_flights.is_fenced());
+    assert_eq!(observed.durable_output_bytes, Some(5));
+    assert!(!process_exists(identity.pid.unwrap()));
+    expect_original_raw(&server.client, &observed, b"held\n").await;
+    assert!(
+        server
+            .client
+            .status(neighbor.id)
+            .await
+            .unwrap()
+            .state
+            .is_running()
+    );
     assert!(matches!(
         server.client.start(long_running_spec()).await,
         Err(ClientError::Protocol {
@@ -267,6 +307,370 @@ async fn shutdown_keeps_original_pending_child_and_never_reopens_admission() {
             ..
         })
     ));
+    server.client.stop_once(neighbor.id).await.unwrap();
+    drop(original);
+    server.abort_and_wait().await;
+    drop(manager);
+    drop(persistence);
+
+    let (_, recovered) = Persistence::open(state).unwrap();
+    let retained = recovered
+        .iter()
+        .find(|run| run.operation_key == key)
+        .unwrap();
+    assert_eq!(
+        (retained.info.id, retained.info.pid),
+        (identity.id, identity.pid)
+    );
+    assert_eq!(retained.info.state, observed.state);
+    assert_eq!(replay_bytes(&retained.replay.chunks), b"held\n");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shutdown_reports_the_original_owner_when_its_terminal_commit_cannot_settle() {
+    let directory = tempfile::tempdir().unwrap();
+    let (persistence, recovered) = Persistence::open(directory.path().join("state")).unwrap();
+    let manager = Arc::new(RunManager::persistent(persistence.clone(), recovered));
+    let server = InProcessServer::start(Arc::clone(&manager));
+    let (key, original) = start_unconfirmed_shutdown_child(
+        &manager,
+        &server.client,
+        &persistence,
+        directory.path(),
+        ": > original-ready; exit 7",
+    )
+    .await;
+    let identity = original.info();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !original.native_control().unwrap().entry_retired() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the original exited before its durable publication starts");
+    let (finalize_reached, finalize_release) = persistence.pause_next_finalize();
+    persistence.release_start_commit_probe_for_test();
+    tokio::task::spawn_blocking(move || finalize_reached.recv_timeout(Duration::from_secs(5)))
+        .await
+        .unwrap()
+        .expect("the original publication worker is waiting on its own terminal transaction");
+    assert_eq!(manager.creation_flights.active_count(), 1);
+    let still_running = observe_original(&server.client, &key).await;
+    assert_eq!(
+        (still_running.id, still_running.pid),
+        (identity.id, identity.pid)
+    );
+    assert_eq!(still_running.durable_output_bytes, Some(0));
+    assert!(still_running.state.is_running());
+    let mut originals = BTreeMap::new();
+    manager.advance_shutdown_creations(&mut originals);
+    let owned = &originals[&identity.id];
+    assert!(
+        !owned.cleanup_pending,
+        "this published child is already reaped"
+    );
+    assert!(owned.terminal_pending, "its original commit is still owed");
+
+    let shutdown_manager = Arc::clone(&manager);
+    let shutdown = tokio::task::spawn_blocking(move || {
+        shutdown_manager.shutdown_owned_controls(Duration::from_millis(200))
+    })
+    .await
+    .unwrap();
+    let Err(ServerError::Shutdown { failures }) = shutdown else {
+        panic!("shutdown failed to report the original unfinished terminal: {shutdown:?}");
+    };
+    assert!(
+        failures.contains(&format!(
+            "Run {}: timed out waiting for original Native cleanup and durable terminal",
+            identity.id
+        )),
+        "{failures}"
+    );
+    finalize_release.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let observed = observe_original(&server.client, &key).await;
+            assert_eq!((observed.id, observed.pid), (identity.id, identity.pid));
+            if !observed.state.is_running() {
+                assert_eq!(
+                    observed.state,
+                    RunState::Exited {
+                        code: 7,
+                        signal: None
+                    }
+                );
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the original mutation can still settle after shutdown refused");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shutdown_leaves_a_published_original_with_a_finished_worker_running() {
+    let directory = tempfile::tempdir().unwrap();
+    let (persistence, recovered) = Persistence::open(directory.path().join("state")).unwrap();
+    let manager = Arc::new(RunManager::persistent(persistence.clone(), recovered));
+    let server = InProcessServer::start(Arc::clone(&manager));
+    let (key, original) = start_unconfirmed_shutdown_child(
+        &manager,
+        &server.client,
+        &persistence,
+        directory.path(),
+        "stty -echo -onlcr; printf 'held\\n'; : > original-ready; exec cat",
+    )
+    .await;
+    let identity = original.info();
+    // Hold the server's next reaper tick so the test owns the stale-marker edge.
+    server.abort_and_wait().await;
+    persistence.release_start_commit_probe_for_test();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let committed = mutex_lock(&manager.pending_persistence).iter().any(|entry| {
+                matches!(entry, crate::PendingPersistence::Creation(pending)
+                    if pending.receipt.disposition() == crate::persistence::StartDisposition::Committed)
+            });
+            if committed {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the exact original commit must settle");
+    {
+        let _activation = original.lock_owner(&original.persistence_transition);
+        manager.advance_pending_persistence();
+        assert!(
+            mutex_lock(&manager.pending_persistence)
+                .iter()
+                .any(|entry| {
+                    matches!(entry, crate::PendingPersistence::PublishingCreation { id, worker, .. }
+                if *id == identity.id && !worker.is_finished())
+                })
+        );
+    }
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let retired = mutex_lock(&manager.pending_persistence)
+                .iter()
+                .any(|entry| {
+                    matches!(entry, crate::PendingPersistence::PublishingCreation { id, worker, .. }
+                    if *id == identity.id && worker.is_finished())
+                });
+            if retired {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the real publication worker finishes and leaves its marker");
+    let published = manager.info(identity.id).unwrap();
+    assert_eq!(published.pid, identity.pid);
+    assert!(published.state.is_running());
+
+    let shutdown_manager = Arc::clone(&manager);
+    tokio::task::spawn_blocking(move || {
+        shutdown_manager.shutdown_owned_controls(Duration::from_secs(5))
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    let server = InProcessServer::start(Arc::clone(&manager));
+    let observed = observe_original(&server.client, &key).await;
+    assert_eq!((observed.id, observed.pid), (identity.id, identity.pid));
+    assert!(
+        observed.state.is_running(),
+        "the published original is outside shutdown cleanup"
+    );
+    assert!(process_exists(identity.pid.unwrap()));
+    server
+        .client
+        .input(identity.id, b"next\n".to_vec())
+        .await
+        .unwrap();
+    expect_original_raw(&server.client, &observed, b"held\nnext\n").await;
+    server.client.stop_once(identity.id).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shutdown_propagates_the_original_terminal_actor_error() {
+    let directory = tempfile::tempdir().unwrap();
+    let (persistence, recovered) = Persistence::open(directory.path().join("state")).unwrap();
+    let manager = Arc::new(RunManager::persistent(persistence.clone(), recovered));
+    let server = InProcessServer::start(Arc::clone(&manager));
+    let (key, original) = start_unconfirmed_shutdown_child(
+        &manager,
+        &server.client,
+        &persistence,
+        directory.path(),
+        ": > original-ready; exec cat",
+    )
+    .await;
+    let identity = original.info();
+    let (finalize_reached, finalize_release) = persistence.pause_next_finalize();
+    let shutdown_manager = Arc::clone(&manager);
+    let shutdown = tokio::task::spawn_blocking(move || {
+        shutdown_manager.shutdown_owned_controls(Duration::from_secs(8))
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !manager.creation_flights.is_fenced() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    persistence.release_start_commit_probe_for_test();
+    tokio::task::spawn_blocking(move || finalize_reached.recv_timeout(Duration::from_secs(5)))
+        .await
+        .unwrap()
+        .expect("the original child is reaped and its terminal mutation reaches the actor");
+    persistence.cancel_storage_waits();
+    finalize_release.send(()).unwrap();
+
+    let Err(ServerError::Shutdown { failures }) = shutdown.await.unwrap() else {
+        panic!("a canceled original terminal commit must fail shutdown");
+    };
+    assert!(
+        failures.contains(&format!(
+            "Run {} durable terminal: ctxmux persistence actor stopped",
+            identity.id,
+        )),
+        "{failures}"
+    );
+    let observed = observe_original(&server.client, &key).await;
+    assert_eq!((observed.id, observed.pid), (identity.id, identity.pid));
+    assert!(
+        !observed.state.is_running(),
+        "physical state remains independently visible"
+    );
+    assert_eq!(observed.durable_output_bytes, Some(0));
+    assert!(!process_exists(identity.pid.unwrap()));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shutdown_retains_a_busy_original_native_owner_at_its_deadline() {
+    let directory = tempfile::tempdir().unwrap();
+    let (persistence, recovered) = Persistence::open(directory.path().join("state")).unwrap();
+    let manager = Arc::new(RunManager::persistent(persistence.clone(), recovered));
+    let server = InProcessServer::start(Arc::clone(&manager));
+    let (key, original) = start_unconfirmed_shutdown_child(
+        &manager,
+        &server.client,
+        &persistence,
+        directory.path(),
+        "stty -echo -onlcr; printf 'held\\n'; : > original-ready; exec cat",
+    )
+    .await;
+    let identity = original.info();
+    let (held, acquired) = tokio::sync::oneshot::channel();
+    let (release, waiting) = std::sync::mpsc::channel();
+    let holder = tokio::task::spawn_blocking(move || {
+        let control = original.native_control().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let _turn = loop {
+            if let Some(turn) = control.try_turn() {
+                break turn;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the real Native state turn must be held"
+            );
+            std::thread::yield_now();
+        };
+        held.send(()).unwrap();
+        waiting.recv().unwrap();
+    });
+    acquired.await.unwrap();
+    let shutdown_manager = Arc::clone(&manager);
+    let shutdown = tokio::task::spawn_blocking(move || {
+        shutdown_manager.shutdown_owned_controls(Duration::from_millis(200))
+    });
+    let finished = tokio::time::timeout(Duration::from_secs(5), shutdown).await;
+    release.send(()).unwrap();
+    holder.await.unwrap();
+    persistence.release_start_commit_probe_for_test();
+
+    let Err(ServerError::Shutdown { failures }) = finished
+        .expect("a busy Native control turn must never block the shutdown deadline")
+        .unwrap()
+    else {
+        panic!("shutdown must report the original owner whose cleanup is still pending");
+    };
+    assert!(
+        failures.contains(&format!("Run {}:", identity.id)),
+        "{failures}"
+    );
+    let observed = observe_original(&server.client, &key).await;
+    assert_eq!((observed.id, observed.pid), (identity.id, identity.pid));
+    assert!(observed.state.is_running());
+    expect_original_raw(&server.client, &observed, b"held\n").await;
+    server.client.stop_once(identity.id).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shutdown_preserves_the_live_public_run_while_its_worker_is_activating() {
+    let directory = tempfile::tempdir().unwrap();
+    let (persistence, recovered) = Persistence::open(directory.path().join("state")).unwrap();
+    let manager = Arc::new(RunManager::persistent(persistence.clone(), recovered));
+    let server = InProcessServer::start(Arc::clone(&manager));
+    let (key, original) = start_unconfirmed_shutdown_child(
+        &manager,
+        &server.client,
+        &persistence,
+        directory.path(),
+        "stty -echo -onlcr; printf 'held\\n'; : > original-ready; exec cat",
+    )
+    .await;
+    let identity = original.info();
+    let (held, acquired) = tokio::sync::oneshot::channel();
+    let (release, waiting) = std::sync::mpsc::channel();
+    let held_original = Arc::clone(&original);
+    let holder = tokio::task::spawn_blocking(move || {
+        // Activation reads this Raw owner after publishing the Run and key.
+        let _output = held_original.lock_owner(&held_original.output);
+        held.send(()).unwrap();
+        waiting.recv().unwrap();
+    });
+    acquired.await.unwrap();
+    persistence.release_start_commit_probe_for_test();
+    let public = observe_original(&server.client, &key).await;
+    assert_eq!((public.id, public.pid), (identity.id, identity.pid));
+    assert!(public.state.is_running());
+    assert_eq!(manager.creation_flights.active_count(), 1);
+    assert!(!original.child_reaped());
+
+    let shutdown_manager = Arc::clone(&manager);
+    let shutdown = tokio::task::spawn_blocking(move || {
+        shutdown_manager.shutdown_owned_controls(Duration::from_millis(200))
+    })
+    .await
+    .unwrap();
+    release.send(()).unwrap();
+    holder.await.unwrap();
+    let Err(ServerError::Shutdown { failures }) = shutdown else {
+        panic!("the intentionally held creation flight remains unfinished");
+    };
+    assert!(
+        failures.contains("original Run creation or durable mutation"),
+        "{failures}"
+    );
+    let observed = observe_original(&server.client, &key).await;
+    assert_eq!((observed.id, observed.pid), (identity.id, identity.pid));
+    assert!(observed.state.is_running());
+    assert!(process_exists(identity.pid.unwrap()));
+    server
+        .client
+        .input(identity.id, b"next\n".to_vec())
+        .await
+        .unwrap();
+    expect_original_raw(&server.client, &observed, b"held\nnext\n").await;
+    assert!(!failures.contains(&identity.id.to_string()), "{failures}");
+    server.client.stop_once(identity.id).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
