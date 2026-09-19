@@ -1023,6 +1023,7 @@ fn portable_spec() -> RunSpec {
         env: BTreeMap::default(),
         initial_size: TerminalSize::default(),
         declared_inputs: Vec::new(),
+        terminal_replies: None,
     }
 }
 
@@ -1178,7 +1179,7 @@ async fn wait_for_output(
                 .expect("receive tmux attachment event")
                 .expect("tmux attachment remains live")
             {
-                RunEvent::Output { chunk } => observed.extend_from_slice(&chunk.data),
+                RunEvent::Output { chunk, .. } => observed.extend_from_slice(&chunk.data),
                 RunEvent::Tmux { .. } => {}
                 RunEvent::ServiceChanged { service } => {
                     panic!("tmux Run cannot publish Native service transitions: {service:?}")
@@ -1529,7 +1530,7 @@ async fn collect_exact_output_with_gap_replay(
                     .expect("receive queued-output event")
                     .expect("queued-output attachment remains live")
                 {
-                    RunEvent::Output { chunk } => {
+                    RunEvent::Output { chunk, .. } => {
                         assert_eq!(chunk.start_byte, cursor);
                         cursor = chunk.end_byte;
                         observed.extend_from_slice(&chunk.data);
@@ -2249,6 +2250,7 @@ async fn public_pause_emits_exact_gap_and_requests_control_mode_continue() {
             env: BTreeMap::new(),
             initial_size: source_size,
             declared_inputs: Vec::new(),
+            terminal_replies: None,
         })
         .await
         .unwrap();
@@ -2262,7 +2264,7 @@ async fn public_pause_emits_exact_gap_and_requests_control_mode_continue() {
         .await
         .expect("receive deterministic pre-pause output")
     {
-        Some(RunEvent::Output { chunk }) => chunk,
+        Some(RunEvent::Output { chunk, .. }) => chunk,
         event => panic!("expected pre-pause output, got {event:?}"),
     };
     assert_eq!((before_pause.start_byte, before_pause.end_byte), (0, 14));
@@ -2300,7 +2302,7 @@ async fn public_pause_emits_exact_gap_and_requests_control_mode_continue() {
         .await
         .expect("receive deterministic post-continue output")
     {
-        Some(RunEvent::Output { chunk }) => chunk,
+        Some(RunEvent::Output { chunk, .. }) => chunk,
         event => panic!("expected post-continue output, got {event:?}"),
     };
     assert_eq!(after_continue.start_byte, caller_cursor);

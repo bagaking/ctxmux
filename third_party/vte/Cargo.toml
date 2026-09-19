@@ -55,9 +55,12 @@ version = "0.2.0"
 [dependencies.vte_generate_state_changes]
 version = "0.1.0"
 
+[dev-dependencies]
+serde_json = "1.0.151"
+
 [features]
 ansi = ["log"]
 default = ["no_std"]
 nightly = ["utf8parse/nightly"]
 no_std = ["arrayvec"]
-serde = ["dep:serde"]
+serde = ["dep:serde", "arrayvec?/serde"]

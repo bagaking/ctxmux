@@ -26,6 +26,7 @@ fn deferral_wake_fixture() -> (Arc<Run>, UnixStream) {
         crate::NativeSpawnConfig {
             id,
             spec: ctxmux_protocol::RunSpec {
+                terminal_replies: None,
                 program: "/bin/cat".to_owned(),
                 args: Vec::new(),
                 cwd: None,
@@ -312,7 +313,7 @@ async fn wait_for_live_bytes(
         let mut received = Vec::new();
         while received.len() < expected.len() {
             match view.next_event().await.unwrap().unwrap() {
-                RunEvent::Output { chunk } => {
+                RunEvent::Output { chunk, .. } => {
                     assert_eq!(chunk.start_byte, start + received.len() as u64);
                     received.extend(chunk.data);
                     assert_eq!(chunk.end_byte, start + received.len() as u64);
@@ -359,6 +360,7 @@ async fn check_shared_hot_replay_wake(cache_bytes: usize) {
         let ready = state.path().join(format!("ready-{index}"));
         let run = client
             .start(ctxmux_protocol::RunSpec {
+                terminal_replies: None,
                 program: "/usr/bin/python3".to_owned(),
                 args: vec![
                     "-u".to_owned(),

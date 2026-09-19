@@ -38,13 +38,13 @@ portable-pty.workspace = true
 rusqlite = { workspace = true, features = ["hooks"] }
 rustix.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 tempfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 uuid.workspace = true
-vt100.workspace = true
+vt100 = { workspace = true, features = ["native-checkpoint"] }
 zstd = { version = "=0.13.3", default-features = false }
 
 [target.'cfg(target_os = "macos")'.dependencies]

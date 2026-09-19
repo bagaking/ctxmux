@@ -18,8 +18,9 @@ use std::{sync::Weak, thread};
 
 use ctxmux_protocol::{
     AppliedInputRange, CommandDisposition, ControlFailure, ControlReceipt, ErrorCode,
-    InputOperationKey, InputReceiptObservation, NativeInputPhase, NativeInputStatus,
-    NativeServiceFailure, ProtocolError, RunId, RunSignal, StopDisposition, TerminalSize,
+    InputCursorPolicy, InputOperationKey, InputReceiptObservation, NativeInputPhase,
+    NativeInputStatus, NativeServiceFailure, ProtocolError, RunId, RunSignal, StopDisposition,
+    TerminalSize,
 };
 use portable_pty::{Child, MasterPty, PtySize};
 use serde::{Deserialize, Serialize};
@@ -497,6 +498,9 @@ struct NativeControlState {
     input_blocked: bool,
     owner_failure: Option<NativeServiceFailure>,
     applied_input_bytes: u64,
+    terminal_reply_receipts: VecDeque<TerminalReplyEntry>,
+    terminal_reply_covers_after: u64,
+    terminal_reply_through: u64,
     input_operations: HashMap<InputOperationKey, InputOperationEntry>,
     completed_input_operations: VecDeque<InputOperationKey>,
     retained_input_request_bytes: usize,
@@ -507,6 +511,37 @@ struct NativeControlState {
     child_commands: VecDeque<ChildCommand>,
     #[cfg(test)]
     stop_prefix_observer: Option<std::sync::mpsc::Sender<usize>>,
+}
+
+impl NativeControlState {
+    fn admits_recoverable_input(&self, request: &InputOperationRequest) -> bool {
+        let mut head = self.applied_input_bytes;
+        if request.expected_byte == head {
+            return true;
+        }
+        if !request
+            .cursor_policy
+            .permits_start(request.expected_byte, head)
+        {
+            return false;
+        }
+        // The queue lock fences every PTY write and receipt publication. Walk
+        // only the existing Run-local receipts; a gap has no write authority.
+        for receipt in self.terminal_reply_receipts.iter().rev() {
+            if let ctxmux_protocol::TerminalReplyOutcome::Applied { applied_range } =
+                *mutex_lock(&receipt.reply.outcome)
+            {
+                if applied_range.end_byte != head {
+                    return false;
+                }
+                head = applied_range.start_byte;
+                if head <= request.expected_byte {
+                    return true;
+                }
+            }
+        }
+        false
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -524,7 +559,37 @@ struct InputCommand {
     reply: InputReply,
 }
 
+struct TerminalReplyEntry {
+    query_end_byte: u64,
+    reply: Arc<TerminalReplyState>,
+}
+
+struct TerminalReplyState {
+    _memory: crate::resources::BytePermit,
+    outcome: Mutex<ctxmux_protocol::TerminalReplyOutcome>,
+}
+
+const TERMINAL_REPLY_ENTRY_BYTES: usize = std::mem::size_of::<TerminalReplyEntry>()
+    + std::mem::size_of::<TerminalReplyState>()
+    + 2 * std::mem::size_of::<usize>();
+
+fn terminal_reply_entry_limit(input_result_entries: usize) -> usize {
+    // One observation must fit a response frame even when the operator funds
+    // a larger recoverable Input ledger. Each reply entry is under 256 bytes.
+    input_result_entries.min(ctxmux_protocol::MAX_FRAME_BYTES / 256)
+}
+
+impl TerminalReplyEntry {
+    fn snapshot(&self) -> ctxmux_protocol::TerminalReplyReceipt {
+        ctxmux_protocol::TerminalReplyReceipt {
+            query_end_byte: self.query_end_byte,
+            outcome: mutex_lock(&self.reply.outcome).clone(),
+        }
+    }
+}
+
 enum InputReply {
+    Terminal(Arc<TerminalReplyState>),
     Legacy(oneshot::Sender<ControlResult>),
     Recoverable {
         key: InputOperationKey,
@@ -532,16 +597,94 @@ enum InputReply {
     },
 }
 
+/// A nonblocking admission turn, acquired after output ownership and before
+/// reading this PTY. Resize already uses the same output -> control order.
+pub(crate) struct TerminalReplyTurn<'a> {
+    owner: &'a NativeControlOwner,
+    state: ControlStateGuard<'a>,
+    schedule: bool,
+    changed: bool,
+}
+
+impl TerminalReplyTurn<'_> {
+    pub(crate) fn admit(&mut self, query_end_byte: u64, data: Vec<u8>) {
+        use ctxmux_protocol::TerminalReplyOutcome;
+        let max_entries = terminal_reply_entry_limit(self.state.input_result_max_entries);
+        if self.state.terminal_reply_receipts.len() >= max_entries
+            && let Some(entry) = self.state.terminal_reply_receipts.pop_front()
+        {
+            self.state.terminal_reply_covers_after = entry.query_end_byte;
+        }
+        if max_entries == 0 {
+            self.lose_coverage(query_end_byte);
+            return;
+        }
+        let Some(memory) = self
+            .owner
+            .reserve_control_memory(TERMINAL_REPLY_ENTRY_BYTES)
+        else {
+            self.lose_coverage(query_end_byte);
+            return;
+        };
+        let reply = Arc::new(TerminalReplyState {
+            _memory: memory,
+            outcome: Mutex::new(TerminalReplyOutcome::Pending {}),
+        });
+        self.state
+            .terminal_reply_receipts
+            .push_back(TerminalReplyEntry {
+                query_end_byte,
+                reply: Arc::clone(&reply),
+            });
+        match self.owner.enqueue_input(
+            Arc::from(data),
+            &mut self.state,
+            None,
+            InputReply::Terminal(Arc::clone(&reply)),
+        ) {
+            Ok(schedule) => {
+                self.schedule |= schedule;
+                self.changed = true;
+            }
+            Err(_) => *mutex_lock(&reply.outcome) = TerminalReplyOutcome::NotApplied {},
+        }
+    }
+
+    pub(crate) fn advance(&mut self, through_byte: u64) {
+        self.state.terminal_reply_through = through_byte;
+    }
+
+    pub(crate) fn lose_coverage(&mut self, through_byte: u64) {
+        self.state.terminal_reply_receipts.clear();
+        self.state.terminal_reply_covers_after = through_byte;
+        self.advance(through_byte);
+    }
+}
+
+impl Drop for TerminalReplyTurn<'_> {
+    fn drop(&mut self) {
+        if self.changed {
+            self.owner.inner.publish_input(&self.state);
+        }
+        if self.schedule {
+            self.owner.schedule_input();
+        }
+    }
+}
+
 #[derive(Clone)]
 struct InputOperationRequest {
     memory: Option<Arc<crate::resources::BytePermit>>,
     expected_byte: u64,
+    cursor_policy: InputCursorPolicy,
     data: Arc<[u8]>,
 }
 
 impl PartialEq for InputOperationRequest {
     fn eq(&self, other: &Self) -> bool {
-        self.expected_byte == other.expected_byte && self.data == other.data
+        self.expected_byte == other.expected_byte
+            && self.cursor_policy == other.cursor_policy
+            && self.data == other.data
     }
 }
 impl Eq for InputOperationRequest {}
@@ -577,6 +720,67 @@ pub(crate) struct HandoffInputState {
     pub(crate) applied_input_bytes: u64,
     pub(crate) input_failure: Option<ProtocolError>,
     pub(crate) operations: Vec<HandoffInputOperation>,
+    #[serde(default)]
+    pub(crate) terminal_replies: HandoffTerminalReplies,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct HandoffTerminalReplies {
+    pub(crate) covers_after_output_byte: u64,
+    pub(crate) through_output_byte: u64,
+    pub(crate) receipts: Vec<ctxmux_protocol::TerminalReplyReceipt>,
+}
+
+impl HandoffTerminalReplies {
+    fn validate(&self, max_entries: usize, applied_input_bytes: u64) -> Result<(), String> {
+        use ctxmux_protocol::TerminalReplyOutcome;
+        if self.covers_after_output_byte > self.through_output_byte
+            || self.receipts.len() > terminal_reply_entry_limit(max_entries)
+        {
+            return Err("handoff terminal reply coverage is invalid".to_owned());
+        }
+        let mut previous_query_end = self.covers_after_output_byte;
+        let mut applied_end = 0;
+        for receipt in &self.receipts {
+            if receipt.query_end_byte <= previous_query_end
+                || receipt.query_end_byte > self.through_output_byte
+            {
+                return Err("handoff terminal reply query offsets are invalid".to_owned());
+            }
+            previous_query_end = receipt.query_end_byte;
+            match receipt.outcome {
+                TerminalReplyOutcome::Pending {} => {
+                    return Err("handoff terminal reply is unsettled".to_owned());
+                }
+                TerminalReplyOutcome::Applied { applied_range } => {
+                    if applied_range.start_byte < applied_end
+                        || applied_range.start_byte >= applied_range.end_byte
+                        || applied_range.end_byte > applied_input_bytes
+                    {
+                        return Err("handoff terminal reply input range is invalid".to_owned());
+                    }
+                    applied_end = applied_range.end_byte;
+                }
+                TerminalReplyOutcome::NotApplied {} | TerminalReplyOutcome::Unknown { .. } => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn restore(self, budget: &crate::resources::ByteBudget) -> VecDeque<TerminalReplyEntry> {
+        self.receipts
+            .into_iter()
+            .map(|receipt| TerminalReplyEntry {
+                query_end_byte: receipt.query_end_byte,
+                reply: Arc::new(TerminalReplyState {
+                    _memory: budget
+                        .reserve(TERMINAL_REPLY_ENTRY_BYTES)
+                        .expect("handed-off terminal reply state was admitted by the same policy"),
+                    outcome: Mutex::new(receipt.outcome),
+                }),
+            })
+            .collect()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -585,6 +789,8 @@ pub(crate) enum HandoffInputOperation {
     Completed {
         key: InputOperationKey,
         expected_byte: u64,
+        #[serde(default)]
+        cursor_policy: InputCursorPolicy,
         #[serde(with = "handoff_bytes")]
         data: Vec<u8>,
         range: AppliedInputRange,
@@ -592,6 +798,8 @@ pub(crate) enum HandoffInputOperation {
     Unknown {
         key: InputOperationKey,
         expected_byte: u64,
+        #[serde(default)]
+        cursor_policy: InputCursorPolicy,
         #[serde(with = "handoff_bytes")]
         data: Vec<u8>,
         failure: ControlFailure,
@@ -620,6 +828,7 @@ impl HandoffInputState {
             applied_input_bytes: 0,
             input_failure: None,
             operations: Vec::new(),
+            terminal_replies: HandoffTerminalReplies::default(),
         }
     }
 
@@ -640,20 +849,22 @@ impl HandoffInputState {
         let mut completed_end = 0_u64;
         let mut unknown_count = 0_usize;
         for operation in &self.operations {
-            let (key, expected_byte, data) = match operation {
+            let (key, data) = match operation {
                 HandoffInputOperation::Completed {
                     key,
                     expected_byte,
+                    cursor_policy,
                     data,
                     range,
                 } => {
-                    let expected_end = expected_byte
+                    let expected_end = range
+                        .start_byte
                         .checked_add(
                             u64::try_from(data.len())
                                 .map_err(|_| "handoff native Input length does not fit u64")?,
                         )
                         .ok_or("handoff native Input range overflows")?;
-                    if range.start_byte != *expected_byte
+                    if !cursor_policy.permits_start(*expected_byte, range.start_byte)
                         || range.end_byte != expected_end
                         || range.end_byte > self.applied_input_bytes
                         || range.start_byte < completed_end
@@ -663,17 +874,18 @@ impl HandoffInputState {
                         );
                     }
                     completed_end = range.end_byte;
-                    (key, expected_byte, data)
+                    (key, data)
                 }
                 HandoffInputOperation::Unknown {
                     key,
                     expected_byte,
+                    cursor_policy,
                     data,
                     failure,
                 } => {
                     unknown_count += 1;
                     validate_handoff_unknown_prefix(data.len(), failure)?;
-                    if *expected_byte != self.applied_input_bytes {
+                    if !cursor_policy.permits_start(*expected_byte, self.applied_input_bytes) {
                         return Err(
                             "handoff unknown native Input does not fence the current cursor"
                                 .to_owned(),
@@ -687,7 +899,7 @@ impl HandoffInputState {
                                 .to_owned(),
                         );
                     }
-                    (key, expected_byte, data)
+                    (key, data)
                 }
             };
             key.validate()
@@ -698,7 +910,6 @@ impl HandoffInputState {
             if !keys.insert(key.clone()) {
                 return Err("handoff native Input ledger contains a duplicate key".to_owned());
             }
-            let _ = expected_byte;
             retained_bytes = retained_bytes
                 .checked_add(data.len())
                 .ok_or("handoff native Input retained-byte count overflows")?;
@@ -713,8 +924,42 @@ impl HandoffInputState {
                 "handoff native Input ledger contains multiple unknown operations".to_owned(),
             );
         }
+        self.terminal_replies
+            .validate(max_entries, self.applied_input_bytes)?;
+        self.validate_disjoint_applied_ranges()?;
         if self.control_memory_bytes() > resources.control_state_bytes {
             return Err("handoff native Input state exceeds control owner funding".to_owned());
+        }
+        Ok(())
+    }
+
+    /// The two individually ordered receipt streams share one physical PTY
+    /// cursor. Check only retained receipts, since valid history can be evicted.
+    fn validate_disjoint_applied_ranges(&self) -> Result<(), String> {
+        let mut replies = self
+            .terminal_replies
+            .receipts
+            .iter()
+            .filter_map(|receipt| match receipt.outcome {
+                ctxmux_protocol::TerminalReplyOutcome::Applied { applied_range } => {
+                    Some(applied_range)
+                }
+                _ => None,
+            })
+            .peekable();
+        for operation in &self.operations {
+            if let HandoffInputOperation::Completed { range, .. } = operation {
+                while replies
+                    .next_if(|reply| reply.end_byte <= range.start_byte)
+                    .is_some()
+                {}
+                if replies
+                    .peek()
+                    .is_some_and(|reply| reply.start_byte < range.end_byte)
+                {
+                    return Err("handoff user input and terminal reply ranges overlap".to_owned());
+                }
+            }
         }
         Ok(())
     }
@@ -757,7 +1002,10 @@ impl HandoffInputState {
 
     pub(crate) fn control_memory_bytes(&self) -> u64 {
         self.operations.iter().fold(
-            self.additional_diagnostic_memory_bytes() as u64,
+            (self.additional_diagnostic_memory_bytes() as u64).saturating_add(
+                (self.terminal_replies.receipts.len() as u64)
+                    .saturating_mul(TERMINAL_REPLY_ENTRY_BYTES as u64),
+            ),
             |total, operation| {
                 let (key, data) = match operation {
                     HandoffInputOperation::Completed { key, data, .. }
@@ -1069,19 +1317,21 @@ impl NativeControlOwner {
             };
             let data = Arc::clone(&front.data);
             let offset = front.confirmed;
-            let expected = match &front.reply {
-                InputReply::Legacy(_) => state.applied_input_bytes,
-                InputReply::Recoverable { key, .. } => {
-                    state
+            // After the first confirmed byte the FIFO pins the physical
+            // start. Future receipt eviction cannot revoke a partial write.
+            let rejected_baseline = match &front.reply {
+                InputReply::Recoverable { key, .. } if offset == 0 => {
+                    let request = state
                         .input_operations
                         .get(key)
                         .expect("queued Input retains its funded ledger entry")
-                        .request()
-                        .expected_byte
+                        .request();
+                    (!state.admits_recoverable_input(request)).then_some(request.expected_byte)
                 }
+                _ => None,
             };
             let end = state.applied_input_bytes.checked_add(data.len() as u64);
-            if expected != state.applied_input_bytes || end.is_none() {
+            if rejected_baseline.is_some() || end.is_none() {
                 debug_assert_eq!(offset, 0, "cursor checks precede every physical attempt");
                 let command = state.input_queue.pop_front().unwrap();
                 release_input_capacity(&mut state, data.len());
@@ -1095,8 +1345,10 @@ impl NativeControlOwner {
                 let failure = not_applied(ProtocolError::new(
                     ErrorCode::InputCursorMismatch,
                     format!(
-                        "Run {} applied-input cursor is {}, not expected {expected}, or exhausted",
-                        self.inner.run_id, state.applied_input_bytes
+                        "Run {} physical input cursor {} cannot admit input at baseline {}, or is exhausted",
+                        self.inner.run_id,
+                        state.applied_input_bytes,
+                        rejected_baseline.unwrap_or(state.applied_input_bytes)
                     ),
                 ));
                 self.inner.publish_input(&state);
@@ -1143,6 +1395,12 @@ impl NativeControlOwner {
                         end_byte: end.unwrap(),
                     };
                     state.applied_input_bytes = range.end_byte;
+                    if let InputReply::Terminal(outcome) = &command.reply {
+                        *mutex_lock(&outcome.outcome) =
+                            ctxmux_protocol::TerminalReplyOutcome::Applied {
+                                applied_range: range,
+                            };
+                    }
                     release_input_capacity(&mut state, data.len());
                     if let InputReply::Recoverable { key, .. } = &command.reply {
                         let entry = state.input_operations.get_mut(key).unwrap();
@@ -1225,6 +1483,11 @@ impl NativeControlOwner {
         mutex_lock(&self.inner.pty)
             .as_ref()
             .and_then(|pty| pty.master_raw_fd())
+    }
+
+    pub(crate) fn handoff_pty_size(&self) -> Option<TerminalSize> {
+        let pty = self.inner.pty.try_lock().ok()?;
+        confirmed_size(pty.as_ref()?.get_size().ok())
     }
 
     pub(crate) fn new(
@@ -1476,6 +1739,11 @@ impl NativeControlOwner {
             input_drains.inner.control_budget.reserve(diagnostic_memory_bytes)
                 .expect("handed-off aggregate diagnostics were admitted by the preserved control policy")
         });
+        let terminal_reply_covers_after = input_state.terminal_replies.covers_after_output_byte;
+        let terminal_reply_through = input_state.terminal_replies.through_output_byte;
+        let terminal_reply_receipts = input_state
+            .terminal_replies
+            .restore(&input_drains.inner.control_budget);
         let retained_input_request_bytes = input_state
             .operations
             .iter()
@@ -1491,6 +1759,7 @@ impl NativeControlOwner {
                 HandoffInputOperation::Completed {
                     key,
                     expected_byte,
+                    cursor_policy,
                     data,
                     range,
                 } => {
@@ -1500,6 +1769,7 @@ impl NativeControlOwner {
                             request: InputOperationRequest {
                                 memory: Some(Arc::new(input_drains.inner.control_budget.reserve(input_receipt_charge(&key, &data)).expect("handed-off control state was admitted by the same policy"))),
                                 expected_byte,
+                                cursor_policy,
                                 data: Arc::from(data),
                             },
                             range,
@@ -1510,6 +1780,7 @@ impl NativeControlOwner {
                 HandoffInputOperation::Unknown {
                     key,
                     expected_byte,
+                    cursor_policy,
                     data,
                     failure,
                 } => {
@@ -1519,6 +1790,7 @@ impl NativeControlOwner {
                             request: InputOperationRequest {
                                 memory: Some(Arc::new(input_drains.inner.control_budget.reserve(input_receipt_charge(&key, &data)).expect("handed-off control state was admitted by the same policy"))),
                                 expected_byte,
+                                cursor_policy,
                                 data: Arc::from(data),
                             },
                             failure,
@@ -1553,6 +1825,9 @@ impl NativeControlOwner {
                     input_blocked: false,
                     owner_failure: None,
                     applied_input_bytes: input_state.applied_input_bytes,
+                    terminal_reply_receipts,
+                    terminal_reply_covers_after,
+                    terminal_reply_through,
                     input_operations,
                     completed_input_operations,
                     retained_input_request_bytes,
@@ -1652,82 +1927,17 @@ impl NativeControlOwner {
     fn begin_input_locked(
         &self,
         data: Arc<[u8]>,
-        state: ControlStateGuard<'_>,
+        mut state: ControlStateGuard<'_>,
         memory: Option<crate::resources::BytePermit>,
     ) -> Result<PendingInput, ControlFailure> {
-        let (reply, schedule) = {
-            let mut state = state;
-            if state.phase != ControlPhase::Open {
-                return Err(not_applied(invalid_phase_error(
-                    self.inner.run_id,
-                    state.phase,
-                    "write to",
-                )));
-            }
-            if self.inner.owner_failure.get().is_some() {
-                return Err(not_applied(ProtocolError::new(
-                    ErrorCode::BackendUnavailable,
-                    "daemon-wide Native input owner stopped",
-                )));
-            }
-            if let Some(error) = &state.input_failure {
-                return Err(not_applied(error.clone()));
-            }
-            if state.input_commands >= self.inner.input_drains.inner.resources.input_queue_commands
-                || data.len()
-                    > self
-                        .inner
-                        .input_drains
-                        .inner
-                        .resources
-                        .input_queue_bytes
-                        .saturating_sub(state.input_bytes)
-            {
-                return Err(not_applied(ProtocolError::new(
-                    ErrorCode::ControlBackpressure,
-                    format!(
-                        "Run {} PTY input queue exceeds its {}-command or {}-byte budget",
-                        self.inner.run_id,
-                        self.inner.input_drains.inner.resources.input_queue_commands,
-                        self.inner.input_drains.inner.resources.input_queue_bytes
-                    ),
-                )));
-            }
-
-            let memory = memory
-                .or_else(|| {
-                    self.inner
-                        .input_drains
-                        .inner
-                        .control_budget
-                        .reserve(data.len() + std::mem::size_of::<InputCommand>())
-                })
-                .ok_or_else(|| {
-                    not_applied(ProtocolError::new(
-                        ErrorCode::ControlBackpressure,
-                        "daemon input queue byte budget is full",
-                    ))
-                })?;
-            let (reply_tx, reply_rx) = oneshot::channel();
-            state.input_commands += 1;
-            state.input_bytes += data.len();
-            state.input_queue.push_back(InputCommand {
-                _memory: Some(memory),
-                data,
-                confirmed: 0,
-                reply: InputReply::Legacy(reply_tx),
-            });
-            let schedule = !state.input_scheduled;
-            if schedule {
-                state.input_scheduled = true;
-            }
-            self.inner.publish_input(&state);
-            (reply_rx, schedule)
-        };
+        let (reply_tx, reply) = oneshot::channel();
+        let schedule =
+            self.enqueue_input(data, &mut state, memory, InputReply::Legacy(reply_tx))?;
+        self.inner.publish_input(&state);
+        drop(state);
         if schedule {
             self.schedule_input();
         }
-
         Ok(PendingInput {
             run_id: self.inner.run_id,
             reply,
@@ -1773,9 +1983,113 @@ impl NativeControlOwner {
         })
     }
 
+    fn enqueue_input(
+        &self,
+        data: Arc<[u8]>,
+        state: &mut NativeControlState,
+        memory: Option<crate::resources::BytePermit>,
+        reply: InputReply,
+    ) -> Result<bool, ControlFailure> {
+        if state.phase != ControlPhase::Open {
+            return Err(not_applied(invalid_phase_error(
+                self.inner.run_id,
+                state.phase,
+                "write to",
+            )));
+        }
+        if self.inner.owner_failure.get().is_some() {
+            return Err(not_applied(ProtocolError::new(
+                ErrorCode::BackendUnavailable,
+                "daemon-wide Native input owner stopped",
+            )));
+        }
+        if let Some(error) = &state.input_failure {
+            return Err(not_applied(error.clone()));
+        }
+        if state.input_commands >= self.inner.input_drains.inner.resources.input_queue_commands
+            || data.len()
+                > self
+                    .inner
+                    .input_drains
+                    .inner
+                    .resources
+                    .input_queue_bytes
+                    .saturating_sub(state.input_bytes)
+        {
+            return Err(not_applied(ProtocolError::new(
+                ErrorCode::ControlBackpressure,
+                format!(
+                    "Run {} PTY input queue exceeds its {}-command or {}-byte budget",
+                    self.inner.run_id,
+                    self.inner.input_drains.inner.resources.input_queue_commands,
+                    self.inner.input_drains.inner.resources.input_queue_bytes
+                ),
+            )));
+        }
+
+        let memory = memory
+            .or_else(|| {
+                self.inner
+                    .input_drains
+                    .inner
+                    .control_budget
+                    .reserve(data.len() + std::mem::size_of::<InputCommand>())
+            })
+            .ok_or_else(|| {
+                not_applied(ProtocolError::new(
+                    ErrorCode::ControlBackpressure,
+                    "daemon input queue byte budget is full",
+                ))
+            })?;
+        state.input_commands += 1;
+        state.input_bytes += data.len();
+        state.input_queue.push_back(InputCommand {
+            _memory: Some(memory),
+            data,
+            confirmed: 0,
+            reply,
+        });
+        let schedule = !state.input_scheduled;
+        state.input_scheduled = true;
+        Ok(schedule)
+    }
+
+    pub(crate) fn try_terminal_reply_turn(&self) -> Option<TerminalReplyTurn<'_>> {
+        Some(TerminalReplyTurn {
+            owner: self,
+            state: self.inner.try_state()?,
+            schedule: false,
+            changed: false,
+        })
+    }
+
+    pub(crate) async fn observe_terminal_replies(
+        &self,
+        process_id: u32,
+        after_output_byte: u64,
+    ) -> Result<ctxmux_protocol::TerminalReplyObservation, ControlFailure> {
+        let state = self.inner.wait_admission_state(true).await?;
+        let covers_after_output_byte = state.terminal_reply_covers_after;
+        let replies = state
+            .terminal_reply_receipts
+            .iter()
+            .filter(|entry| entry.query_end_byte > after_output_byte)
+            .map(TerminalReplyEntry::snapshot)
+            .collect();
+        Ok(ctxmux_protocol::TerminalReplyObservation {
+            run_id: self.inner.run_id,
+            process_id,
+            covers_after_output_byte,
+            through_output_byte: state.terminal_reply_through,
+            applied_input_bytes: state.applied_input_bytes,
+            replies,
+        })
+    }
+
     fn input_request(
         key: &InputOperationKey,
         expected_byte: u64,
+        cursor_policy: InputCursorPolicy,
         data: Vec<u8>,
     ) -> Result<InputOperationRequest, ControlFailure> {
         key.validate().map_err(|error| {
@@ -1793,6 +2107,7 @@ impl NativeControlOwner {
         Ok(InputOperationRequest {
             memory: None,
             expected_byte,
+            cursor_policy,
             data: Arc::from(data),
         })
     }
@@ -1804,7 +2119,7 @@ impl NativeControlOwner {
         expected_byte: u64,
         data: Vec<u8>,
     ) -> Result<PendingRecoverableInput, ControlFailure> {
-        let request = Self::input_request(&key, expected_byte, data)?;
+        let request = Self::input_request(&key, expected_byte, InputCursorPolicy::Exact, data)?;
         let state = self.inner.try_state().ok_or_else(|| {
             unknown(ProtocolError::new(
                 if self.inner.owner_failure.get().is_some() {
@@ -1822,9 +2137,10 @@ impl NativeControlOwner {
         &self,
         key: InputOperationKey,
         expected_byte: u64,
+        cursor_policy: InputCursorPolicy,
         data: Vec<u8>,
     ) -> Result<PendingRecoverableInput, ControlFailure> {
-        let mut request = Self::input_request(&key, expected_byte, data)?;
+        let mut request = Self::input_request(&key, expected_byte, cursor_policy, data)?;
         // Inspect the retained key before requesting any additional budget.
         if let Some(state) = self.inner.try_state() {
             return self.begin_recoverable_input_locked(key, request, state);
@@ -1999,6 +2315,7 @@ impl NativeControlOwner {
             operations.push(HandoffInputOperation::Completed {
                 key: key.clone(),
                 expected_byte: request.expected_byte,
+                cursor_policy: request.cursor_policy,
                 data: request.data.to_vec(),
                 range: *range,
             });
@@ -2010,6 +2327,7 @@ impl NativeControlOwner {
                 InputOperationEntry::Unknown { request, failure } => Some((
                     key.clone(),
                     request.expected_byte,
+                    request.cursor_policy,
                     request.data.to_vec(),
                     failure.clone(),
                 )),
@@ -2027,18 +2345,15 @@ impl NativeControlOwner {
             ));
         }
         unknown.sort_by(|left, right| left.0.as_str().cmp(right.0.as_str()));
-        operations.extend(
-            unknown
-                .into_iter()
-                .map(
-                    |(key, expected_byte, data, failure)| HandoffInputOperation::Unknown {
-                        key,
-                        expected_byte,
-                        data,
-                        failure,
-                    },
-                ),
-        );
+        operations.extend(unknown.into_iter().map(
+            |(key, expected_byte, cursor_policy, data, failure)| HandoffInputOperation::Unknown {
+                key,
+                expected_byte,
+                cursor_policy,
+                data,
+                failure,
+            },
+        ));
         if operations.len() != state.input_operations.len() {
             return Err(format!(
                 "Run {} native Input handoff ledger is incomplete",
@@ -2049,6 +2364,15 @@ impl NativeControlOwner {
             applied_input_bytes: state.applied_input_bytes,
             input_failure: state.input_failure.clone(),
             operations,
+            terminal_replies: HandoffTerminalReplies {
+                covers_after_output_byte: state.terminal_reply_covers_after,
+                through_output_byte: state.terminal_reply_through,
+                receipts: state
+                    .terminal_reply_receipts
+                    .iter()
+                    .map(TerminalReplyEntry::snapshot)
+                    .collect(),
+            },
         };
         snapshot.validate_with_resources(self.inner.input_drains.inner.resources)?;
         Ok(snapshot)
@@ -2940,7 +3264,7 @@ impl NativeControlInner {
     fn execute_input(&self, command: InputCommand) -> bool {
         let written_bytes = command.data.len();
         let expected_cursor = match &command.reply {
-            InputReply::Legacy(_) => None,
+            InputReply::Legacy(_) | InputReply::Terminal(_) => None,
             InputReply::Recoverable { key, .. } => {
                 let mut state = self.lock_state();
                 let expected = state
@@ -3199,6 +3523,21 @@ fn reject_child_commands(commands: VecDeque<ChildCommand>, reason: &str, code: E
 
 fn resolve_input_reply(reply: InputReply, result: RecoverableInputResult) {
     match reply {
+        InputReply::Terminal(outcome) => {
+            *mutex_lock(&outcome.outcome) = match result {
+                Ok(applied_range) => {
+                    ctxmux_protocol::TerminalReplyOutcome::Applied { applied_range }
+                }
+                Err(failure)
+                    if failure.disposition == ctxmux_protocol::CommandDisposition::NotApplied =>
+                {
+                    ctxmux_protocol::TerminalReplyOutcome::NotApplied {}
+                }
+                Err(failure) => ctxmux_protocol::TerminalReplyOutcome::Unknown {
+                    confirmed_input_bytes: failure.confirmed_input_bytes,
+                },
+            };
+        }
         InputReply::Legacy(reply) => {
             let receipt = result.map(|range| ControlReceipt::Input { range });
             let _ = reply.send(receipt);
@@ -3363,14 +3702,16 @@ mod tests {
     #[cfg(target_os = "macos")]
     use ctxmux_protocol::RunSignal;
     use ctxmux_protocol::{
-        AppliedInputRange, CommandDisposition, ControlReceipt, ErrorCode, InputOperationKey,
-        InputReceiptObservation, RunId, StopDisposition, TerminalSize,
+        AppliedInputRange, CommandDisposition, ControlReceipt, ErrorCode, InputCursorPolicy,
+        InputOperationKey, InputReceiptObservation, RunId, StopDisposition, TerminalReplyOutcome,
+        TerminalReplyReceipt, TerminalSize,
     };
     use portable_pty::PtySize;
 
     use super::{
-        ChildCommand, HandoffInputOperation, HandoffInputState, InputDrainGate, NativeControlOwner,
-        PortablePtyControl, PtyControl, StopOwnerResult, mutex_lock,
+        ChildCommand, HandoffInputOperation, HandoffInputState, HandoffTerminalReplies,
+        InputDrainGate, NativeControlOwner, PortablePtyControl, PtyControl, StopOwnerResult,
+        mutex_lock,
     };
     use crate::native_runtime::NativeRunOwner;
 
@@ -3400,11 +3741,13 @@ mod tests {
         let message = "e".repeat(super::INPUT_RESULT_DIAGNOSTIC_RESERVE_BYTES + 1);
         let error = ctxmux_protocol::ProtocolError::new(ErrorCode::Io, message.clone());
         let original = HandoffInputState {
+            terminal_replies: HandoffTerminalReplies::default(),
             applied_input_bytes: 0,
             input_failure: Some(error.clone()),
             operations: vec![HandoffInputOperation::Unknown {
                 key: InputOperationKey::new("handoff-diagnostics-original").unwrap(),
                 expected_byte: 0,
+                cursor_policy: InputCursorPolicy::Exact,
                 data: vec![1, 2, 3],
                 failure: ctxmux_protocol::ControlFailure {
                     error,
@@ -3457,6 +3800,128 @@ mod tests {
             original.validate_with_resources(exact).is_err(),
             "a real configured aggregate byte refusal does not truncate or weaken the ledger"
         );
+    }
+
+    #[test]
+    fn handoff_user_and_terminal_receipts_must_not_overlap() {
+        let mut input = HandoffInputState {
+            applied_input_bytes: 15,
+            operations: vec![HandoffInputOperation::Completed {
+                key: InputOperationKey::new("later-key").unwrap(),
+                expected_byte: 1,
+                cursor_policy: InputCursorPolicy::AllowTerminalReplies,
+                data: vec![b'b'],
+                range: AppliedInputRange {
+                    start_byte: 14,
+                    end_byte: 15,
+                },
+            }],
+            terminal_replies: HandoffTerminalReplies {
+                covers_after_output_byte: 4,
+                through_output_byte: 10,
+                receipts: vec![TerminalReplyReceipt {
+                    query_end_byte: 10,
+                    outcome: TerminalReplyOutcome::Applied {
+                        applied_range: AppliedInputRange {
+                            start_byte: 8,
+                            end_byte: 14,
+                        },
+                    },
+                }],
+            },
+            ..HandoffInputState::empty()
+        };
+        input
+            .validate_with_resources(crate::ResourceLimits::DEFAULT)
+            .expect("a settled operation may outlive its earlier reply provenance");
+        input.terminal_replies.receipts[0].outcome = TerminalReplyOutcome::Applied {
+            applied_range: AppliedInputRange {
+                start_byte: 8,
+                end_byte: 15,
+            },
+        };
+        assert_eq!(
+            input
+                .validate_with_resources(crate::ResourceLimits::DEFAULT)
+                .unwrap_err(),
+            "handoff user input and terminal reply ranges overlap"
+        );
+    }
+
+    #[test]
+    fn handoff_terminal_replies_preserve_settlement_and_original_funding() {
+        let original = HandoffInputState {
+            applied_input_bytes: 8,
+            input_failure: Some(ctxmux_protocol::ProtocolError::new(
+                ErrorCode::Io,
+                "partial write",
+            )),
+            terminal_replies: HandoffTerminalReplies {
+                covers_after_output_byte: 4,
+                through_output_byte: 20,
+                receipts: vec![
+                    TerminalReplyReceipt {
+                        query_end_byte: 8,
+                        outcome: TerminalReplyOutcome::Applied {
+                            applied_range: AppliedInputRange {
+                                start_byte: 1,
+                                end_byte: 8,
+                            },
+                        },
+                    },
+                    TerminalReplyReceipt {
+                        query_end_byte: 12,
+                        outcome: TerminalReplyOutcome::Unknown {
+                            confirmed_input_bytes: Some(1),
+                        },
+                    },
+                    TerminalReplyReceipt {
+                        query_end_byte: 16,
+                        outcome: TerminalReplyOutcome::NotApplied {},
+                    },
+                ],
+            },
+            ..HandoffInputState::empty()
+        };
+        let funded = original.control_memory_bytes();
+        assert_eq!(
+            funded,
+            "partial write".len() as u64 + 3 * super::TERMINAL_REPLY_ENTRY_BYTES as u64
+        );
+        let resources = crate::ResourceLimits {
+            control_state_bytes: funded,
+            ..crate::ResourceLimits::DEFAULT
+        };
+        let encoded = serde_json::to_vec(&original).unwrap();
+        let restored: HandoffInputState = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(restored, original);
+        let gate = InputDrainGate::with_stats_and_resources(
+            crate::qualification_stats::QualificationStats::default(),
+            resources,
+        );
+        let budget = gate.control_budget();
+        let runtime = NativeRunOwner::default();
+        let owner = NativeControlOwner::closed_with_input_state(
+            RunId::new(),
+            restored,
+            gate,
+            runtime.owner_wake(),
+        );
+        assert_eq!(budget.used(), funded);
+        assert_eq!(owner.handoff_input_state().unwrap(), original);
+        drop(owner);
+        assert_eq!(budget.used(), 0);
+        assert!(
+            original
+                .validate_with_resources(crate::ResourceLimits {
+                    control_state_bytes: funded - 1,
+                    ..resources
+                })
+                .is_err()
+        );
+        let mut unsettled = original;
+        unsettled.terminal_replies.receipts[1].outcome = TerminalReplyOutcome::Pending {};
+        assert!(unsettled.validate_with_resources(resources).is_err());
     }
 
     async fn wait_for_handoff_input_state(owner: &NativeControlOwner) -> HandoffInputState {
@@ -3895,11 +4360,13 @@ mod tests {
     fn handoff_rejects_a_confirmed_prefix_beyond_original_request() {
         let error = ctxmux_protocol::ProtocolError::new(ErrorCode::Io, "original write failure");
         let mut state = HandoffInputState {
+            terminal_replies: HandoffTerminalReplies::default(),
             applied_input_bytes: 0,
             input_failure: Some(error.clone()),
             operations: vec![HandoffInputOperation::Unknown {
                 key: InputOperationKey::new("unknown-prefix-range").unwrap(),
                 expected_byte: 0,
+                cursor_policy: InputCursorPolicy::Exact,
                 data: vec![1, 2, 3],
                 failure: ctxmux_protocol::ControlFailure {
                     error,

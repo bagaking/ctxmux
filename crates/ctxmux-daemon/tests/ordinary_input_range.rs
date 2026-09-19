@@ -43,6 +43,7 @@ async fn ordinary_input_ranges_belong_to_each_native_command() {
             env: BTreeMap::new(),
             initial_size: TerminalSize { cols: 80, rows: 24 },
             declared_inputs: vec![],
+            terminal_replies: None,
         })
         .await
         .unwrap();

@@ -42,6 +42,23 @@ pub struct Attrs {
     mode: u16,
 }
 
+#[cfg(feature = "native-checkpoint")]
+impl serde::Serialize for Attrs {
+    fn serialize<S: serde::Serializer>(&self, out: S) -> Result<S::Ok, S::Error> {
+        out.serialize_u64(self.checkpoint_word())
+    }
+}
+
+#[cfg(feature = "native-checkpoint")]
+impl<'de> serde::Deserialize<'de> for Attrs {
+    fn deserialize<D: serde::Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
+        let word = <u64 as serde::Deserialize>::deserialize(input)?;
+        Self::from_checkpoint_word(word)
+            .filter(|attrs| attrs.cell_flags() == 0)
+            .ok_or_else(|| serde::de::Error::custom("invalid native rendition attributes"))
+    }
+}
+
 // Cell geometry is deliberately not a text attribute. Diff/erase callers compare
 // logical attributes, while Cell equality separately compares the geometry bits.
 impl PartialEq for Attrs {
@@ -53,6 +70,31 @@ impl PartialEq for Attrs {
 }
 
 impl Attrs {
+    #[cfg(feature = "native-checkpoint")]
+    pub(crate) fn checkpoint_word(self) -> u64 {
+        let [fr, fg, fb] = self.foreground;
+        let [br, bg, bb] = self.background;
+        let [lo, hi] = self.mode.to_le_bytes();
+        u64::from_le_bytes([fr, fg, fb, br, bg, bb, lo, hi])
+    }
+
+    #[cfg(feature = "native-checkpoint")]
+    pub(crate) fn from_checkpoint_word(word: u64) -> Option<Self> {
+        let [fr, fg, fb, br, bg, bb, lo, hi] = word.to_le_bytes();
+        let mode = u16::from_le_bytes([lo, hi]);
+        if mode & !(STYLE_COLOR_MASK | CELL_WIDE | CELL_CONTINUATION) != 0
+            || (mode >> FOREGROUND_KIND_SHIFT) & COLOR_KIND_MASK == COLOR_KIND_MASK
+            || (mode >> BACKGROUND_KIND_SHIFT) & COLOR_KIND_MASK == COLOR_KIND_MASK
+        {
+            return None;
+        }
+        Some(Self {
+            foreground: [fr, fg, fb],
+            background: [br, bg, bb],
+            mode,
+        })
+    }
+
     pub(crate) fn cell_flags(&self) -> u16 {
         self.mode & (CELL_WIDE | CELL_CONTINUATION)
     }

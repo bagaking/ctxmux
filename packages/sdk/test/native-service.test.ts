@@ -742,6 +742,7 @@ test("recoverable lookup pressure preserves Unknown without replaying the reques
     runId: ID,
     operationKey: inputOperationKey("retry-busy"),
     expectedByte: 42,
+    cursorPolicy: "exact" as const,
     data: new Uint8Array([97]),
   };
   const failure: ControlFailure = {
@@ -761,6 +762,7 @@ test("recoverable lookup pressure preserves Unknown without replaying the reques
         id: ID,
         operation_key: "retry-busy",
         expected_byte: 42,
+        cursor_policy: "exact",
         data: [97],
       },
     },

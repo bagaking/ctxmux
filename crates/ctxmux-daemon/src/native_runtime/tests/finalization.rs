@@ -16,6 +16,7 @@ pub(in crate::native_runtime) enum Fault {
 pub(super) async fn start_shell(client: &Client) -> RunInfo {
     let run = client
         .start(RunSpec {
+            terminal_replies: None,
             program: "/bin/sh".into(),
             args: vec![
                 "-c".into(),

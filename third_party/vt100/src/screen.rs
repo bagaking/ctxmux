@@ -10,6 +10,10 @@ const MODE_AUTOWRAP: u8 = 0b0010_0000;
 
 /// The xterm mouse handling mode currently in use.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(
+    feature = "native-checkpoint",
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub enum MouseProtocolMode {
     /// Mouse handling is disabled.
     None,
@@ -43,6 +47,10 @@ impl Default for MouseProtocolMode {
 
 /// The encoding to use for the enabled `MouseProtocolMode`.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(
+    feature = "native-checkpoint",
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub enum MouseProtocolEncoding {
     /// Default single-printable-byte encoding.
     Default,
@@ -63,6 +71,10 @@ impl Default for MouseProtocolEncoding {
 
 /// Represents the overall terminal state.
 #[derive(Clone, Debug)]
+#[cfg_attr(
+    feature = "native-checkpoint",
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub struct Screen {
     grid: crate::grid::Grid,
     alternate_grid: crate::grid::Grid,
@@ -84,9 +96,34 @@ pub struct Screen {
     visual_bell_count: usize,
 
     errors: usize,
+    #[cfg_attr(feature = "native-checkpoint", serde(skip))]
+    pub(crate) device_query: Option<crate::parser::DeviceQuery>,
 }
 
 impl Screen {
+    #[cfg(feature = "native-checkpoint")]
+    pub(crate) fn valid_native_geometry(&self) -> bool {
+        let size = self.grid.size();
+        size.rows > 0
+            && size.cols > 0
+            && self.alternate_grid.size() == size
+            && self.grid.valid_native_geometry(true, true)
+            && self
+                .alternate_grid
+                .valid_native_geometry(false, self.alternate_screen())
+    }
+
+    /// Heap payload actually held by both native grids and screen strings.
+    /// Used by checkpoint qualification to measure restore allocation.
+    #[cfg(feature = "native-checkpoint")]
+    #[must_use]
+    pub fn heap_payload_bytes(&self) -> usize {
+        self.grid.heap_payload_bytes()
+            + self.alternate_grid.heap_payload_bytes()
+            + self.title.capacity()
+            + self.icon_name.capacity()
+    }
+
     pub(crate) fn new(size: crate::grid::Size, scrollback_len: usize) -> Self {
         let mut grid = crate::grid::Grid::new(size, scrollback_len, true);
         grid.allocate_rows();
@@ -109,6 +146,7 @@ impl Screen {
             visual_bell_count: 0,
 
             errors: 0,
+            device_query: None,
         }
     }
 
@@ -132,6 +170,32 @@ impl Screen {
 
     pub(crate) fn restore_scrollback_budget(&self) -> Option<usize> {
         self.grid.restore_scrollback_budget()
+    }
+
+    pub(crate) fn saved_cursor_rows(&self) -> crate::parser::SavedCursorRows {
+        crate::parser::SavedCursorRows {
+            normal_row: self.grid.saved_cursor_row(),
+            alternate_row: self.alternate_grid.saved_cursor_row(),
+            normal_history_rows: self.grid.history_rows(),
+        }
+    }
+
+    pub(crate) fn restore_saved_cursor_rows(
+        &mut self,
+        rows: crate::parser::SavedCursorRows,
+    ) -> bool {
+        if self.grid.history_rows() != rows.normal_history_rows
+            || !self.grid.can_restore_saved_cursor_row(rows.normal_row)
+            || !self
+                .alternate_grid
+                .can_restore_saved_cursor_row(rows.alternate_row)
+        {
+            return false;
+        }
+        self.grid.restore_saved_cursor_row(rows.normal_row);
+        self.alternate_grid
+            .restore_saved_cursor_row(rows.alternate_row);
+        true
     }
 
     pub(crate) fn restore_geometry(&self) -> std::borrow::Cow<'_, Self> {
@@ -1561,6 +1625,19 @@ impl Screen {
 
     // osc codes
 
+    fn osc_presentation(&mut self, params: &[&[u8]]) {
+        match (params.get(0), params.get(1)) {
+            (Some(&b"0"), Some(s)) => self.osc0(s),
+            (Some(&b"1"), Some(s)) => self.osc1(s),
+            (Some(&b"2"), Some(s)) => self.osc2(s),
+            _ => {
+                if log::log_enabled!(log::Level::Debug) {
+                    log::debug!("unhandled osc sequence: OSC {}", osc_param_str(params),);
+                }
+            }
+        }
+    }
+
     fn osc0(&mut self, s: &[u8]) {
         self.osc1(s);
         self.osc2(s);
@@ -1630,7 +1707,27 @@ impl vte::Perform for Screen {
         );
     }
 
-    fn csi_dispatch(&mut self, params: &vte::Params, intermediates: &[u8], _ignore: bool, c: char) {
+    fn csi_dispatch(&mut self, params: &vte::Params, intermediates: &[u8], ignore: bool, c: char) {
+        if !ignore && matches!(c, 'c' | 'n') {
+            let mut fields = params.iter();
+            let first = fields.next();
+            if fields.next().is_none() {
+                self.device_query = match (intermediates, c, first) {
+                    ([], 'n', Some([5])) => Some(crate::parser::DeviceQuery::DeviceStatus),
+                    ([], 'n', Some([6])) => {
+                        let (row, col) = self.cursor_position();
+                        Some(crate::parser::DeviceQuery::CursorPosition { row, col })
+                    }
+                    ([], 'c', None | Some([0])) => {
+                        Some(crate::parser::DeviceQuery::PrimaryAttributes)
+                    }
+                    ([b'>'], 'c', None | Some([0])) => {
+                        Some(crate::parser::DeviceQuery::SecondaryAttributes)
+                    }
+                    _ => None,
+                };
+            }
+        }
         self.join_anchor = false;
         self.update_erase_attrs();
         match intermediates.first() {
@@ -1685,18 +1782,17 @@ impl vte::Perform for Screen {
         }
     }
 
-    fn osc_dispatch(&mut self, params: &[&[u8]], _bel_terminated: bool) {
+    fn osc_dispatch(&mut self, params: &[&[u8]], bell_terminated: bool) {
         self.join_anchor = false;
-        match (params.get(0), params.get(1)) {
-            (Some(&b"0"), Some(s)) => self.osc0(s),
-            (Some(&b"1"), Some(s)) => self.osc1(s),
-            (Some(&b"2"), Some(s)) => self.osc2(s),
-            _ => {
-                if log::log_enabled!(log::Level::Debug) {
-                    log::debug!("unhandled osc sequence: OSC {}", osc_param_str(params),);
-                }
-            }
+        if bell_terminated {
+            self.osc_presentation(params);
         }
+    }
+
+    fn osc_escape(&mut self, params: &[&[u8]]) {
+        // Apply title state at the same boundary as the physical view. A
+        // restore seed can then paint it without replaying the original OSC.
+        self.osc_presentation(params);
     }
 
     fn hook(&mut self, params: &vte::Params, intermediates: &[u8], _ignore: bool, action: char) {

@@ -152,6 +152,7 @@ fn sleeper() -> RunSpec {
         env: BTreeMap::new(),
         initial_size: TerminalSize::default(),
         declared_inputs: Vec::new(),
+        terminal_replies: None,
     }
 }
 
@@ -302,6 +303,7 @@ async fn output_written_while_disconnected_replays_from_the_caller_cursor() {
                 env: BTreeMap::new(),
                 initial_size: TerminalSize::default(),
                 declared_inputs: Vec::new(),
+                terminal_replies: None,
             },
             CreateOperationKey::new("remote-replay-run").expect("key"),
         )

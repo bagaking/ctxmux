@@ -186,6 +186,7 @@ test("fresh SDK and CLI recover original creation without replay, then observe r
         daemonInstance: original.daemonInstanceId,
         operationKey: inputOperationKey("original-echo"),
         expectedByte: run.applied_input_bytes!,
+        cursorPolicy: "exact" as const,
         data: expected + "\n",
       });
     receipt.stage = "ordered-replay";

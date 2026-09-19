@@ -51,6 +51,7 @@ impl Daemon {
                 env: BTreeMap::new(),
                 initial_size: TerminalSize::default(),
                 declared_inputs: vec![],
+                terminal_replies: None,
             })
             .await
             .unwrap()

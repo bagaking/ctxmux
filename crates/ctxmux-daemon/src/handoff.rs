@@ -30,12 +30,16 @@ use serde::{Deserialize, Serialize};
 
 use ctxmux_protocol::{DaemonInstanceId, PROTOCOL_VERSION, RunId};
 
-use crate::{ResourceLimits, creation::HandoffStopOperation, native_control::HandoffInputState};
+use crate::{
+    ResourceLimits, creation::HandoffStopOperation, native_control::HandoffInputState,
+    terminal_checkpoint::HandoffTerminal,
+};
 
 /// The format emitted by this image. The old public token describes only
 /// what a qualified generation-25 owner can transfer into this image.
 pub const HANDOFF_SCHEMA: &str = "ctxmux.daemon-handoff.v22";
 const ORIGINAL_SCHEMA: &str = "ctxmux.daemon-handoff.v20";
+const CONTRACT_SCHEMA: &str = "ctxmux.handoff-contract.v1";
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -57,7 +61,7 @@ struct Contract {
 impl Contract {
     fn current() -> Self {
         Self {
-            schema: "ctxmux.handoff-contract.v1".into(),
+            schema: CONTRACT_SCHEMA.into(),
             protocol: PROTOCOL_VERSION,
             state_schema: crate::persistence::SCHEMA_VERSION,
             writes: HANDOFF_SCHEMA.into(),
@@ -105,8 +109,21 @@ fn accepts_current(text: &str) -> bool {
     product
         .strip_prefix("ctxmuxd ")
         .is_some_and(|v| !v.is_empty() && !v.contains(char::is_whitespace))
-        && suffix == format!("{PROTOCOL_VERSION}, {})", version_token())
-        && target == Contract::current()
+        && target.schema == CONTRACT_SCHEMA
+        && target.state_schema == crate::persistence::SCHEMA_VERSION
+        && target.protocol > 0
+        && target
+            .accepts
+            .iter()
+            .any(|source| suffix == format!("{}, handoff {})", target.protocol, source.handoff))
+        && target
+            .accepts
+            .iter()
+            .any(|source| source.protocol == target.protocol && source.handoff == target.writes)
+        && target
+            .accepts
+            .iter()
+            .any(|source| source.protocol == PROTOCOL_VERSION && source.handoff == HANDOFF_SCHEMA)
 }
 
 /// Recover the handoff schema from a `ctxmuxd --version` line, if it declares one.
@@ -192,13 +209,13 @@ pub fn verify_exec_target(exe: &Path) -> Result<(), String> {
 // Upgrade budgets belong to the runtime policy. Complete settled receipts cross
 // the same-incarnation boundary; exceeding a budget must abort before extraction.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HandoffManifest {
+pub struct HandoffManifest<T = HandoffTerminal> {
     pub schema: String,
     pub epoch: String,
     pub listener_fd: RawFd,
     pub listener_identity: HandoffSocketIdentity,
     pub state_lock_fd: RawFd,
-    pub runs: Vec<HandoffRun>,
+    pub runs: Vec<HandoffRun<T>>,
     pub stop_operations: Vec<HandoffStopOperation>,
     pub closed_inputs: Vec<HandoffClosedInput>,
     pub resources: ResourceLimits,
@@ -220,12 +237,13 @@ pub struct HandoffClosedInput {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HandoffRun {
+pub struct HandoffRun<T = HandoffTerminal> {
     pub run_id: RunId,
     pub resize_revision: u64,
     pub child_pid: u32,
     pub master_fd: RawFd,
     pub input_state: HandoffInputState,
+    pub terminal: Option<T>,
 }
 
 impl HandoffManifest {
@@ -255,12 +273,14 @@ impl HandoffManifest {
             ResourceLimits::default(),
         )
     }
+}
 
+impl<T> HandoffManifest<T> {
     pub(crate) fn configured(
         epoch: String,
         listener_fd: RawFd,
         state_lock_fd: RawFd,
-        runs: Vec<HandoffRun>,
+        runs: Vec<HandoffRun<T>>,
         stop_operations: Vec<HandoffStopOperation>,
         closed_inputs: Vec<HandoffClosedInput>,
         resources: ResourceLimits,
@@ -306,22 +326,28 @@ impl HandoffManifest {
     }
 
     /// Serialize and validate while all native owners still retain authority.
-    pub(crate) fn write_preflight(&self, file: &mut std::fs::File) -> std::io::Result<()> {
-        use std::io::{Seek, Write};
+    pub(crate) fn write_preflight(&self, file: &mut std::fs::File) -> std::io::Result<()>
+    where
+        T: Serialize,
+    {
+        use std::io::{BufWriter, Seek, Write};
         self.validate(file.as_raw_fd())?;
         file.set_len(0)?;
         file.rewind()?;
         // The byte-limited writer refuses before growing a file that the next
         // image could not read. No retained result is removed to fit the budget.
-        let mut writer = BoundedWriter {
-            inner: file,
-            remaining: self.resources.handoff_bytes,
-        };
-        serde_json::to_writer(&mut writer, self).map_err(std::io::Error::other)?;
-        writer.write_all(b"\n")?;
-        writer.inner.flush()?;
-        writer.inner.rewind()?;
-        Ok(())
+        {
+            // Large terminal grids serialize many small fields. Keep the
+            // bounded writer in front of the buffer so refusal is immediate.
+            let mut writer = BoundedWriter {
+                inner: BufWriter::new(&mut *file),
+                remaining: self.resources.handoff_bytes,
+            };
+            serde_json::to_writer(&mut writer, self).map_err(std::io::Error::other)?;
+            writer.write_all(b"\n")?;
+            writer.flush()?;
+        }
+        file.rewind()
     }
 
     /// Every fd number this manifest expects to survive the exec: the process
@@ -453,31 +479,33 @@ pub(crate) fn read_manifest(fd: OwnedFd, limit: u64) -> std::io::Result<HandoffM
     Ok(manifest)
 }
 
-struct BoundedWriter<'a> {
-    inner: &'a mut std::fs::File,
+struct BoundedWriter<W> {
+    inner: W,
     remaining: u64,
 }
-impl std::io::Write for BoundedWriter<'_> {
+
+impl<W: std::io::Write> std::io::Write for BoundedWriter<W> {
     fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
         if data.len() as u64 > self.remaining {
             return Err(std::io::Error::other(
                 "handoff exceeds handoff_bytes; upgrade remains reversible",
             ));
         }
-        let written = std::io::Write::write(self.inner, data)?;
+        let written = std::io::Write::write(&mut self.inner, data)?;
         self.remaining -= written as u64;
         Ok(written)
     }
     fn flush(&mut self) -> std::io::Result<()> {
-        std::io::Write::flush(self.inner)
+        std::io::Write::flush(&mut self.inner)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use crate::native_control::HandoffTerminalReplies;
     use ctxmux_protocol::{
         AppliedInputRange, ErrorCode, InputOperationKey, ProtocolError, StopDisposition,
-        StopOperationKey,
+        StopOperationKey, TerminalReplyOutcome, TerminalReplyReceipt,
     };
 
     use crate::{
@@ -509,6 +537,7 @@ mod tests {
             vec![
                 HandoffRun {
                     resize_revision: 0,
+                    terminal: None,
                     run_id: RunId::new(),
                     child_pid: 4321,
                     master_fd: 7,
@@ -516,6 +545,7 @@ mod tests {
                 },
                 HandoffRun {
                     resize_revision: 0,
+                    terminal: None,
                     run_id: RunId::new(),
                     child_pid: 8765,
                     master_fd: 9,
@@ -564,6 +594,7 @@ mod tests {
             101,
             vec![HandoffRun {
                 resize_revision: 0,
+                terminal: None,
                 run_id: RunId::new(),
                 child_pid: 4321,
                 master_fd: 102,
@@ -587,15 +618,18 @@ mod tests {
             101,
             vec![HandoffRun {
                 resize_revision: 0,
+                terminal: None,
                 run_id: RunId::new(),
                 child_pid: 4321,
                 master_fd: 102,
                 input_state: HandoffInputState {
+                    terminal_replies: HandoffTerminalReplies::default(),
                     applied_input_bytes: 3,
                     input_failure: None,
                     operations: vec![HandoffInputOperation::Completed {
                         key: InputOperationKey::new("compact-bytes").unwrap(),
                         expected_byte: 0,
+                        cursor_policy: ctxmux_protocol::InputCursorPolicy::Exact,
                         data: vec![0, 255, 1],
                         range: AppliedInputRange {
                             start_byte: 0,
@@ -648,10 +682,12 @@ mod tests {
             101,
             vec![HandoffRun {
                 resize_revision: 0,
+                terminal: None,
                 run_id: RunId::new(),
                 child_pid: 4321,
                 master_fd: 102,
                 input_state: HandoffInputState {
+                    terminal_replies: HandoffTerminalReplies::default(),
                     applied_input_bytes: 0,
                     input_failure: Some(ProtocolError::new(
                         ErrorCode::Io,
@@ -728,21 +764,53 @@ mod tests {
             101,
             vec![HandoffRun {
                 resize_revision: 0,
+                terminal: Some(
+                    serde_json::from_str(
+                        r#"{"resize_revision":2,"parser":{"screen":{},"lexical":null}}"#,
+                    )
+                    .unwrap(),
+                ),
                 run_id: RunId::new(),
                 child_pid: 4321,
                 master_fd: 102,
                 input_state: HandoffInputState {
-                    applied_input_bytes: 3,
+                    applied_input_bytes: 10,
                     input_failure: None,
                     operations: vec![HandoffInputOperation::Completed {
                         key: InputOperationKey::new("shape-lock").unwrap(),
                         expected_byte: 0,
+                        cursor_policy: ctxmux_protocol::InputCursorPolicy::Exact,
                         data: vec![0, 255, 1],
                         range: AppliedInputRange {
                             start_byte: 0,
                             end_byte: 3,
                         },
                     }],
+                    terminal_replies: HandoffTerminalReplies {
+                        covers_after_output_byte: 4,
+                        through_output_byte: 14,
+                        receipts: vec![
+                            TerminalReplyReceipt {
+                                query_end_byte: 8,
+                                outcome: TerminalReplyOutcome::Applied {
+                                    applied_range: AppliedInputRange {
+                                        start_byte: 3,
+                                        end_byte: 10,
+                                    },
+                                },
+                            },
+                            TerminalReplyReceipt {
+                                query_end_byte: 11,
+                                outcome: TerminalReplyOutcome::Unknown {
+                                    confirmed_input_bytes: Some(2),
+                                },
+                            },
+                            TerminalReplyReceipt {
+                                query_end_byte: 14,
+                                outcome: TerminalReplyOutcome::NotApplied {},
+                            },
+                        ],
+                    },
                 },
             }],
             vec![HandoffStopOperation {
@@ -802,6 +870,11 @@ mod tests {
             ".runs[].resize_revision:number",
             ".runs[].child_pid:number",
             ".runs[].master_fd:number",
+            ".runs[].terminal:object",
+            ".runs[].terminal.resize_revision:number",
+            ".runs[].terminal.parser:object",
+            ".runs[].terminal.parser.screen:object",
+            ".runs[].terminal.parser.lexical:null",
             ".runs[].input_state:object",
             ".runs[].input_state.applied_input_bytes:number",
             ".runs[].input_state.input_failure:null",
@@ -809,10 +882,22 @@ mod tests {
             ".runs[].input_state.operations[].outcome:string",
             ".runs[].input_state.operations[].key:string",
             ".runs[].input_state.operations[].expected_byte:number",
+            ".runs[].input_state.operations[].cursor_policy:string",
             ".runs[].input_state.operations[].data:string",
             ".runs[].input_state.operations[].range:object",
             ".runs[].input_state.operations[].range.start_byte:number",
             ".runs[].input_state.operations[].range.end_byte:number",
+            ".runs[].input_state.terminal_replies:object",
+            ".runs[].input_state.terminal_replies.covers_after_output_byte:number",
+            ".runs[].input_state.terminal_replies.through_output_byte:number",
+            ".runs[].input_state.terminal_replies.receipts:array",
+            ".runs[].input_state.terminal_replies.receipts[].query_end_byte:number",
+            ".runs[].input_state.terminal_replies.receipts[].outcome:object",
+            ".runs[].input_state.terminal_replies.receipts[].outcome.state:string",
+            ".runs[].input_state.terminal_replies.receipts[].outcome.applied_range:object",
+            ".runs[].input_state.terminal_replies.receipts[].outcome.applied_range.start_byte:number",
+            ".runs[].input_state.terminal_replies.receipts[].outcome.applied_range.end_byte:number",
+            ".runs[].input_state.terminal_replies.receipts[].outcome.confirmed_input_bytes:number",
             ".stop_operations:array",
             ".stop_operations[].run_id:string",
             ".stop_operations[].operation_key:string",
@@ -878,6 +963,35 @@ mod tests {
     }
 
     #[test]
+    fn target_can_add_readers_without_qualifying_the_reverse_direction() {
+        let mut target = Contract::current();
+        target.protocol += 1;
+        target.writes = "ctxmux.daemon-handoff.v23".into();
+        target.accepts.reverse();
+        target.accepts.push(Source {
+            protocol: target.protocol,
+            handoff: target.writes.clone(),
+        });
+        let declare = |target: &Contract| {
+            format!(
+                "ctxmuxd 0.2.0 (protocol {}, {})\n{}",
+                target.protocol,
+                version_token(),
+                serde_json::to_string(target).unwrap()
+            )
+        };
+        assert!(accepts_current(&declare(&target)));
+        assert!(
+            !Contract::current()
+                .accepts
+                .iter()
+                .any(|s| s.protocol == target.protocol)
+        );
+        target.accepts.retain(|s| s.protocol != PROTOCOL_VERSION);
+        assert!(!accepts_current(&declare(&target)));
+    }
+
+    #[test]
     fn an_unverifiable_exec_target_is_refused() {
         // /bin/echo answers --version with something that names no schema. The
         // probe must refuse it: an image that cannot say what it accepts cannot
@@ -899,6 +1013,7 @@ mod tests {
             4,
             vec![HandoffRun {
                 resize_revision: 0,
+                terminal: None,
                 run_id: RunId::new(),
                 child_pid: 4321,
                 master_fd: 7,
@@ -917,7 +1032,7 @@ mod tests {
     fn rejects_previous_shape_even_when_the_current_fields_are_present() {
         let mut manifest =
             HandoffManifest::new(DaemonInstanceId::new().to_string(), 100, 101, Vec::new());
-        manifest.schema = "ctxmux.daemon-handoff.v6".to_owned();
+        manifest.schema = "ctxmux.daemon-handoff.v10".to_owned();
         let error = read_fixture(&manifest).unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
         assert!(
@@ -937,10 +1052,12 @@ mod tests {
             .into_iter()
             .map(|(run_id, child_pid, master_fd)| HandoffRun {
                 resize_revision: 0,
+                terminal: None,
                 run_id,
                 child_pid,
                 master_fd,
                 input_state: HandoffInputState {
+                    terminal_replies: HandoffTerminalReplies::default(),
                     applied_input_bytes: 0,
                     input_failure: Some(ProtocolError::new(ErrorCode::Io, diagnostic.clone())),
                     operations: Vec::new(),
@@ -1041,6 +1158,7 @@ mod tests {
             vec![
                 HandoffRun {
                     resize_revision: 0,
+                    terminal: None,
                     run_id,
                     child_pid: 1,
                     master_fd: 102,
@@ -1048,6 +1166,7 @@ mod tests {
                 },
                 HandoffRun {
                     resize_revision: 0,
+                    terminal: None,
                     run_id,
                     child_pid: 2,
                     master_fd: 103,
@@ -1067,16 +1186,19 @@ mod tests {
             101,
             vec![HandoffRun {
                 resize_revision: 0,
+                terminal: None,
                 run_id: RunId::new(),
                 child_pid: 1,
                 master_fd: 102,
                 input_state: HandoffInputState {
+                    terminal_replies: HandoffTerminalReplies::default(),
                     applied_input_bytes: 2,
                     input_failure: None,
                     operations: vec![
                         HandoffInputOperation::Completed {
                             key: key.clone(),
                             expected_byte: 0,
+                            cursor_policy: ctxmux_protocol::InputCursorPolicy::Exact,
                             data: b"A".to_vec(),
                             range: AppliedInputRange {
                                 start_byte: 0,
@@ -1086,6 +1208,7 @@ mod tests {
                         HandoffInputOperation::Completed {
                             key,
                             expected_byte: 1,
+                            cursor_policy: ctxmux_protocol::InputCursorPolicy::Exact,
                             data: b"B".to_vec(),
                             range: AppliedInputRange {
                                 start_byte: 1,
@@ -1110,15 +1233,18 @@ mod tests {
             101,
             vec![HandoffRun {
                 resize_revision: 0,
+                terminal: None,
                 run_id: RunId::new(),
                 child_pid: 1,
                 master_fd: 102,
                 input_state: HandoffInputState {
+                    terminal_replies: HandoffTerminalReplies::default(),
                     applied_input_bytes: 0,
                     input_failure: None,
                     operations: vec![HandoffInputOperation::Completed {
                         key: InputOperationKey::new("future-range").unwrap(),
                         expected_byte: 0,
+                        cursor_policy: ctxmux_protocol::InputCursorPolicy::Exact,
                         data: b"A".to_vec(),
                         range: AppliedInputRange {
                             start_byte: 0,
@@ -1144,6 +1270,7 @@ mod tests {
             operations.push(HandoffInputOperation::Completed {
                 key: InputOperationKey::new(format!("{prefix}-{index}")).unwrap(),
                 expected_byte: cursor,
+                cursor_policy: ctxmux_protocol::InputCursorPolicy::Exact,
                 data: vec![b'x'; len],
                 range: AppliedInputRange {
                     start_byte: cursor,
@@ -1154,10 +1281,12 @@ mod tests {
         }
         HandoffRun {
             resize_revision: 0,
+            terminal: None,
             run_id: RunId::new(),
             child_pid: 1,
             master_fd,
             input_state: HandoffInputState {
+                terminal_replies: HandoffTerminalReplies::default(),
                 applied_input_bytes: cursor,
                 input_failure: None,
                 operations,

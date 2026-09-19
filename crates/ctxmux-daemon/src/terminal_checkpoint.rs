@@ -74,6 +74,82 @@ impl StoredCheckpoint {
             revision,
         ))
     }
+    pub(crate) fn valid_for(&self, id: RunId, first_byte: u64, latest_byte: u64) -> bool {
+        let cp = &self.checkpoint;
+        cp.run_id == id
+            && cp.size.rows > 0
+            && cp.size.cols > 0
+            && cp.restore_size.rows > 0
+            && cp.restore_size.cols > 0
+            && cp.resize_after_restore_bytes <= cp.restore_bytes
+            && cp.restore_bytes == self.restore.len() as u64
+            && self.restore.len() <= MAX_RESTORE_BYTES
+            && (first_byte..=latest_byte).contains(&cp.through_byte)
+            && self.resizes.len() <= MAX_RESIZE_TAIL
+    }
+}
+
+/// Private live cut. Its byte cursor is the paired input owner's reply
+/// watermark, which is checked against the raw log at capture and adoption.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct HandoffTerminal<P = Box<serde_json::value::RawValue>> {
+    pub(crate) resize_revision: u64,
+    parser: P,
+}
+
+impl PartialEq for HandoffTerminal {
+    fn eq(&self, other: &Self) -> bool {
+        self.resize_revision == other.resize_revision && self.parser.get() == other.parser.get()
+    }
+}
+impl Eq for HandoffTerminal {}
+
+/// Serialize only while the Native owner is between reads. Each model is
+/// borrowed under its output lock and written straight into the handoff file.
+pub(crate) struct ReplyTerminalCut<'a> {
+    pub(crate) run: &'a crate::Run,
+    pub(crate) reply_through: u64,
+}
+
+impl Serialize for ReplyTerminalCut<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::Error as _;
+        let output = self.run.try_owner(&self.run.output).ok_or_else(|| {
+            S::Error::custom(format_args!(
+                "Run {} terminal output is busy at handoff",
+                self.run.id
+            ))
+        })?;
+        if self.reply_through != output.latest_output_bytes {
+            return Err(S::Error::custom(format_args!(
+                "Run {} terminal reply watermark differs from raw output",
+                self.run.id
+            )));
+        }
+        let terminal = output.terminal.as_ref().ok_or_else(|| {
+            S::Error::custom(format_args!(
+                "Run {} has no exact reply parser at handoff",
+                self.run.id
+            ))
+        })?;
+        let size = self
+            .run
+            .native_control()
+            .ok()
+            .and_then(crate::native_control::NativeControlOwner::handoff_pty_size);
+        if size != Some(terminal.size()) {
+            return Err(S::Error::custom(format_args!(
+                "Run {} terminal geometry differs from its live PTY at handoff",
+                self.run.id,
+            )));
+        }
+        derive_terminal(|| terminal.serialize_handoff(serializer)).ok_or_else(|| {
+            S::Error::custom(format_args!(
+                "Run {} terminal handoff encoding failed",
+                self.run.id
+            ))
+        })?
+    }
 }
 
 pub(crate) struct TerminalModel {
@@ -101,9 +177,63 @@ impl TerminalModel {
         model
     }
 
+    fn serialize_handoff<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::Error as _;
+        let parser = self
+            .parser
+            .native_checkpoint()
+            .ok_or_else(|| S::Error::custom("terminal has invalid native geometry at handoff"))?;
+        HandoffTerminal {
+            resize_revision: self.resize_revision,
+            parser,
+        }
+        .serialize(serializer)
+    }
+
+    pub(crate) fn resume(
+        handoff: &HandoffTerminal,
+        size: TerminalSize,
+        checkpoint: Option<StoredCheckpoint>,
+    ) -> Option<Self> {
+        let parser = vt100::Parser::from_native_checkpoint(
+            serde_json::from_str(handoff.parser.get()).ok()?,
+        )?;
+        if parser.screen().size() != (size.rows, size.cols) {
+            return None;
+        }
+        Some(Self {
+            parser,
+            checkpoint: checkpoint.filter(|saved| {
+                saved.resizes.last().map_or(
+                    (saved.checkpoint.resize_revision, saved.checkpoint.size),
+                    |resize| (resize.resize_revision, resize.size),
+                ) == (handoff.resize_revision, size)
+            }),
+            read_seed: None,
+            resize_revision: handoff.resize_revision,
+            geometry_valid: true,
+            #[cfg(test)]
+            fail_next_process: false,
+        })
+    }
+
     pub(crate) fn process(&mut self, data: &[u8]) {
         self.parser.process(data);
         #[cfg(test)]
+        self.check_process_failure();
+    }
+
+    pub(crate) fn process_live_queries(&mut self, data: &[u8]) -> Vec<(usize, vt100::DeviceQuery)> {
+        let mut queries = Vec::new();
+        self.parser
+            .process_with_device_queries(data, |end, query| queries.push((end, query)));
+        #[cfg(test)]
+        self.check_process_failure();
+        queries
+    }
+
+    #[cfg(test)]
+    fn check_process_failure(&mut self) {
         assert!(
             !std::mem::take(&mut self.fail_next_process),
             "owner-local terminal derivation failure after raw admission"
@@ -568,5 +698,121 @@ mod tests {
                 assert_eq!(reference.screen().cell(0, 0), target.screen().cell(0, 0));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod terminal_reply_tests {
+    use super::*;
+    use vt100::DeviceQuery;
+
+    #[test]
+    fn private_saved_rows_and_funded_tail_complete_the_original_cursor_query() {
+        let id = RunId::new();
+        let prefix = b"\x1b7a\r\nb\r\nc\r\nd";
+        let before_resize = b"\x1b";
+        let after_resize = b"8\x1b[c\x1b[6";
+        let byte_budget = prefix.len() + before_resize.len() + after_resize.len();
+        let budget =
+            crate::retention::RetentionBudget::with_limits(byte_budget as u64, byte_budget);
+        let mut output = crate::OutputLog::new_native(
+            id,
+            Some(TerminalSize { rows: 2, cols: 7 }),
+            budget.clone(),
+        );
+        output.push(prefix.to_vec());
+        let terminal = output.terminal.as_mut().unwrap();
+        assert!(terminal.cut(id, prefix.len() as u64));
+        let saved_rows = terminal.parser.saved_cursor_rows().unwrap();
+
+        output.push(before_resize.to_vec());
+        let resize = output.resize_terminal(TerminalSize { rows: 4, cols: 7 });
+        assert_eq!(
+            resize.through_byte,
+            (prefix.len() + before_resize.len()) as u64
+        );
+        output.push(after_resize.to_vec());
+        assert_eq!(budget.retained_total(), byte_budget as u64);
+        let replay = output.replay(prefix.len() as u64);
+        assert_eq!(
+            ctxmux_client::replay_bytes(&replay.chunks),
+            [before_resize.as_slice(), after_resize.as_slice()].concat()
+        );
+        let terminal = output.terminal.as_mut().unwrap();
+        let saved = terminal.stored().unwrap();
+        let cut = &saved.checkpoint;
+        assert_eq!(cut.through_byte, prefix.len() as u64);
+        let split = usize::try_from(cut.resize_after_restore_bytes).unwrap();
+        let mut recovered = vt100::Parser::from_basic_restore(
+            (cut.restore_size.rows, cut.restore_size.cols),
+            (cut.size.rows, cut.size.cols),
+            HISTORY_ROWS,
+            cut.restore_scrollback_rows
+                .map(|rows| usize::try_from(rows).unwrap()),
+            &saved.restore[..split],
+            &saved.restore[split..],
+        )
+        .unwrap();
+        assert!(recovered.restore_saved_cursor_rows(saved_rows));
+        assert_eq!(
+            visit_terminal_replay_tail(cut, &saved.resizes, &replay, |part| match part {
+                TerminalReplayPart::Bytes(bytes) => recovered.process(bytes),
+                TerminalReplayPart::Resize(resize) => {
+                    recovered.set_size(resize.size.rows, resize.size.cols);
+                }
+            }),
+            Some(resize.resize_revision)
+        );
+        assert!(!recovered.is_ground());
+        let mut recovered_queries = Vec::new();
+        recovered
+            .process_with_device_queries(b"n", |end, query| recovered_queries.push((end, query)));
+        let expected = [(1, DeviceQuery::CursorPosition { row: 0, col: 0 })];
+        assert_eq!(terminal.process_live_queries(b"n"), expected);
+        assert_eq!(recovered_queries, expected);
+
+        output.push(vec![b'x'; byte_budget]);
+        let evicted = output.replay(cut.through_byte);
+        assert!(evicted.first_available_byte > cut.through_byte);
+        assert!(
+            visit_terminal_replay_tail(cut, &saved.resizes, &evicted, |_| unreachable!()).is_none()
+        );
+    }
+
+    #[test]
+    fn dispatch_fences_split_queries_and_measures_the_actual_cursor() {
+        let mut terminal = TerminalModel::new(RunId::new(), TerminalSize { rows: 24, cols: 80 });
+        assert!(terminal.process_live_queries(b"\x1b[3;7H\x1b[6").is_empty());
+        assert_eq!(
+            terminal.process_live_queries(b"\rn\x1b[c\x1b[0c"),
+            vec![
+                (2, DeviceQuery::CursorPosition { row: 2, col: 0 }),
+                (5, DeviceQuery::PrimaryAttributes),
+                (9, DeviceQuery::PrimaryAttributes),
+            ]
+        );
+    }
+
+    #[test]
+    fn cancelled_private_and_string_payloads_have_no_reply_authority() {
+        let mut terminal = TerminalModel::new(RunId::new(), TerminalSize { rows: 24, cols: 80 });
+        terminal.process(b"\x1b[c"); // Parser replay has no reply side effect.
+        let input = b"\x1b[?6n\x1b[>1c\x1b[6;0n\x1b[6\x18n\x1b]0;\xc2\x9b6n\x07";
+        assert!(terminal.process_live_queries(input).is_empty());
+    }
+
+    #[test]
+    fn secondary_attributes_dispatch_only_for_the_complete_zero_query() {
+        let mut terminal = TerminalModel::new(RunId::new(), TerminalSize { rows: 24, cols: 80 });
+        assert!(terminal.process_live_queries(b"\x1b[>").is_empty());
+        assert_eq!(
+            terminal.process_live_queries(b"c\x1b[>0c"),
+            vec![
+                (1, DeviceQuery::SecondaryAttributes),
+                (6, DeviceQuery::SecondaryAttributes),
+            ]
+        );
+        let unrelated = b"\x1b[>1c\x1b[>0;0c\x1b[>0$c\x1b[>0\x18c";
+        assert!(terminal.process_live_queries(unrelated).is_empty());
     }
 }

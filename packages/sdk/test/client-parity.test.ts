@@ -125,6 +125,7 @@ test(
       "native.start": 1,
       "native.list_live": 1,
       "native.terminal_read_position": 1,
+      "native.terminal_replies": 1,
       ...(process.platform === "darwin"
         ? { "native.foreground_observation": 1 }
         : {}),
@@ -229,6 +230,7 @@ test(
       operationKey: inputOperationKey("sdk-recoverable-input"),
       runId,
       expectedByte: 6,
+      cursorPolicy: "exact" as const,
       data: "sdk\n",
     } as const;
     const applied = await firstClient.recoverableInput(recoverableOperation);

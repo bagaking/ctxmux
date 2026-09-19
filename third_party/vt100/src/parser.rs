@@ -1,8 +1,26 @@
+/// A query recognized by the actual terminal parser, before any later byte
+/// can change the screen. Cursor coordinates are zero-based.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeviceQuery {
+    DeviceStatus,
+    CursorPosition { row: u16, col: u16 },
+    PrimaryAttributes,
+    SecondaryAttributes,
+}
+
 /// A parser for terminal output which produces an in-memory representation of
 /// the terminal contents.
 pub struct Parser {
     parser: vte::Parser,
     screen: crate::screen::Screen,
+}
+
+/// Exact screen and unfinished lexical state at a Native owner cut.
+#[cfg(feature = "native-checkpoint")]
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct NativeParserCheckpoint<S = crate::Screen, L = vte::ParserCheckpoint> {
+    screen: S,
+    lexical: L,
 }
 
 /// A basic VT restore seed, written to a fresh terminal at this source grid.
@@ -50,7 +68,61 @@ impl BasicRestoreGeometryCheckpoint {
     }
 }
 
+/// Native saved-row coordinates at the same cut as a Basic VT seed. The
+/// normal coordinate counts from the start of retained history. The
+/// alternate coordinate counts from its first row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SavedCursorRows {
+    pub normal_row: usize,
+    pub alternate_row: usize,
+    pub normal_history_rows: usize,
+}
+
 impl Parser {
+    /// Borrow the original screen and capture its bounded lexical state.
+    #[cfg(feature = "native-checkpoint")]
+    #[must_use]
+    pub fn native_checkpoint(&self) -> Option<impl serde::Serialize + '_> {
+        self.screen.valid_native_geometry().then(|| NativeParserCheckpoint {
+            screen: &self.screen,
+            lexical: self.parser.checkpoint(),
+        })
+    }
+
+    /// Resume the original parser without dispatching any historical bytes.
+    #[cfg(feature = "native-checkpoint")]
+    #[must_use]
+    pub fn from_native_checkpoint(checkpoint: NativeParserCheckpoint) -> Option<Self> {
+        let mut parser = Self::from_native_screen_checkpoint(checkpoint.screen)?;
+        parser.parser = vte::Parser::from_checkpoint(checkpoint.lexical)?;
+        Some(parser)
+    }
+
+    /// Borrow the original screen state for the private Native checkpoint at
+    /// a complete parse boundary. Replay any partial sequence from original
+    /// output after this cut.
+    #[cfg(feature = "native-checkpoint")]
+    #[must_use]
+    pub fn native_screen_checkpoint(&self) -> Option<&crate::Screen> {
+        self.is_ground().then_some(&self.screen)
+    }
+
+    /// Start lexical dispatch at the ground boundary of a matching private
+    /// Native checkpoint. Reject invalid screen geometry before dispatch can
+    /// use it. The owner separately verifies the source and replay fence.
+    #[cfg(feature = "native-checkpoint")]
+    #[must_use]
+    pub fn from_native_screen_checkpoint(mut screen: crate::Screen) -> Option<Self> {
+        if !screen.valid_native_geometry() {
+            return None;
+        }
+        screen.device_query = None;
+        Some(Self {
+            parser: vte::Parser::new(),
+            screen,
+        })
+    }
+
     /// Decode the two phases of an existing Basic VT restore seed. The
     /// temporary history policy applies only while decoding the prefix.
     #[must_use]
@@ -123,6 +195,19 @@ impl Parser {
         })
     }
 
+    /// Capture latent saved rows for the Native owner at a complete seed
+    /// boundary. A presentation seed can only address visible rows.
+    #[must_use]
+    pub fn saved_cursor_rows(&self) -> Option<SavedCursorRows> {
+        self.is_ground().then(|| self.screen.saved_cursor_rows())
+    }
+
+    /// Restore saved rows on the original seed geometry before replaying its
+    /// source tail. A foreign or truncated history cannot use these addresses.
+    pub fn restore_saved_cursor_rows(&mut self, rows: SavedCursorRows) -> bool {
+        self.is_ground() && self.screen.restore_saved_cursor_rows(rows)
+    }
+
     /// Creates a new terminal parser of the given size and with the given
     /// amount of scrollback.
     #[must_use]
@@ -138,6 +223,22 @@ impl Parser {
     pub fn process(&mut self, bytes: &[u8]) {
         for byte in bytes {
             self.parser.advance(&mut self.screen, *byte);
+        }
+    }
+
+    /// Advance the live parser and report each supported query's exclusive
+    /// end within this input. The caller owns all reply side effects.
+    pub fn process_with_device_queries(
+        &mut self,
+        bytes: &[u8],
+        mut visit: impl FnMut(usize, DeviceQuery),
+    ) {
+        self.screen.device_query = None;
+        for (offset, byte) in bytes.iter().copied().enumerate() {
+            self.parser.advance(&mut self.screen, byte);
+            if let Some(query) = self.screen.device_query.take() {
+                visit(offset + 1, query);
+            }
         }
     }
 
@@ -229,5 +330,25 @@ impl std::io::Write for Parser {
 
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Parser;
+
+    #[test]
+    fn title_survives_the_physical_replay_seam_without_replaying_the_osc() {
+        let mut parser = Parser::default();
+        let mut carry = Some(Vec::new());
+        parser.process_tracking_carry(b"\x1b]2;visible\x1b", &mut carry);
+        assert_eq!(parser.screen().title(), "visible");
+        assert_eq!(carry.as_deref(), Some(b"\x1b".as_slice()));
+        assert!(parser.basic_checkpoint().is_none());
+
+        parser.process_tracking_carry(b"\\\x1b]2;discard\x18", &mut carry);
+        assert_eq!(parser.screen().title(), "visible");
+        assert_eq!(carry.as_deref(), Some(b"".as_slice()));
+        assert!(parser.basic_checkpoint().is_some());
     }
 }

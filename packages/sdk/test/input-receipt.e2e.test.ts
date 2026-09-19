@@ -117,6 +117,7 @@ with open(sys.argv[1], "wb", buffering=0) as witness:
         runId: run.id,
         operationKey: inputOperationKey(),
         expectedByte: 1,
+        cursorPolicy: "exact",
         data: "U",
       };
       assert.deepEqual(await client.observeInputReceipt(input), {

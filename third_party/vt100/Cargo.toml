@@ -47,6 +47,14 @@ version = "0.1.10"
 version = "=1.15.2"
 features = ["union"]
 
+[dependencies.serde]
+version = "1.0.152"
+features = ["derive"]
+optional = true
+
+[features]
+native-checkpoint = ["dep:serde", "vte/serde"]
+
 [dependencies.vte]
 version = "0.11.0"
 

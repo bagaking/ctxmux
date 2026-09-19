@@ -54,6 +54,7 @@ fn python_spec(script: &str) -> RunSpec {
         env: BTreeMap::new(),
         initial_size: TerminalSize { rows: 24, cols: 80 },
         declared_inputs: Vec::new(),
+        terminal_replies: None,
     }
 }
 
@@ -82,7 +83,7 @@ async fn wait_ready(client: &Client, id: RunId) {
         let mut bytes = ctxmux_client::replay_bytes(&snapshot.replay.chunks);
         while bytes.len() < b"WAIT".len() {
             match view.next_event().await.unwrap().unwrap() {
-                ctxmux_protocol::RunEvent::Output { chunk } => {
+                ctxmux_protocol::RunEvent::Output { chunk, .. } => {
                     bytes.extend_from_slice(&chunk.data);
                 }
                 ctxmux_protocol::RunEvent::ServiceChanged { .. }

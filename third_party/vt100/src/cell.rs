@@ -13,6 +13,56 @@ pub struct Cell {
     attrs: crate::attrs::Attrs,
 }
 
+#[cfg(feature = "native-checkpoint")]
+mod checkpoint {
+    use std::{
+        borrow::Cow,
+        fmt::{self, Write as _},
+    };
+
+    use serde::{de::Error as _, Deserialize, Deserializer, Serialize, Serializer};
+
+    struct Glyph<'a>(&'a [char]);
+
+    impl fmt::Display for Glyph<'_> {
+        fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+            for codepoint in self.0 {
+                out.write_char(*codepoint)?;
+            }
+            Ok(())
+        }
+    }
+
+    impl Serialize for Glyph<'_> {
+        fn serialize<S: Serializer>(&self, out: S) -> Result<S::Ok, S::Error> {
+            out.collect_str(self)
+        }
+    }
+
+    // A cell has one private shape: its original glyph and packed attribute
+    // word, including the wide-cell flags. There is no separate style table.
+    impl Serialize for super::Cell {
+        fn serialize<S: Serializer>(&self, out: S) -> Result<S::Ok, S::Error> {
+            (Glyph(&self.contents), self.attrs.checkpoint_word()).serialize(out)
+        }
+    }
+
+    impl<'de> Deserialize<'de> for super::Cell {
+        fn deserialize<D: Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
+            #[derive(Deserialize)]
+            struct EncodedCell<'a>(#[serde(borrow)] Cow<'a, str>, u64);
+
+            let EncodedCell(glyph, word) = EncodedCell::deserialize(input)?;
+            let attrs = crate::attrs::Attrs::from_checkpoint_word(word)
+                .ok_or_else(|| D::Error::custom("invalid native cell attributes"))?;
+            Ok(Self {
+                contents: glyph.chars().collect(),
+                attrs,
+            })
+        }
+    }
+}
+
 impl PartialEq<Self> for Cell {
     fn eq(&self, other: &Self) -> bool {
         self.attrs.cell_flags() == other.attrs.cell_flags()

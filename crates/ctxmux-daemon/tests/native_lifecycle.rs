@@ -472,6 +472,7 @@ fn interactive_shell() -> RunSpec {
         env: BTreeMap::default(),
         initial_size: TerminalSize::default(),
         declared_inputs: Vec::new(),
+        terminal_replies: None,
     }
 }
 
@@ -496,6 +497,7 @@ fn chatty_shell() -> RunSpec {
         env: BTreeMap::default(),
         initial_size: TerminalSize::default(),
         declared_inputs: Vec::new(),
+        terminal_replies: None,
     }
 }
 
@@ -520,6 +522,7 @@ fn raw_capture_shell(expected_bytes: usize) -> RunSpec {
         env: BTreeMap::default(),
         initial_size: TerminalSize::default(),
         declared_inputs: Vec::new(),
+        terminal_replies: None,
     }
 }
 
@@ -534,6 +537,7 @@ fn non_reading_shell() -> RunSpec {
         env: BTreeMap::default(),
         initial_size: TerminalSize::default(),
         declared_inputs: Vec::new(),
+        terminal_replies: None,
     }
 }
 
@@ -550,6 +554,7 @@ fn report_nofile_shell() -> RunSpec {
         env: BTreeMap::default(),
         initial_size: TerminalSize::default(),
         declared_inputs: Vec::new(),
+        terminal_replies: None,
     }
 }
 
@@ -586,6 +591,7 @@ fn externally_released_reader_shell(
         ]),
         initial_size: TerminalSize::default(),
         declared_inputs: Vec::new(),
+        terminal_replies: None,
     }
 }
 
@@ -621,6 +627,7 @@ fn marker_shell(marker: &Path) -> RunSpec {
         )]),
         initial_size: TerminalSize::default(),
         declared_inputs: Vec::new(),
+        terminal_replies: None,
     }
 }
 
@@ -645,6 +652,7 @@ fn recoverable_stop_marker_shell(marker: &Path, exit_on_term: bool) -> RunSpec {
         )]),
         initial_size: TerminalSize::default(),
         declared_inputs: Vec::new(),
+        terminal_replies: None,
     }
 }
 
@@ -836,6 +844,115 @@ fn assert_native_service_progress(service: &ctxmux_protocol::NativeServiceSnapsh
     );
 }
 
+#[tokio::test]
+async fn native_terminal_reply_identity_fences_live_queries_and_preserves_manual_input() {
+    use ctxmux_protocol::{TerminalReplyOutcome, TerminalReplyProfile};
+
+    let daemon = TestDaemon::start().await;
+    let queries = b"\x1b[c\x1b[>0c";
+    let manual = b"\x1b[>0;276;0c!";
+    for (profile, reply_bytes, ends) in [
+        (
+            TerminalReplyProfile::NativeDsrDa,
+            b"\x1b[?1;2c".as_slice(),
+            [3].as_slice(),
+        ),
+        (
+            TerminalReplyProfile::XtermSixelIdentity,
+            b"\x1b[?62;4;9;22c\x1b[>0;276;0c".as_slice(),
+            [3, 8].as_slice(),
+        ),
+    ] {
+        let transcript = daemon.directory.path().join("terminal-reply-input");
+        let run = daemon
+            .client
+            .start(RunSpec {
+                program: "/usr/bin/python3".into(),
+                args: vec![
+                    "-c".into(),
+                    r"
+import os, pathlib, sys, tty
+tty.setraw(0)
+os.write(1, sys.argv[2].encode())
+received = bytearray()
+while character := os.read(0, 1):
+    received.extend(character)
+    if character == b'!':
+        break
+pathlib.Path(sys.argv[1]).write_bytes(received)
+os.write(1, b'DONE')
+"
+                    .into(),
+                    transcript.to_string_lossy().into_owned(),
+                    std::str::from_utf8(queries).unwrap().into(),
+                ],
+                cwd: None,
+                env: BTreeMap::new(),
+                initial_size: TerminalSize { rows: 24, cols: 80 },
+                declared_inputs: Vec::new(),
+                terminal_replies: Some(profile),
+            })
+            .await
+            .expect("start the original PTY");
+        let settled = timeout(scaled(Duration::from_secs(5)), async {
+            loop {
+                let (_, observation) = daemon
+                    .client
+                    .observe_terminal_replies(run.id, 0)
+                    .await
+                    .unwrap();
+                if observation.through_output_byte == queries.len() as u64
+                    && observation
+                        .replies
+                        .iter()
+                        .all(|reply| matches!(reply.outcome, TerminalReplyOutcome::Applied { .. }))
+                {
+                    break observation;
+                }
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("all queries settle without a view");
+        assert_eq!(settled.process_id, run.pid.unwrap());
+        assert_eq!(settled.applied_input_bytes, reply_bytes.len() as u64);
+        assert_eq!(
+            settled
+                .replies
+                .iter()
+                .map(|reply| reply.query_end_byte)
+                .collect::<Vec<_>>(),
+            ends
+        );
+        assert_eq!(daemon.client.status(run.id).await.unwrap().attachments, 0);
+        let (mut view, snapshot) = daemon.client.attach(run.id, 0).await.unwrap();
+        let (_second_view, second) = daemon.client.attach(run.id, 0).await.unwrap();
+        assert_eq!(snapshot.run.pid, run.pid);
+        assert_eq!(second.run.pid, run.pid);
+        let mut observed = replay_bytes(&snapshot.replay.chunks);
+        assert_eq!(observed, queries);
+        assert_eq!(replay_bytes(&second.replay.chunks), queries);
+        let mut cursor = snapshot.replay.latest_output_bytes;
+        daemon.client.input(run.id, manual.to_vec()).await.unwrap();
+        wait_for_output(&mut view, &mut observed, &mut cursor, b"DONE").await;
+        assert_eq!(observed, [queries.as_slice(), b"DONE"].concat());
+        assert_eq!(
+            std::fs::read(&transcript).unwrap(),
+            [reply_bytes, manual.as_slice()].concat()
+        );
+        let (_, after) = daemon
+            .client
+            .observe_terminal_replies(run.id, 0)
+            .await
+            .unwrap();
+        assert_eq!(after.replies, settled.replies);
+        assert_eq!(
+            after.applied_input_bytes,
+            (reply_bytes.len() + manual.len()) as u64
+        );
+    }
+}
+
 async fn wait_for_output(
     attachment: &mut Attachment,
     observed: &mut Vec<u8>,
@@ -853,7 +970,7 @@ async fn wait_for_output(
                 .expect("receive attachment event")
                 .expect("attachment remains live")
             {
-                RunEvent::Output { chunk } => {
+                RunEvent::Output { chunk, .. } => {
                     assert_eq!(chunk.start_byte, *last_byte);
                     *last_byte = chunk.end_byte;
                     observed.extend_from_slice(&chunk.data);
@@ -1377,6 +1494,7 @@ async fn capability_requirements_reject_before_a_real_memory_only_run_is_created
                 env: BTreeMap::new(),
                 initial_size: TerminalSize::default(),
                 declared_inputs: Vec::new(),
+                terminal_replies: None,
             })
             .await
             .expect_err("unsupported requirement rejects start locally");
@@ -1657,7 +1775,7 @@ async fn attachment_pipeline_preserves_raw_bytes_applied_size_and_stop_ordering(
                         .expect("read post-stop event")
                         .expect("terminal event precedes attachment EOF")
                     {
-                        RunEvent::Output { chunk } => after_stop_output.extend_from_slice(&chunk.data),
+                        RunEvent::Output { chunk, .. } => after_stop_output.extend_from_slice(&chunk.data),
                         RunEvent::Exited { state } => {
                             assert!(stop_command_id.is_some(), "stop receipt precedes Exited");
                             assert!(
@@ -2388,6 +2506,7 @@ async fn recoverable_stop_composite_rejects_wrong_identity_before_attachment() {
             env: BTreeMap::new(),
             initial_size: TerminalSize::default(),
             declared_inputs: Vec::new(),
+            terminal_replies: None,
         })
         .await
         .expect("start composite rejection fixture");
@@ -2682,6 +2801,7 @@ async fn recoverable_stop_not_applied_does_not_retain_an_operation() {
             env: BTreeMap::new(),
             initial_size: TerminalSize::default(),
             declared_inputs: Vec::new(),
+            terminal_replies: None,
         })
         .await
         .expect("start naturally exiting Stop fixture");
@@ -2803,6 +2923,7 @@ async fn recoverable_input_response_loss_reconnects_without_duplicate_write() {
                 operation_key: first_key.clone(),
                 id: run.id,
                 expected_byte: 0,
+                cursor_policy: ctxmux_protocol::InputCursorPolicy::Exact,
                 data: b"A".to_vec(),
             },
         },
@@ -2820,6 +2941,7 @@ async fn recoverable_input_response_loss_reconnects_without_duplicate_write() {
             operation_key: first_key,
             id: run.id,
             expected_byte: 0,
+            cursor_policy: ctxmux_protocol::InputCursorPolicy::Exact,
             data: b"A".to_vec(),
         })
         .await
@@ -2835,6 +2957,7 @@ async fn recoverable_input_response_loss_reconnects_without_duplicate_write() {
             operation_key: InputOperationKey::new("following-input").unwrap(),
             id: run.id,
             expected_byte: 1,
+            cursor_policy: ctxmux_protocol::InputCursorPolicy::Exact,
             data: b"B".to_vec(),
         })
         .await
@@ -2849,6 +2972,7 @@ async fn recoverable_input_response_loss_reconnects_without_duplicate_write() {
             operation_key: InputOperationKey::new("lost-response-input").unwrap(),
             id: run.id,
             expected_byte: 0,
+            cursor_policy: ctxmux_protocol::InputCursorPolicy::Exact,
             data: b"A".to_vec(),
         })
         .await
@@ -2927,6 +3051,7 @@ async fn upgrade_preserves_response_loss_input_ledger_and_cursor() {
                 operation_key: key.clone(),
                 id: run.id,
                 expected_byte: 0,
+                cursor_policy: ctxmux_protocol::InputCursorPolicy::Exact,
                 data: b"A".to_vec(),
             },
         },
@@ -2972,6 +3097,7 @@ async fn upgrade_preserves_response_loss_input_ledger_and_cursor() {
             operation_key: key,
             id: run.id,
             expected_byte: 0,
+            cursor_policy: ctxmux_protocol::InputCursorPolicy::Exact,
             data: b"A".to_vec(),
         })
         .await
@@ -2994,6 +3120,7 @@ async fn upgrade_preserves_response_loss_input_ledger_and_cursor() {
             operation_key: InputOperationKey::new("upgrade-following-input").unwrap(),
             id: run.id,
             expected_byte: 1,
+            cursor_policy: ctxmux_protocol::InputCursorPolicy::Exact,
             data: b"B".to_vec(),
         })
         .await
@@ -3055,6 +3182,7 @@ async fn recoverable_input_rejects_another_daemon_instance_before_pty_mutation()
                 operation_key: InputOperationKey::new("stale-instance").unwrap(),
                 id: run.id,
                 expected_byte: 0,
+                cursor_policy: ctxmux_protocol::InputCursorPolicy::Exact,
                 data: b"X".to_vec(),
             })
             .await
@@ -3079,6 +3207,7 @@ async fn recoverable_input_rejects_another_daemon_instance_before_pty_mutation()
             operation_key: InputOperationKey::new("current-instance").unwrap(),
             id: run.id,
             expected_byte: 0,
+            cursor_policy: ctxmux_protocol::InputCursorPolicy::Exact,
             data: b"Y".to_vec(),
         })
         .await
@@ -3200,6 +3329,7 @@ async fn same_epoch_exited_run_has_no_fresh_level_b_authority() {
             env: BTreeMap::default(),
             initial_size: TerminalSize::default(),
             declared_inputs: Vec::new(),
+            terminal_replies: None,
         })
         .await
         .expect("start short-lived Level B parent");
@@ -3257,6 +3387,7 @@ async fn daemon_rejects_generation_12_before_request_dispatch() {
                 env: BTreeMap::new(),
                 initial_size: TerminalSize::default(),
                 declared_inputs: Vec::new(),
+                terminal_replies: None,
             },
         },
     })
@@ -3362,6 +3493,7 @@ async fn retained_replay_larger_than_one_frame_streams_exactly_to_the_client() {
             env: BTreeMap::default(),
             initial_size: TerminalSize::default(),
             declared_inputs: Vec::new(),
+            terminal_replies: None,
         })
         .await
         .expect("start frame-split replay Run");
@@ -3448,6 +3580,7 @@ async fn a_fleet_that_overflows_one_frame_stays_fully_enumerable_and_never_drops
                 cwd: None,
                 env: BTreeMap::new(),
                 initial_size: TerminalSize::default(),
+                terminal_replies: None,
                 declared_inputs: vec![RunInputReference {
                     kind: RunInputKind::Context,
                     reference: format!("{bulky_reference}-{index}"),
@@ -3539,6 +3672,7 @@ async fn already_exited_run_replays_exact_binary_bytes_before_one_exit_event() {
             env: BTreeMap::default(),
             initial_size: TerminalSize::default(),
             declared_inputs: Vec::new(),
+            terminal_replies: None,
         })
         .await
         .expect("start binary-output Run");
@@ -3621,6 +3755,7 @@ async fn native_pty_child_does_not_inherit_an_ambient_daemon_descriptor() {
             env: BTreeMap::default(),
             initial_size: TerminalSize::default(),
             declared_inputs: Vec::new(),
+            terminal_replies: None,
         })
         .await
         .expect("start descriptor-probe Run");
@@ -3650,6 +3785,7 @@ async fn native_pty_child_does_not_inherit_the_private_qualification_descriptor(
             env: BTreeMap::default(),
             initial_size: TerminalSize::default(),
             declared_inputs: Vec::new(),
+            terminal_replies: None,
         })
         .await
         .expect("start qualification-descriptor probe Run");
@@ -3700,6 +3836,7 @@ async fn inherited_readiness_receipt_matches_the_public_daemon_instance() {
             env: BTreeMap::default(),
             initial_size: TerminalSize::default(),
             declared_inputs: Vec::new(),
+            terminal_replies: None,
         })
         .await
         .expect("start readiness-descriptor probe Run");
@@ -3823,6 +3960,7 @@ async fn recoverable_stop_replays_settled_forced_result() {
             env: BTreeMap::default(),
             initial_size: TerminalSize::default(),
             declared_inputs: Vec::new(),
+            terminal_replies: None,
         })
         .await
         .expect("start HUP-ignoring Run");
@@ -3887,6 +4025,7 @@ async fn interrupt_reaches_the_foreground_group_without_stopping_the_run() {
             env: BTreeMap::default(),
             initial_size: TerminalSize::default(),
             declared_inputs: Vec::new(),
+            terminal_replies: None,
         })
         .await
         .expect("start interrupt fixture");
@@ -3941,6 +4080,7 @@ async fn cleanup_saturation_rejects_the_ninth_stop_before_mutation() {
         env: BTreeMap::new(),
         initial_size: TerminalSize::default(),
         declared_inputs: Vec::new(),
+        terminal_replies: None,
     };
     let mut runs = Vec::new();
     for _ in 0..=CLEANUP_OWNERS {
@@ -4041,6 +4181,7 @@ async fn stop_forces_stubborn_descendants_and_preserves_unrelated_processes() {
             )]),
             initial_size: TerminalSize::default(),
             declared_inputs: Vec::new(),
+            terminal_replies: None,
         })
         .await
         .expect("start hostile descendant fixture");
@@ -4079,6 +4220,7 @@ async fn concurrent_interrupt_and_stop_have_only_owner_declared_outcomes() {
             env: BTreeMap::default(),
             initial_size: TerminalSize::default(),
             declared_inputs: Vec::new(),
+            terminal_replies: None,
         })
         .await
         .expect("start concurrency fixture");
@@ -4139,6 +4281,7 @@ async fn concurrent_interrupt_stop_and_natural_exit_leave_no_signal_or_process_s
             ]),
             initial_size: TerminalSize::default(),
             declared_inputs: Vec::new(),
+            terminal_replies: None,
         })
         .await
         .expect("start terminal race fixture");
@@ -4256,6 +4399,7 @@ async fn encoded_handoff_pressure_preserves_two_real_runs_and_input_receipts() {
             operation_key: InputOperationKey::new(format!("encoded-pressure-{index}")).unwrap(),
             id: run.id,
             expected_byte: 0,
+            cursor_policy: ctxmux_protocol::InputCursorPolicy::Exact,
             data: b"before-abort\n".to_vec(),
         };
         let receipt = daemon
@@ -4336,6 +4480,7 @@ async fn historical_corruption_refuses_upgrade_before_losing_two_live_owners() {
             operation_key: InputOperationKey::new(format!("history-preflight-{index}")).unwrap(),
             id: run.id,
             expected_byte: 0,
+            cursor_policy: ctxmux_protocol::InputCursorPolicy::Exact,
             data: b"before-upgrade\n".to_vec(),
         };
         let receipt = client
@@ -4565,6 +4710,7 @@ async fn adopted_child_preserves_public_signal_exit_identity() {
             env: BTreeMap::new(),
             initial_size: TerminalSize::default(),
             declared_inputs: Vec::new(),
+            terminal_replies: None,
         })
         .await
         .expect("start signal-exit Run");
@@ -4909,6 +5055,7 @@ async fn a_silent_natural_exit_is_detected_by_the_signal_relay() {
             env: BTreeMap::new(),
             initial_size: TerminalSize::default(),
             declared_inputs: Vec::new(),
+            terminal_replies: None,
         })
         .await
         .expect("start silent natural-exit fixture");
@@ -5296,7 +5443,7 @@ async fn upgrade_preserves_live_run() {
     timeout(scaled(Duration::from_secs(5)), async {
         loop {
             match first_attachment.next_event().await {
-                Ok(Some(RunEvent::Output { chunk })) => {
+                Ok(Some(RunEvent::Output { chunk, .. })) => {
                     assert_eq!(chunk.start_byte, last_seq);
                     last_seq = chunk.end_byte;
                 }
@@ -6252,7 +6399,7 @@ async fn next_resized_event(
             {
                 RunEvent::Resized { size, .. } => return size,
                 RunEvent::ServiceChanged { service } => assert_native_service_progress(&service),
-                RunEvent::Output { chunk } => {
+                RunEvent::Output { chunk, .. } => {
                     assert_eq!(chunk.start_byte, *last_seq);
                     *last_seq = chunk.end_byte;
                     observed.extend_from_slice(&chunk.data);

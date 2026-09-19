@@ -428,6 +428,10 @@ function response(value: unknown, path: string): void {
       exactFields(valueRecord, path, ["type", "key", "outcome"]);
       inputReceipt(valueRecord, path);
       return;
+    case "terminal_replies":
+      exactFields(valueRecord, path, ["type", "observation"]);
+      terminalReplyObservation(valueRecord.observation, `${path}.observation`);
+      return;
     case "creation_retirement":
     case "creation_retirement_observation": {
       const field =
@@ -571,12 +575,12 @@ function inputReceipt(response: Record<string, unknown>, path: string): void {
       exactFields(outcome, outcomePath, ["state", "range"]);
       appliedInputRange(outcome.range, `${outcomePath}.range`);
       if (
-        Number(record(outcome.range, `${outcomePath}.range`).start_byte) !==
+        Number(record(outcome.range, `${outcomePath}.range`).start_byte) <
         Number(key.expected_byte)
       )
         throw invalid(
           `${outcomePath}.range.start_byte`,
-          "the original expected byte",
+          "at or above the original expected byte",
         );
       return;
     case "unknown":
@@ -862,10 +866,38 @@ export function validateTerminalReadPosition(
 function runEvent(value: unknown, path: string): void {
   const event = record(value, path);
   switch (discriminant(event, path)) {
-    case "output":
-      exactFields(event, path, ["type", "chunk"]);
+    case "output": {
+      exactFields(event, path, ["type", "chunk", "terminal_query_end_bytes"]);
       outputChunk(event.chunk, `${path}.chunk`);
+      if (event.terminal_query_end_bytes !== undefined) {
+        const chunk = event.chunk as {
+          start_byte: number;
+          end_byte: number;
+          data: Uint8Array;
+        };
+        let previous = chunk.start_byte;
+        for (const value of array(
+          event.terminal_query_end_bytes,
+          `${path}.terminal_query_end_bytes`,
+        )) {
+          validateCursorValue(value, `${path}.terminal_query_end_bytes`);
+          const end = value as number;
+          const byte = chunk.data[end - chunk.start_byte - 1];
+          if (
+            end <= previous ||
+            end > chunk.end_byte ||
+            (byte !== 0x63 && byte !== 0x6e)
+          ) {
+            throw invalid(
+              `${path}.terminal_query_end_bytes`,
+              "ordered query completion positions in the original chunk",
+            );
+          }
+          previous = end;
+        }
+      }
       return;
+    }
     case "service_changed":
       exactFields(event, path, ["type", "service"]);
       nativeServiceSnapshot(event.service, `${path}.service`);
@@ -1172,6 +1204,95 @@ function nativeServiceFailure(value: unknown, path: string): void {
   }
 }
 
+function terminalReplyObservation(value: unknown, path: string): void {
+  const observation = record(value, path);
+  exactFields(observation, path, [
+    "run_id",
+    "process_id",
+    "covers_after_output_byte",
+    "through_output_byte",
+    "applied_input_bytes",
+    "replies",
+  ]);
+  runId(observation.run_id, `${path}.run_id`);
+  unsignedInteger(observation.process_id, `${path}.process_id`, 0xffff_ffff, 1);
+  validateCursorValue(
+    observation.covers_after_output_byte,
+    `${path}.covers_after_output_byte`,
+  );
+  validateCursorValue(
+    observation.through_output_byte,
+    `${path}.through_output_byte`,
+  );
+  validateCursorValue(
+    observation.applied_input_bytes,
+    `${path}.applied_input_bytes`,
+  );
+  const through = observation.through_output_byte as number;
+  let lastQuery = observation.covers_after_output_byte as number;
+  let lastInput = 0;
+  if (lastQuery > through)
+    throw invalid(
+      `${path}.covers_after_output_byte`,
+      "no later than the output head",
+    );
+  for (const [index, item] of array(
+    observation.replies,
+    `${path}.replies`,
+  ).entries()) {
+    const p = `${path}.replies[${index}]`;
+    const receipt = record(item, p);
+    exactFields(receipt, p, ["query_end_byte", "outcome"]);
+    validateCursorValue(receipt.query_end_byte, `${p}.query_end_byte`);
+    const end = receipt.query_end_byte as number;
+    if (end <= lastQuery || end > through)
+      throw invalid(
+        `${p}.query_end_byte`,
+        "ordered within the observed output interval",
+      );
+    lastQuery = end;
+    const outcome = record(receipt.outcome, `${p}.outcome`);
+    switch (outcome.state) {
+      case "applied": {
+        exactFields(outcome, `${p}.outcome`, ["state", "applied_range"]);
+        appliedInputRange(outcome.applied_range, `${p}.outcome.applied_range`);
+        const range = outcome.applied_range as {
+          start_byte: number;
+          end_byte: number;
+        };
+        if (
+          range.start_byte < lastInput ||
+          range.end_byte > (observation.applied_input_bytes as number)
+        ) {
+          throw invalid(
+            `${p}.outcome.applied_range`,
+            "ordered within the applied input interval",
+          );
+        }
+        lastInput = range.end_byte;
+        break;
+      }
+      case "unknown":
+        exactFields(outcome, `${p}.outcome`, [
+          "state",
+          "confirmed_input_bytes",
+        ]);
+        if (outcome.confirmed_input_bytes !== null)
+          validateCursorValue(
+            outcome.confirmed_input_bytes,
+            `${p}.outcome.confirmed_input_bytes`,
+          );
+        break;
+      case "pending":
+      case "not_applied":
+        exactFields(outcome, `${p}.outcome`, ["state"]);
+        break;
+      default:
+        throw invalid(`${p}.outcome.state`, "a terminal reply disposition");
+    }
+  }
+}
+
 function appliedInputRange(
   value: unknown,
   path: string,
@@ -1201,7 +1322,18 @@ function runSpec(value: unknown, path: string): void {
     "env",
     "initial_size",
     "declared_inputs",
+    "terminal_replies",
   ]);
+  if (
+    spec.terminal_replies !== undefined &&
+    spec.terminal_replies !== "native_dsr_da" &&
+    spec.terminal_replies !== "xterm_sixel_identity"
+  ) {
+    throw invalid(
+      `${path}.terminal_replies`,
+      '"native_dsr_da" or "xterm_sixel_identity"',
+    );
+  }
   if (string(spec.program, `${path}.program`).length === 0) {
     throw invalid(`${path}.program`, "a non-empty string");
   }

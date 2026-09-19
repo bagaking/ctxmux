@@ -19718,6 +19718,7 @@ mod tests {
             env: BTreeMap::new(),
             initial_size: TerminalSize::default(),
             declared_inputs: Vec::new(),
+            terminal_replies: None,
         };
         let spec_json = serde_json::to_string(&spec).expect("encode test spec");
         let state = if state_kind == "running" {
@@ -19778,6 +19779,7 @@ mod tests {
                 env: BTreeMap::new(),
                 initial_size: TerminalSize::default(),
                 declared_inputs: Vec::new(),
+                terminal_replies: None,
             }),
             lineage: None,
             backend: RunBackend::Native,

@@ -11,7 +11,16 @@ import type { TmuxRunEvent } from "./TmuxRunEvent.js";
  * Event delivered after an attachment snapshot.
  */
 export type RunEvent =
-  | { type: "output"; chunk: OutputChunk }
+  | {
+      type: "output";
+      chunk: OutputChunk;
+      /**
+       * Exclusive original output offsets within the chunk. An empty array
+       * confirms a classified live span with no owned query. Absence conveys
+       * neither live provenance nor coverage. Raw bytes are never modified.
+       */
+      terminal_query_end_bytes?: Array<number>;
+    }
   | {
       type: "service_changed";
       /**

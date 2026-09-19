@@ -42,6 +42,7 @@ export type Request =
     }
   | { type: "list_live"; after: RunId | null; limit: number | null }
   | { type: "status"; id: RunId }
+  | { type: "observe_terminal_replies"; id: RunId; after_output_byte: number }
   | { type: "observe_storage"; id: RunId }
   | { type: "remove"; id: RunId }
   | { type: "open_input"; id: RunId }

@@ -74,6 +74,7 @@ fn env_probe_spec(env: BTreeMap<String, String>) -> RunSpec {
         env,
         initial_size: TerminalSize::default(),
         declared_inputs: Vec::new(),
+        terminal_replies: None,
     }
 }
 

@@ -542,6 +542,15 @@ retains that keyed unknown result, and poisons the Input lane. No applied range
 or cursor advance is invented. A cold replacement daemon returns
 `daemon_instance_mismatch`; ctxmux never claims cross-crash exactly-once Input.
 
+Generation 31 requires a frozen `cursor_policy`. With `exact`, the requested
+cursor must equal the physical cursor. With `allow_terminal_replies`, only an
+unbroken range of confirmed Native replies on the same Run can move the
+physical start past the requested cursor. A different policy on a retry
+conflicts with the retained operation. The result reports the actual applied
+range. The read-only receipt lookup binds the original requested cursor and
+returns that same physical range. Clients checking a logical operation must
+also validate it against the original policy and payload.
+
 #### Read-only recoverable Input receipts
 
 `native.input_receipt: 1` advertises `observe_input_receipt { key }`. The key
@@ -1027,6 +1036,45 @@ synthesized for a later attachment.
 This byte log does not reconstruct the current screen of a full-screen TUI.
 Interactive `ctxmux attach` reconstructs a client view from retained bytes and
 paints one still frame; the protocol and non-interactive attach remain raw.
+
+### Native terminal reply ownership
+
+`native.terminal_replies: 1` lets Start select a `RunSpec.terminal_replies`
+profile. Omitting the field keeps presentation ownership, including on
+inherited generation-25 Runs. The profile is immutable. On the original
+live PTY the parser answers seven-bit CSI requests at their exclusive byte
+end in the ordered output stream. Both profiles answer `CSI 5 n` with
+`CSI 0 n` and `CSI 6 n` with `CSI row ; col R` using one-based coordinates.
+
+| Profile                | Primary DA (`CSI c`, `CSI 0 c`) | Secondary DA (`CSI > c`, `CSI > 0 c`) |
+| ---------------------- | ------------------------------- | ------------------------------------- |
+| `native_dsr_da`        | `CSI ? 1 ; 2 c`                 | Presentation                          |
+| `xterm_sixel_identity` | `CSI ? 62 ; 4 ; 9 ; 22 c`       | `CSI > 0 ; 276 ; 0 c`                 |
+
+An embedding consumer must qualify its presentation identity. Default colors,
+clipboard effects and all other requests remain outside this profile.
+Each live `output` event on an opted-in Run can carry ordered absolute
+`terminal_query_end_bytes`. At the physical presentation, cancel each
+owned query by substituting CAN for the last byte. An empty array confirms
+no query. Missing classification leaves ownership unknown. Interactive
+attach renders such bytes as an inert transcript, preserving keyboard input.
+Raw output, piped attach and manually entered input stay byte-exact.
+Historical replay never writes a reply.
+
+`observe_terminal_replies { id, after_output_byte }` returns
+`terminal_replies { observation }` with the original Run and process IDs,
+coverage boundary `covers_after_output_byte`, `through_output_byte`,
+`applied_input_bytes` and ordered query receipts. Replies share the original
+input FIFO. Each receipt is pending, applied with the exact half-open input
+range, known not applied, or unknown with any confirmed prefix. The Run's
+control budget, result count and response frame bound retention. A coverage
+gap never authorizes replay or a second reply owner.
+
+Planned exec preserves settled reply coverage and keyed input alongside the
+live parser, including unfinished sequences and the confirmed geometry at
+the exact output watermark. Missing proof, incompatible targets and funding
+pressure refuse the transfer before extraction. Cold restart restores the
+historical Run, with no live input or parser transfer.
 
 ### Live terminal dimensions
 

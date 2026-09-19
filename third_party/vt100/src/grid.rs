@@ -1,6 +1,10 @@
 use crate::term::BufWrite as _;
 
 #[derive(Clone, Debug)]
+#[cfg_attr(
+    feature = "native-checkpoint",
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub struct Grid {
     size: Size,
     normal: bool,
@@ -21,6 +25,37 @@ pub struct Grid {
 }
 
 impl Grid {
+    #[cfg(feature = "native-checkpoint")]
+    pub(crate) fn valid_native_geometry(&self, normal: bool, active: bool) -> bool {
+        let size = self.size;
+        self.normal == normal
+            && (self.rows.len() == usize::from(size.rows) || !active && self.rows.is_empty())
+            && self.pos.row < size.rows
+            && self.pos.col <= size.cols
+            && self.saved_pos.col <= size.cols
+            && self.scroll_top <= self.scroll_bottom
+            && self.scroll_bottom < size.rows
+            && (normal || self.scrollback_len == 0)
+            && self.scrollback.len() <= self.scrollback_len
+            && self.scrollback_offset <= self.scrollback.len()
+            && self
+                .rows
+                .iter()
+                .chain(&self.scrollback)
+                .all(|row| row.valid_native_geometry(size.cols, normal))
+    }
+
+    #[cfg(feature = "native-checkpoint")]
+    pub(crate) fn heap_payload_bytes(&self) -> usize {
+        (self.rows.capacity() + self.scrollback.capacity()) * std::mem::size_of::<crate::row::Row>()
+            + self
+                .rows
+                .iter()
+                .chain(&self.scrollback)
+                .map(crate::row::Row::heap_payload_bytes)
+                .sum::<usize>()
+    }
+
     pub fn new(size: Size, scrollback_len: usize, normal: bool) -> Self {
         Self {
             size,
@@ -307,8 +342,10 @@ impl Grid {
             }
             history = old_history + additional - in_view;
             if additional > 0 {
-                self.saved_row_absolute =
-                    (self.saved_row_absolute + additional).min(history + usize::from(rows - 1));
+                self.saved_row_absolute = self
+                    .saved_row_absolute
+                    .saturating_add(additional)
+                    .min(history + usize::from(rows - 1));
             }
         }
         // Preserve the existing configured history policy, without another cap.
@@ -389,6 +426,24 @@ impl Grid {
         self.row_clamp_top(self.origin_mode);
         self.row_clamp_bottom(self.origin_mode);
         self.saved_autowrap
+    }
+
+    pub(crate) fn saved_cursor_row(&self) -> usize {
+        self.saved_row_absolute
+    }
+
+    pub(crate) fn history_rows(&self) -> usize {
+        self.scrollback.len()
+    }
+
+    pub(crate) fn can_restore_saved_cursor_row(&self, row: usize) -> bool {
+        // A shrink can leave the saved row beyond the current viewport.
+        // It originated in a grid with no more than u16::MAX rows.
+        row < self.scrollback_len.saturating_add(usize::from(u16::MAX))
+    }
+
+    pub(crate) fn restore_saved_cursor_row(&mut self, row: usize) {
+        self.saved_row_absolute = row;
     }
 
     pub fn visible_rows(&self) -> impl Iterator<Item = &crate::row::Row> {
@@ -1217,12 +1272,20 @@ impl Grid {
 }
 
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+#[cfg_attr(
+    feature = "native-checkpoint",
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub struct Size {
     pub rows: u16,
     pub cols: u16,
 }
 
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+#[cfg_attr(
+    feature = "native-checkpoint",
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub struct Pos {
     pub row: u16,
     pub col: u16,

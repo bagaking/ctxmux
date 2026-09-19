@@ -107,6 +107,8 @@ export {
   RUNTIME_CAPABILITY_NATIVE_INPUT_CHANNEL,
   RUNTIME_CAPABILITY_NATIVE_INPUT_RANGE,
   RUNTIME_CAPABILITY_NATIVE_INPUT_RECEIPT,
+  RUNTIME_CAPABILITY_NATIVE_TERMINAL_REPLIES,
+  NATIVE_TERMINAL_REPLY_VERSION,
   RUNTIME_CAPABILITY_NATIVE_RECOVERABLE_INPUT,
   RUNTIME_CAPABILITY_NATIVE_RECOVERABLE_STOP,
   RUNTIME_CAPABILITY_NATIVE_TERMINAL_READ_POSITION,
@@ -141,6 +143,7 @@ export type { ErrorCode } from "./generated/ErrorCode.js";
 export type { ForkFidelity } from "./generated/ForkFidelity.js";
 export type { ForkPlan } from "./generated/ForkPlan.js";
 export type { InterruptionReason } from "./generated/InterruptionReason.js";
+export type { InputCursorPolicy } from "./generated/InputCursorPolicy.js";
 export type { InputOperationKey } from "./generated/InputOperationKey.js";
 export type { NativeInputPhase } from "./generated/NativeInputPhase.js";
 export type { NativeInputStatus } from "./generated/NativeInputStatus.js";
@@ -247,3 +250,8 @@ export type { DiagnosticsSinkState } from "./generated/DiagnosticsSinkState.js";
 export type { RunStorageObservation } from "./generated/RunStorageObservation.js";
 export type { RunPersistenceObservation } from "./generated/RunPersistenceObservation.js";
 export type { RunStoragePolicy } from "./generated/RunStoragePolicy.js";
+
+export type { TerminalReplyProfile } from "./generated/TerminalReplyProfile.js";
+export type { TerminalReplyOutcome } from "./generated/TerminalReplyOutcome.js";
+export type { TerminalReplyReceipt } from "./generated/TerminalReplyReceipt.js";
+export type { TerminalReplyObservation } from "./generated/TerminalReplyObservation.js";

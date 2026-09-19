@@ -1181,6 +1181,7 @@ mod tests {
                 env: BTreeMap::new(),
                 initial_size: TerminalSize::default(),
                 declared_inputs: Vec::new(),
+                terminal_replies: None,
             },
         };
         let tmux_reservation = owner

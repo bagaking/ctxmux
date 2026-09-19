@@ -1341,6 +1341,17 @@ fn handoff_descriptors(entries: &[NativeEntry]) -> Result<Vec<LiveDescriptors>, 
                     entry.run_id
                 ));
             };
+            if entry.output.is_none()
+                && entry
+                    .run
+                    .upgrade()
+                    .is_some_and(|run| run.uses_native_terminal_replies())
+            {
+                return Err(format!(
+                    "Run {} reply owner has no live output reader at handoff",
+                    entry.run_id
+                ));
+            }
             let master_fd = watching.control.master_raw_fd().ok_or_else(|| {
                 format!("Run {} has no live PTY master for handoff", entry.run_id)
             })?;
@@ -2146,10 +2157,23 @@ fn recheck_output(entry: &mut NativeEntry, read_on_admission: bool) -> bool {
                 run.native_output_pressure(Some(true));
                 return false;
             }
+            if output.pause.is_some()
+                && run.uses_native_terminal_replies()
+                && entry.control.try_terminal_reply_turn().is_none()
+            {
+                return false;
+            }
             output.pause = None;
             if read_on_admission {
                 run.native_output_pressure(Some(false));
-                if !read_admitted_output(&run, output, &mut entry.terminal, turn, capacity) {
+                if !read_admitted_output(
+                    &run,
+                    &entry.control,
+                    output,
+                    &mut entry.terminal,
+                    turn,
+                    capacity,
+                ) {
                     entry.output = None;
                 }
                 return true;
@@ -2264,7 +2288,14 @@ fn read_ready_outputs(
             }
             continue;
         }
-        if !read_admitted_output(&run, output, &mut entry.terminal, turn, capacity) {
+        if !read_admitted_output(
+            &run,
+            &entry.control,
+            output,
+            &mut entry.terminal,
+            turn,
+            capacity,
+        ) {
             entry.output = None;
         }
     }
@@ -2276,6 +2307,7 @@ fn read_ready_outputs(
 
 fn read_admitted_output(
     run: &Run,
+    control: &NativeControlOwner,
     output: &mut OutputOwner,
     terminal: &mut Option<PendingTerminal>,
     turn: NativeOutputTurn<'_>,
@@ -2283,10 +2315,23 @@ fn read_admitted_output(
 ) -> bool {
     let mut buffer = [0_u8; OUTPUT_READ_BUFFER_BYTES];
     let capacity = capacity.min(buffer.len());
+    let reply_turn = if run.uses_native_terminal_replies() {
+        let Some(reply_turn) = control.try_terminal_reply_turn() else {
+            output.pause = Some(OutputPause::Pressure);
+            run.native_output_pressure(Some(true));
+            return true;
+        };
+        Some(reply_turn)
+    } else {
+        None
+    };
     match output.reader.read(&mut buffer[..capacity]) {
-        Ok(0) => run.native_output_closed(None),
+        Ok(0) => {
+            drop(reply_turn);
+            run.native_output_closed(None);
+        }
         Ok(read) => {
-            output.pending_offer = turn.record(&buffer[..read]);
+            output.pending_offer = turn.record(&buffer[..read], reply_turn);
             if let Some(terminal) = terminal {
                 terminal.deadline = Instant::now() + OUTPUT_DRAIN_TIMEOUT;
             }
@@ -2301,9 +2346,11 @@ fn read_admitted_output(
             return true;
         }
         Err(error) if error.raw_os_error() == Some(Errno::IO.raw_os_error()) => {
+            drop(reply_turn);
             run.native_output_closed(None);
         }
         Err(error) => {
+            drop(reply_turn);
             run.native_output_closed(Some(&error.to_string()));
             let _ = crate::diagnostics::record(format_args!(
                 "ctxmuxd PTY read failed for {}: {error}",
@@ -2575,6 +2622,7 @@ mod tests {
                     env: std::collections::BTreeMap::default(),
                     initial_size: TerminalSize::default(),
                     declared_inputs: Vec::new(),
+                    terminal_replies: None,
                 },
                 lineage: None,
                 persistence_mode,
@@ -2988,6 +3036,7 @@ mod tests {
                 .begin_recoverable_input_async(
                     InputOperationKey::new("held-peer-actual-unlock").unwrap(),
                     0,
+                    ctxmux_protocol::InputCursorPolicy::Exact,
                     b"slow-after-actual-unlock".to_vec(),
                 )
                 .await
@@ -3008,6 +3057,7 @@ mod tests {
                 .begin_recoverable_input_async(
                     InputOperationKey::new("healthy-with-held-peer").unwrap(),
                     0,
+                    ctxmux_protocol::InputCursorPolicy::Exact,
                     data.to_vec(),
                 )
                 .await?
@@ -3114,6 +3164,7 @@ mod tests {
             .begin_recoverable_input_async(
                 InputOperationKey::new("partial-before-stop").unwrap(),
                 0,
+                ctxmux_protocol::InputCursorPolicy::Exact,
                 data.clone(),
             )
             .await
@@ -3122,6 +3173,7 @@ mod tests {
             .begin_recoverable_input_async(
                 InputOperationKey::new("unattempted-after-partial").unwrap(),
                 data.len() as u64,
+                ctxmux_protocol::InputCursorPolicy::Exact,
                 vec![0x62; 17],
             )
             .await
@@ -3684,6 +3736,7 @@ mod tests {
                         env: std::collections::BTreeMap::default(),
                         initial_size: TerminalSize::default(),
                         declared_inputs: Vec::new(),
+                        terminal_replies: None,
                     },
                     lineage: None,
                     persistence_mode: PersistenceMode::MemoryOnly,
@@ -3727,6 +3780,7 @@ mod tests {
                 .begin_recoverable_input_async(
                     InputOperationKey::new("blocked-first").unwrap(),
                     0,
+                    ctxmux_protocol::InputCursorPolicy::Exact,
                     first.clone(),
                 )
                 .await
@@ -3735,6 +3789,7 @@ mod tests {
                 .begin_recoverable_input_async(
                     InputOperationKey::new("blocked-second").unwrap(),
                     FIRST_BYTES as u64,
+                    ctxmux_protocol::InputCursorPolicy::Exact,
                     second.clone(),
                 )
                 .await
@@ -3769,6 +3824,7 @@ mod tests {
                 .begin_recoverable_input_async(
                     InputOperationKey::new("healthy-input").unwrap(),
                     0,
+                    ctxmux_protocol::InputCursorPolicy::Exact,
                     healthy_data.to_vec(),
                 )
                 .await
@@ -3806,6 +3862,7 @@ mod tests {
                 .begin_recoverable_input_async(
                     InputOperationKey::new("healthy-ctrl-c").unwrap(),
                     healthy_data.len() as u64,
+                    ctxmux_protocol::InputCursorPolicy::Exact,
                     vec![3],
                 )
                 .await
@@ -4519,6 +4576,7 @@ mod tests {
                 env: std::collections::BTreeMap::new(),
                 initial_size: TerminalSize::default(),
                 declared_inputs: Vec::new(),
+                terminal_replies: None,
             })
             .await
             .unwrap();

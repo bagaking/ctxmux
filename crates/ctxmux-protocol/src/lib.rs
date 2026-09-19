@@ -25,6 +25,11 @@ pub const RUNTIME_CAPABILITY_NATIVE_LIST_LIVE: &str = "native.list_live";
 pub const RUNTIME_CAPABILITY_NATIVE_START: &str = "native.start";
 pub const RUNTIME_CAPABILITY_NATIVE_TERMINAL_READ_POSITION: &str = "native.terminal_read_position";
 
+/// Opt in to Native ownership for supported live terminal queries.
+pub const RUNTIME_CAPABILITY_NATIVE_TERMINAL_REPLIES: &str = "native.terminal_replies";
+/// Identity profiles supported by the current Native reply endpoint.
+pub const NATIVE_TERMINAL_REPLY_VERSION: u64 = 1;
+
 /// Read one complete native foreground group without changing its Run.
 pub const RUNTIME_CAPABILITY_FOREGROUND_OBSERVATION: &str = "native.foreground_observation";
 
@@ -726,6 +731,75 @@ pub struct RunInputReference {
     pub reference: String,
 }
 
+/// Reply ownership explicitly chosen before the first output from a new PTY.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum TerminalReplyProfile {
+    NativeDsrDa,
+    XtermSixelIdentity,
+}
+
+/// One exact live output query's disposition in the original input queue.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum TerminalReplyOutcome {
+    Pending {},
+    NotApplied {},
+    Unknown {
+        confirmed_input_bytes: Option<usize>,
+    },
+    Applied {
+        applied_range: AppliedInputRange,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct TerminalReplyReceipt {
+    pub query_end_byte: u64,
+    pub outcome: TerminalReplyOutcome,
+}
+
+/// A bounded read from the native input owner, independent of Attachments.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct TerminalReplyObservation {
+    pub run_id: RunId,
+    pub process_id: u32,
+    pub covers_after_output_byte: u64,
+    pub through_output_byte: u64,
+    pub applied_input_bytes: u64,
+    pub replies: Vec<TerminalReplyReceipt>,
+}
+
+impl TerminalReplyObservation {
+    /// A reader may only attribute exact, ordered intervals in this answer.
+    #[must_use]
+    pub fn valid_for(&self, run_id: RunId, after_output_byte: u64) -> bool {
+        let mut query_end = self.covers_after_output_byte.max(after_output_byte);
+        let mut applied_end = 0;
+        self.run_id == run_id
+            && self.process_id != 0
+            && self.covers_after_output_byte <= self.through_output_byte
+            && self.replies.iter().all(|receipt| {
+                if receipt.query_end_byte <= query_end
+                    || receipt.query_end_byte > self.through_output_byte
+                {
+                    return false;
+                }
+                query_end = receipt.query_end_byte;
+                if let TerminalReplyOutcome::Applied { applied_range } = receipt.outcome {
+                    if applied_range.start_byte < applied_end
+                        || applied_range.start_byte >= applied_range.end_byte
+                        || applied_range.end_byte > self.applied_input_bytes
+                    {
+                        return false;
+                    }
+                    applied_end = applied_range.end_byte;
+                }
+                true
+            })
+    }
+}
+
 /// Portable inputs required to start one native Run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct RunSpec {
@@ -753,6 +827,10 @@ pub struct RunSpec {
     pub initial_size: TerminalSize,
     /// Explicit workspace, artifact, and context references used by this Run.
     pub declared_inputs: Vec<RunInputReference>,
+    /// Omitted for presentation-owned terminals and older retained Runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub terminal_replies: Option<TerminalReplyProfile>,
 }
 
 /// Context fidelity actually used to create a child Run.
@@ -1255,6 +1333,29 @@ impl From<&RunInfo> for RunSummary {
     }
 }
 
+/// Cursor fence chosen and retained by the caller of a recoverable Input.
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum InputCursorPolicy {
+    /// Require the exact physical PTY input cursor.
+    #[default]
+    Exact,
+    /// Permit only intervening bytes proven by this Run's applied Native replies.
+    AllowTerminalReplies,
+}
+
+impl InputCursorPolicy {
+    /// Check the positional part of the fence. The Native owner proves any
+    /// allowed positive gap from its own applied reply receipts before writing.
+    #[must_use]
+    pub fn permits_start(self, expected_byte: u64, start_byte: u64) -> bool {
+        match self {
+            Self::Exact => expected_byte == start_byte,
+            Self::AllowTerminalReplies => expected_byte <= start_byte,
+        }
+    }
+}
+
 /// Caller-retained request for one recoverable native Input operation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct RecoverableInput {
@@ -1264,8 +1365,10 @@ pub struct RecoverableInput {
     pub operation_key: InputOperationKey,
     /// Native Run receiving the bytes.
     pub id: RunId,
-    /// Applied-input cursor expected immediately before this write.
+    /// Frozen applied-input baseline for this operation.
     pub expected_byte: u64,
+    /// Evidence the Native owner may use to admit the write at its real cursor.
+    pub cursor_policy: InputCursorPolicy,
     /// Exact non-empty PTY bytes for this logical operation.
     pub data: Vec<u8>,
 }
@@ -1339,6 +1442,24 @@ pub struct OutputChunk {
     #[serde(with = "output_chunk_bytes")]
     #[ts(type = "Uint8Array")]
     pub data: Vec<u8>,
+}
+
+impl OutputChunk {
+    /// Validate metadata against its actual live payload, never against replay.
+    #[must_use]
+    pub fn valid_terminal_query_ends(&self, ends: &[u64]) -> bool {
+        let mut previous = self.start_byte;
+        ends.iter().all(|&end| {
+            if end <= previous || end > self.end_byte {
+                return false;
+            }
+            previous = end;
+            usize::try_from(end - self.start_byte - 1)
+                .ok()
+                .and_then(|offset| self.data.get(offset))
+                .is_some_and(|&byte| matches!(byte, b'c' | b'n'))
+        })
+    }
 }
 
 /// The only wire representation for retained PTY bytes.
@@ -1718,6 +1839,8 @@ pub enum Request {
     },
     /// Read current metadata for one Run.
     Status { id: RunId },
+    /// Observe exact terminal reply dispositions from the original input owner.
+    ObserveTerminalReplies { id: RunId, after_output_byte: u64 },
     /// Observe storage owner watermarks and the effective capacity policy.
     ObserveStorage { id: RunId },
     /// Reclaim one already-terminal, unpinned Run and its retained record.
@@ -1848,6 +1971,9 @@ pub enum Response {
     InputReceipt {
         key: InputReceiptKey,
         outcome: InputReceiptObservation,
+    },
+    TerminalReplies {
+        observation: TerminalReplyObservation,
     },
     /// Original-owner result of sealing one exact creation key.
     CreationRetirement { retirement: CreationRetirement },
@@ -2297,7 +2423,15 @@ impl OutputGapCauses {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RunEvent {
     /// New ordered PTY output.
-    Output { chunk: OutputChunk },
+    Output {
+        chunk: OutputChunk,
+        /// Exclusive original output offsets within the chunk. An empty array
+        /// confirms a classified live span with no owned query. Absence conveys
+        /// neither live provenance nor coverage. Raw bytes are never modified.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        terminal_query_end_bytes: Option<Vec<u64>>,
+    },
     /// Coherent changed service facts; this does not change child lifecycle.
     ServiceChanged {
         /// Current Run-local native service observation.
@@ -2693,7 +2827,7 @@ mod tests {
     use super::{
         AppliedInputRange, AttachmentCommandId, ClientFrame, ClientHello, CommandDisposition,
         ControlFailure, ControlOutcome, ControlReceipt, CreateOperationKey, DaemonInstanceId,
-        ErrorCode, FrameError, InputOperationKey, LIST_MAX_PAGE_RUNS,
+        ErrorCode, FrameError, InputCursorPolicy, InputOperationKey, LIST_MAX_PAGE_RUNS,
         MAX_CREATE_OPERATION_KEY_BYTES, MAX_FRAME_BYTES, MAX_INPUT_OPERATION_KEY_BYTES,
         MAX_RUNTIME_CAPABILITY_VERSION, MAX_STOP_OPERATION_KEY_BYTES, OutputChunk,
         PROTOCOL_VERSION, ProtocolError, REMOTE_ENDPOINT_CONTRACT_VERSION,
@@ -2749,6 +2883,7 @@ mod tests {
                 env: std::collections::BTreeMap::new(),
                 initial_size: TerminalSize::default(),
                 declared_inputs: Vec::new(),
+                terminal_replies: None,
             }),
             lineage: None,
             backend: RunBackend::Native,
@@ -3145,7 +3280,7 @@ mod tests {
     }
 
     #[test]
-    fn runtime_identity_and_recoverable_operations_have_exact_generation_22_wire_shapes() {
+    fn runtime_identity_and_recoverable_operations_have_exact_wire_shapes() {
         let daemon_instance: DaemonInstanceId =
             "018f47f2-9df7-7f5f-8f2d-d3353f114ae9".parse().unwrap();
         let run_id = RunId::new();
@@ -3163,7 +3298,7 @@ mod tests {
                     "runtimeId": "018f47f2-9df7-7f5f-8f2d-d3353f114aea",
                     "runtimeIdPersistence": "daemon",
                     "buildId": "ctxmuxd/0.1.0",
-                    "protocolGeneration": 31,
+                    "protocolGeneration": PROTOCOL_VERSION,
                     "platform": "linux",
                     "arch": "x86_64",
                     "capabilities": {
@@ -3185,6 +3320,7 @@ mod tests {
                     operation_key,
                     id: run_id,
                     expected_byte: 4,
+                    cursor_policy: InputCursorPolicy::Exact,
                     data: vec![0, 255],
                 },
             })
@@ -3196,6 +3332,7 @@ mod tests {
                     "operation_key": "input-8",
                     "id": run_id.to_string(),
                     "expected_byte": 4,
+                    "cursor_policy": "exact",
                     "data": [0, 255],
                 },
             })
@@ -3244,6 +3381,7 @@ mod tests {
         };
         assert_eq!(
             serde_json::to_value(RunEvent::Output {
+                terminal_query_end_bytes: None,
                 chunk: chunk.clone(),
             })
             .unwrap(),
@@ -3254,6 +3392,7 @@ mod tests {
         );
         let encoded = encode_frame(&ServerFrame::Event {
             event: RunEvent::Output {
+                terminal_query_end_bytes: None,
                 chunk: chunk.clone(),
             },
         })
@@ -3261,7 +3400,10 @@ mod tests {
         assert_eq!(
             decode_frame::<ServerFrame>(&encoded).unwrap(),
             ServerFrame::Event {
-                event: RunEvent::Output { chunk },
+                event: RunEvent::Output {
+                    chunk,
+                    terminal_query_end_bytes: None
+                },
             }
         );
 

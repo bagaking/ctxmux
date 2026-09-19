@@ -886,6 +886,28 @@ impl EventInbox {
         true
     }
 
+    fn push_output(&self, state: &mut EventInboxState, event: RunEvent, latest_output_bytes: u64) {
+        let bytes = event_bytes(&event);
+        let required_slots = 1 + usize::from(state.pending_gap.is_some());
+        if state
+            .queued_bytes
+            .checked_add(bytes)
+            .is_none_or(|total| total > self.limits.payload_bytes)
+            || !self.reserve_slots(state, required_slots, event_envelope_payload_bytes(&event))
+        {
+            let (head, causes) = state.pending_gap.unwrap_or((0, OutputGapCauses::NONE));
+            state.pending_gap = Some((
+                head.max(latest_output_bytes),
+                causes.union(OutputGapCauses::CLIENT_VIEW_PRESSURE),
+            ));
+        } else {
+            Self::retain_pending_gap(state);
+            state.queued_bytes += bytes;
+            state.envelope_payload_bytes += event_envelope_payload_bytes(&event);
+            state.queue.push_back(event);
+        }
+    }
+
     fn push(&self, event: RunEvent) -> Result<(), &'static str> {
         let mut state = lock(&self.state);
         if state.closed && state.local_observation == LocalObservationState::Available {
@@ -921,32 +943,22 @@ impl EventInbox {
         }
 
         match event {
-            RunEvent::Output { chunk } => {
-                let latest_output_bytes = chunk.end_byte;
-                let event = RunEvent::Output { chunk };
-                let bytes = event_bytes(&event);
-                let required_slots = 1 + usize::from(state.pending_gap.is_some());
-                if state
-                    .queued_bytes
-                    .checked_add(bytes)
-                    .is_none_or(|total| total > self.limits.payload_bytes)
-                    || !self.reserve_slots(
-                        &mut state,
-                        required_slots,
-                        event_envelope_payload_bytes(&event),
-                    )
+            RunEvent::Output {
+                chunk,
+                terminal_query_end_bytes,
+            } => {
+                if terminal_query_end_bytes
+                    .as_deref()
+                    .is_some_and(|ends| !chunk.valid_terminal_query_ends(ends))
                 {
-                    let (head, causes) = state.pending_gap.unwrap_or((0, OutputGapCauses::NONE));
-                    state.pending_gap = Some((
-                        head.max(latest_output_bytes),
-                        causes.union(OutputGapCauses::CLIENT_VIEW_PRESSURE),
-                    ));
-                } else {
-                    Self::retain_pending_gap(&mut state);
-                    state.queued_bytes += bytes;
-                    state.envelope_payload_bytes += event_envelope_payload_bytes(&event);
-                    state.queue.push_back(event);
+                    return Err("daemon sent invalid terminal query completion offsets");
                 }
+                let latest_output_bytes = chunk.end_byte;
+                let event = RunEvent::Output {
+                    chunk,
+                    terminal_query_end_bytes,
+                };
+                self.push_output(&mut state, event, latest_output_bytes);
             }
             RunEvent::Gap {
                 latest_output_bytes,
@@ -1101,7 +1113,15 @@ impl Drop for EventConsumerGuard<'_> {
 
 fn event_envelope_payload_bytes(event: &RunEvent) -> usize {
     match event {
-        RunEvent::Output { chunk } => chunk.data.capacity() - chunk.data.len(),
+        RunEvent::Output {
+            chunk,
+            terminal_query_end_bytes,
+        } => {
+            chunk.data.capacity() - chunk.data.len()
+                + terminal_query_end_bytes
+                    .as_ref()
+                    .map_or(0, |ends| ends.capacity() * std::mem::size_of::<u64>())
+        }
         RunEvent::Tmux {
             event: ctxmux_protocol::TmuxRunEvent::SessionRenamed { name },
         } => name.capacity() - name.len(),
@@ -1118,7 +1138,7 @@ fn event_envelope_payload_bytes(event: &RunEvent) -> usize {
 
 fn event_bytes(event: &RunEvent) -> usize {
     match event {
-        RunEvent::Output { chunk } => chunk.data.len(),
+        RunEvent::Output { chunk, .. } => chunk.data.len(),
         RunEvent::Tmux {
             event: ctxmux_protocol::TmuxRunEvent::SessionRenamed { name },
         } => name.len(),
@@ -1510,6 +1530,7 @@ mod tests {
     async fn input_progress_keeps_intervening_output_gap_geometry_and_tmux_order() {
         let barriers = [
             RunEvent::Output {
+                terminal_query_end_bytes: None,
                 chunk: OutputChunk {
                     start_byte: 0,
                     end_byte: 1,
@@ -1605,6 +1626,7 @@ mod tests {
             }
             inbox
                 .push(RunEvent::Output {
+                    terminal_query_end_bytes: None,
                     chunk: OutputChunk {
                         start_byte: 0,
                         end_byte: 2,
@@ -1632,6 +1654,7 @@ mod tests {
             })
             .unwrap();
         let later = RunEvent::Output {
+            terminal_query_end_bytes: None,
             chunk: OutputChunk {
                 start_byte: 2,
                 end_byte: 3,
@@ -1654,6 +1677,7 @@ mod tests {
         let inbox = EventInbox::new();
         inbox
             .push(RunEvent::Output {
+                terminal_query_end_bytes: None,
                 chunk: OutputChunk {
                     start_byte: 0,
                     end_byte: MAX_QUEUED_EVENT_BYTES as u64,
@@ -1663,6 +1687,7 @@ mod tests {
             .expect("fill bounded byte inbox");
         inbox
             .push(RunEvent::Output {
+                terminal_query_end_bytes: None,
                 chunk: OutputChunk {
                     start_byte: MAX_QUEUED_EVENT_BYTES as u64,
                     end_byte: MAX_QUEUED_EVENT_BYTES as u64 + 1,
@@ -1673,6 +1698,7 @@ mod tests {
         assert!(matches!(
             inbox.next().await.unwrap(),
             Some(RunEvent::Output {
+                terminal_query_end_bytes: None,
                 chunk: OutputChunk { start_byte: 0, .. }
             })
         ));
@@ -1791,6 +1817,7 @@ mod tests {
         for start_byte in 0..HISTORICAL_EVENT_COUNT as u64 {
             inbox
                 .push(RunEvent::Output {
+                    terminal_query_end_bytes: None,
                     chunk: OutputChunk {
                         start_byte,
                         end_byte: start_byte + 1,
@@ -1801,6 +1828,7 @@ mod tests {
         }
         inbox
             .push(RunEvent::Output {
+                terminal_query_end_bytes: None,
                 chunk: OutputChunk {
                     start_byte: HISTORICAL_EVENT_COUNT as u64,
                     end_byte: HISTORICAL_EVENT_COUNT as u64 + 1,

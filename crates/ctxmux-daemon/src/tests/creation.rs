@@ -168,7 +168,7 @@ async fn hot_tail_finalize_fences_interleaved_real_run_prefixes() {
         tokio::time::timeout(Duration::from_secs(5), async {
             while bytes.len() < expected.len() {
                 match view.next_event().await.unwrap().unwrap() {
-                    RunEvent::Output { chunk } => {
+                    RunEvent::Output { chunk, .. } => {
                         assert_eq!(chunk.start_byte, cursor);
                         cursor = chunk.end_byte;
                         bytes.extend(chunk.data);
@@ -1528,7 +1528,7 @@ async fn durable_finalize_keeps_reads_responsive_and_late_output_memory_only() {
         .into_owned();
     assert!(matches!(
         late,
-        RunEvent::Output { chunk } if chunk.data == b"late-after-terminal"
+        RunEvent::Output { chunk, .. } if chunk.data == b"late-after-terminal"
     ));
     let status = server
         .client
@@ -2467,6 +2467,7 @@ fn turnover_spec(marker: &std::path::Path, payload: &[u8]) -> RunSpec {
         ]),
         initial_size: TerminalSize::default(),
         declared_inputs: Vec::new(),
+        terminal_replies: None,
     }
 }
 
@@ -2478,6 +2479,7 @@ fn short_lived_spec() -> RunSpec {
         env: BTreeMap::new(),
         initial_size: TerminalSize::default(),
         declared_inputs: Vec::new(),
+        terminal_replies: None,
     }
 }
 
@@ -3877,6 +3879,7 @@ fn marker_spec(marker: &std::path::Path, keep_running: bool) -> RunSpec {
         )]),
         initial_size: TerminalSize::default(),
         declared_inputs: Vec::new(),
+        terminal_replies: None,
     }
 }
 
@@ -3895,6 +3898,7 @@ fn hup_ignoring_marker_spec(marker: &std::path::Path) -> RunSpec {
         )]),
         initial_size: TerminalSize::default(),
         declared_inputs: Vec::new(),
+        terminal_replies: None,
     }
 }
 
@@ -3913,6 +3917,7 @@ fn term_ignoring_marker_spec(marker: &std::path::Path) -> RunSpec {
         )]),
         initial_size: TerminalSize::default(),
         declared_inputs: Vec::new(),
+        terminal_replies: None,
     }
 }
 
@@ -4118,6 +4123,7 @@ async fn a_failing_execve_is_reported_as_spawn_failed_rather_than_a_started_run(
         env: BTreeMap::new(),
         initial_size: TerminalSize::default(),
         declared_inputs: Vec::new(),
+        terminal_replies: None,
     };
 
     let started = manager

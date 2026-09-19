@@ -176,6 +176,7 @@ while True:
         env: BTreeMap::new(),
         initial_size: TerminalSize { rows: 4, cols: 12 },
         declared_inputs: Vec::new(),
+        terminal_replies: None,
     }
 }
 async fn raw(client: &Client, id: RunId) -> Vec<u8> {

@@ -43,7 +43,7 @@ async fn detached_paced_output_commits_during_silence_and_recovers_after_crash()
     timeout(scaled(Duration::from_secs(5)), async {
         while ready.len() < 5 {
             match attachment.next_event().await.unwrap().unwrap() {
-                RunEvent::Output { chunk } => ready.extend_from_slice(&chunk.data),
+                RunEvent::Output { chunk, .. } => ready.extend_from_slice(&chunk.data),
                 RunEvent::ServiceChanged { service } => {
                     assert_live_ready_service(
                         &service,
@@ -170,7 +170,7 @@ async fn check_published_tail(fence_recovered_writer: bool) {
         timeout(scaled(Duration::from_secs(5)), async {
             while seen.len() < 4 {
                 match view.next_event().await.unwrap().expect("live tail event") {
-                    RunEvent::Output { chunk } => {
+                    RunEvent::Output { chunk, .. } => {
                         assert_eq!(chunk.start_byte, 6 + seen.len() as u64);
                         seen.extend_from_slice(&chunk.data);
                     }
@@ -349,7 +349,8 @@ async fn shared_output_credit_returns_to_an_independent_run_after_commit() {
 
     let peer_result = timeout(scaled(Duration::from_secs(5)), async {
         loop {
-            if let RunEvent::Output { chunk } = peer_output.next_event().await.unwrap().unwrap() {
+            if let RunEvent::Output { chunk, .. } = peer_output.next_event().await.unwrap().unwrap()
+            {
                 assert_eq!((chunk.start_byte, chunk.end_byte), (5, 7));
                 assert_eq!(chunk.data, b"ok");
                 break;
@@ -1472,6 +1473,7 @@ fn shell_spec(script: &str) -> RunSpec {
         env: BTreeMap::new(),
         initial_size: TerminalSize::default(),
         declared_inputs: Vec::new(),
+        terminal_replies: None,
     }
 }
 

@@ -39,6 +39,7 @@ async fn retired_run_metadata_does_not_delay_another_runs_public_stop() {
             env: std::collections::BTreeMap::new(),
             initial_size: TerminalSize::default(),
             declared_inputs: Vec::new(),
+            terminal_replies: None,
         })
         .await
         .unwrap();
@@ -75,7 +76,7 @@ async fn retired_run_metadata_does_not_delay_another_runs_public_stop() {
         use ctxmux_protocol::RunEvent;
         loop {
             match first_view.next_event().await.unwrap() {
-                Some(RunEvent::Output { chunk }) => raw.extend(chunk.data),
+                Some(RunEvent::Output { chunk, .. }) => raw.extend(chunk.data),
                 Some(RunEvent::ServiceChanged { .. }) => {}
                 Some(RunEvent::Exited {
                     state: RunState::Exited { .. },

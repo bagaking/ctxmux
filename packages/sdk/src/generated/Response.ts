@@ -13,6 +13,7 @@ import type { RunId } from "./RunId.js";
 import type { RunInfo } from "./RunInfo.js";
 import type { RunStorageObservation } from "./RunStorageObservation.js";
 import type { RunSummary } from "./RunSummary.js";
+import type { TerminalReplyObservation } from "./TerminalReplyObservation.js";
 import type { TmuxPaneInfo } from "./TmuxPaneInfo.js";
 
 /**
@@ -24,6 +25,7 @@ export type Response =
       key: InputReceiptKey;
       outcome: InputReceiptObservation;
     }
+  | { type: "terminal_replies"; observation: TerminalReplyObservation }
   | { type: "creation_retirement"; retirement: CreationRetirement }
   | {
       type: "creation_retirement_observation";

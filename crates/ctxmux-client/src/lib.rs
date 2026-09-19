@@ -532,7 +532,7 @@ impl Client {
                     },
             } if runtime.daemon_instance_id == key.daemon_instance && key == echoed => {
                 if let InputReceiptObservation::Applied { range } = &outcome
-                    && (range.start_byte != key.expected_byte || range.end_byte <= range.start_byte)
+                    && (range.start_byte < key.expected_byte || range.end_byte <= range.start_byte)
                 {
                     return Err(ClientError::UnexpectedFrame(
                         "invalid applied Input receipt range",
@@ -543,6 +543,44 @@ impl Client {
             ServerFrame::Error { error } => Err(error.into()),
             _ => Err(ClientError::UnexpectedFrame(
                 "expected exact native Input receipt",
+            )),
+        }
+    }
+
+    /// Read bounded terminal reply dispositions from the original Run's owner.
+    ///
+    /// # Errors
+    /// Returns unsupported capability, exact-Run, transport or protocol errors.
+    pub async fn observe_terminal_replies(
+        &self,
+        id: RunId,
+        after_output_byte: u64,
+    ) -> Result<(RuntimeIdentity, ctxmux_protocol::TerminalReplyObservation), ClientError> {
+        let (mut wire, runtime) = self.connect_for_dispatch().await?;
+        validate_runtime_capability_requirements(
+            &runtime,
+            &BTreeMap::from([(
+                ctxmux_protocol::RUNTIME_CAPABILITY_NATIVE_TERMINAL_REPLIES.to_owned(),
+                ctxmux_protocol::NATIVE_TERMINAL_REPLY_VERSION,
+            )]),
+        )?;
+        send(
+            &mut wire,
+            &ClientFrame::Request {
+                request: Request::ObserveTerminalReplies {
+                    id,
+                    after_output_byte,
+                },
+            },
+        )
+        .await?;
+        match receive(&mut wire).await? {
+            ServerFrame::Response {
+                response: Response::TerminalReplies { observation },
+            } if observation.valid_for(id, after_output_byte) => Ok((runtime, observation)),
+            ServerFrame::Error { error } => Err(error.into()),
+            _ => Err(ClientError::UnexpectedFrame(
+                "expected exact Run terminal reply observation",
             )),
         }
     }
@@ -997,23 +1035,23 @@ impl Client {
     ) -> Result<ControlAccepted<AppliedInputRange>, ClientError> {
         let expected_byte = operation.expected_byte;
         let expected_run = operation.id;
-        let expected_end = expected_byte
-            .checked_add(u64::try_from(operation.data.len()).map_err(|_| {
-                control_not_applied(ClientError::ProtocolContractViolation(
-                    "recoverable Input payload length does not fit u64",
-                ))
-            })?)
-            .ok_or_else(|| {
-                control_not_applied(ClientError::ProtocolContractViolation(
-                    "recoverable Input expected cursor overflows",
-                ))
-            })?;
+        let cursor_policy = operation.cursor_policy;
+        let expected_length = u64::try_from(operation.data.len()).map_err(|_| {
+            control_not_applied(ClientError::ProtocolContractViolation(
+                "recoverable Input payload length does not fit u64",
+            ))
+        })?;
+        expected_byte.checked_add(expected_length).ok_or_else(|| {
+            control_not_applied(ClientError::ProtocolContractViolation(
+                "recoverable Input expected cursor overflows",
+            ))
+        })?;
         let request = Request::RecoverableInput { operation };
         match self.control_request(request).await? {
             Response::InputApplied { run, range }
                 if run.id == expected_run
-                    && range.start_byte == expected_byte
-                    && range.end_byte == expected_end
+                    && cursor_policy.permits_start(expected_byte, range.start_byte)
+                    && range.end_byte.checked_sub(range.start_byte) == Some(expected_length)
                     && run
                         .applied_input_bytes
                         .is_some_and(|cursor| cursor >= range.end_byte) =>
@@ -1806,7 +1844,11 @@ where
     loop {
         match receive_optional(wire).await?.ok_or(ClientError::Closed)? {
             ServerFrame::Event {
-                event: RunEvent::Output { chunk },
+                event:
+                    RunEvent::Output {
+                        chunk,
+                        terminal_query_end_bytes: None,
+                    },
             } if chunk.start_byte == expected_byte
                 && chunk.end_byte > chunk.start_byte
                 && chunk.end_byte <= snapshot.replay.latest_output_bytes
@@ -2048,6 +2090,7 @@ mod runtime_tests {
             let listener = tokio::net::UnixListener::bind(&socket).unwrap();
             let runtime = runtime_identity();
             let operation = RecoverableInput {
+                cursor_policy: ctxmux_protocol::InputCursorPolicy::Exact,
                 daemon_instance: runtime.daemon_instance_id,
                 operation_key: InputOperationKey::new("retained-input").unwrap(),
                 id: RunId::new(),
@@ -2165,6 +2208,7 @@ mod runtime_tests {
                         env: std::collections::BTreeMap::new(),
                         initial_size: ctxmux_protocol::TerminalSize::default(),
                         declared_inputs: Vec::new(),
+                        terminal_replies: None,
                     },
                     CreateOperationKey::new("original").unwrap(),
                 )
@@ -2499,7 +2543,10 @@ mod replay_tests {
 
     fn frame(chunk: OutputChunk) -> String {
         encode_frame(&ServerFrame::Event {
-            event: RunEvent::Output { chunk },
+            event: RunEvent::Output {
+                chunk,
+                terminal_query_end_bytes: None,
+            },
         })
         .expect("encode replay fixture")
     }

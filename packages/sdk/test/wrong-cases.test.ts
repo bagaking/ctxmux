@@ -1076,6 +1076,7 @@ test("T-004 rejects recoverable Input receipts that do not prove the request", a
             operation_key: "receipt-proof",
             id: RUN_ID,
             expected_byte: 1,
+            cursor_policy: "exact",
             data: [65],
           },
         },
@@ -1089,6 +1090,7 @@ test("T-004 rejects recoverable Input receipts that do not prove the request", a
         operationKey: inputOperationKey("receipt-proof"),
         runId: RUN_ID,
         expectedByte: 1,
+        cursorPolicy: "exact" as const,
         data: "A",
       }),
       (error: unknown) =>

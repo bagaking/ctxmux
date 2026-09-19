@@ -212,6 +212,7 @@ test(
         operationKey: "gap-healthy-input",
         runId: runs[1]!.id,
         expectedByte: 0,
+        cursorPolicy: "exact" as const,
         data: "ping\n",
       };
       const first = await healthy.recoverableInput(ping);

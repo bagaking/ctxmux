@@ -129,6 +129,7 @@ async fn public_failure(fault: Fault) {
                 env: std::collections::BTreeMap::new(),
                 initial_size: TerminalSize { rows: 4, cols: 12 },
                 declared_inputs: Vec::new(),
+                terminal_replies: None,
             })
             .await
             .unwrap();
@@ -156,6 +157,7 @@ async fn public_failure(fault: Fault) {
         operation_key: InputOperationKey::new("owner-io-partial").unwrap(),
         id: runs[1].0.id,
         expected_byte: 0,
+        cursor_policy: ctxmux_protocol::InputCursorPolicy::Exact,
         // Existing actual-PTY pressure workload, not a production capacity cap.
         data: vec![0x61; 128 * 1024 + 3],
     };

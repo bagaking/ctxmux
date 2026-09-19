@@ -40,12 +40,16 @@ use core::mem::MaybeUninit;
 use arrayvec::ArrayVec;
 use utf8parse as utf8;
 
+#[cfg(feature = "serde")]
+mod checkpoint;
 mod definitions;
 mod params;
 mod table;
 
 #[cfg(feature = "ansi")]
 pub mod ansi;
+#[cfg(feature = "serde")]
+pub use checkpoint::{ParserCheckpoint, ParserCheckpointRef};
 pub use params::{Params, ParamsIter};
 
 use definitions::{unpack, Action, State};
@@ -85,9 +89,18 @@ impl<'a, P: Perform> utf8::Receiver for VtUtf8Receiver<'a, P> {
 /// [`Perform`]: trait.Perform.html
 #[derive(Default)]
 pub struct Parser {
+    lexical: LexicalState,
+    utf8_parser: utf8::Parser,
+}
+
+// Decoder state owned by VTE, independent of terminal actions already applied.
+#[derive(Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+struct LexicalState {
     state: State,
     intermediates: [u8; MAX_INTERMEDIATES],
     intermediate_idx: usize,
+    #[cfg_attr(feature = "serde", serde(with = "params::checkpoint"))]
     params: Params,
     param: u16,
     #[cfg(feature = "no_std")]
@@ -96,8 +109,10 @@ pub struct Parser {
     osc_raw: Vec<u8>,
     osc_params: [(usize, usize); MAX_OSC_PARAMS],
     osc_num_params: usize,
+    osc_awaiting_st: bool,
     ignoring: bool,
-    utf8_parser: utf8::Parser,
+    #[cfg(feature = "serde")]
+    utf8_prefix: checkpoint::Utf8Prefix,
 }
 
 impl Parser {
@@ -107,7 +122,7 @@ impl Parser {
     /// code point. A state-only checkpoint must not discard either carry.
     #[inline]
     pub fn is_ground(&self) -> bool {
-        matches!(self.state, State::Ground)
+        matches!(self.lexical.state, State::Ground)
     }
 
     /// Create a new Parser
@@ -117,12 +132,12 @@ impl Parser {
 
     #[inline]
     fn params(&self) -> &Params {
-        &self.params
+        &self.lexical.params
     }
 
     #[inline]
     fn intermediates(&self) -> &[u8] {
-        &self.intermediates[..self.intermediate_idx]
+        &self.lexical.intermediates[..self.lexical.intermediate_idx]
     }
 
     /// Advance the parser state
@@ -151,8 +166,8 @@ impl Parser {
         byte: u8,
     ) -> CarryAction {
         // Utf8 characters are handled out-of-band.
-        if let State::Utf8 = self.state {
-            self.process_utf8(performer, byte);
+        if let State::Utf8 = self.lexical.state {
+            self.process_utf8::<P, false>(performer, byte);
             return if TRACK && !self.is_ground() {
                 CarryAction::Append
             } else {
@@ -165,7 +180,7 @@ impl Parser {
         let mut change = table::STATE_CHANGES[State::Anywhere as usize][byte as usize];
 
         if change == 0 {
-            change = table::STATE_CHANGES[self.state as usize][byte as usize];
+            change = table::STATE_CHANGES[self.lexical.state as usize][byte as usize];
         }
 
         // Unpack into a state and action
@@ -175,12 +190,12 @@ impl Parser {
         if !TRACK || self.is_ground() {
             CarryAction::Clear
         } else if started_in_ground || matches!(state, State::Escape) {
-            // An ESC which terminates an OSC/DCS also starts a fresh escape.
-            // Resume that escape without re-emitting the completed string.
+            // An ESC leaving OSC/DCS can already have affected a physical view.
+            // Resume that escape without re-emitting the original string.
             CarryAction::Start
-        } else if self.ignoring
+        } else if self.lexical.ignoring
             || matches!(
-                self.state,
+                self.lexical.state,
                 State::CsiIgnore | State::DcsIgnore | State::SosPmApcString
             )
             || matches!((state, action), (State::Anywhere, Action::None))
@@ -194,13 +209,19 @@ impl Parser {
     }
 
     #[inline]
-    fn process_utf8<P>(&mut self, performer: &mut P, byte: u8)
+    fn process_utf8<P, const START: bool>(&mut self, performer: &mut P, byte: u8)
     where
         P: Perform,
     {
-        let mut receiver = VtUtf8Receiver(performer, &mut self.state);
+        let mut receiver = VtUtf8Receiver(performer, &mut self.lexical.state);
         let utf8_parser = &mut self.utf8_parser;
         utf8_parser.advance(&mut receiver, byte);
+        #[cfg(feature = "serde")]
+        if START || matches!(self.lexical.state, State::Utf8) {
+            self.lexical.utf8_prefix.push(byte);
+        } else {
+            self.lexical.utf8_prefix = checkpoint::Utf8Prefix::default();
+        }
     }
 
     #[inline]
@@ -208,13 +229,22 @@ impl Parser {
     where
         P: Perform,
     {
+        if matches!(self.lexical.state, State::Escape) && self.lexical.osc_awaiting_st {
+            self.lexical.osc_awaiting_st = false;
+            if byte == b'\\' {
+                self.with_osc_params(|params| performer.osc_dispatch(params, false));
+                self.lexical.state = State::Ground;
+                return;
+            }
+        }
+
         macro_rules! maybe_action {
             ($action:expr, $arg:expr) => {
                 match $action {
                     Action::None => (),
                     action => {
                         self.perform_action(performer, action, $arg);
-                    },
+                    }
                 }
             };
         }
@@ -223,15 +253,18 @@ impl Parser {
             State::Anywhere => {
                 // Just run the action
                 self.perform_action(performer, action, byte);
-            },
+            }
             state => {
-                match self.state {
+                match self.lexical.state {
                     State::DcsPassthrough => {
                         self.perform_action(performer, Action::Unhook, byte);
-                    },
+                    }
                     State::OscString => {
-                        self.perform_action(performer, Action::OscEnd, byte);
-                    },
+                        self.lexical.osc_awaiting_st = byte == 0x1b;
+                        if matches!(byte, 0x07 | 0x1b) {
+                            self.perform_action(performer, Action::OscEnd, byte);
+                        }
+                    }
                     _ => (),
                 }
 
@@ -240,39 +273,41 @@ impl Parser {
                 match state {
                     State::CsiEntry | State::DcsEntry | State::Escape => {
                         self.perform_action(performer, Action::Clear, byte);
-                    },
+                    }
                     State::DcsPassthrough => {
                         self.perform_action(performer, Action::Hook, byte);
-                    },
+                    }
                     State::OscString => {
                         self.perform_action(performer, Action::OscStart, byte);
-                    },
+                    }
                     _ => (),
                 }
 
                 // Assume the new state
-                self.state = state;
-            },
+                self.lexical.state = state;
+            }
         }
     }
 
-    /// Separate method for osc_dispatch that borrows self as read-only
-    ///
-    /// The aliasing is needed here for multiple slices into self.osc_raw
+    /// Borrow the finalized parameters without copying the OSC payload.
     #[inline]
-    fn osc_dispatch<P: Perform>(&self, performer: &mut P, byte: u8) {
+    fn with_osc_params(&self, visit: impl FnOnce(&[&[u8]])) {
         let mut slices: [MaybeUninit<&[u8]>; MAX_OSC_PARAMS] =
             unsafe { MaybeUninit::uninit().assume_init() };
 
-        for (i, slice) in slices.iter_mut().enumerate().take(self.osc_num_params) {
-            let indices = self.osc_params[i];
-            *slice = MaybeUninit::new(&self.osc_raw[indices.0..indices.1]);
+        for (i, slice) in slices
+            .iter_mut()
+            .enumerate()
+            .take(self.lexical.osc_num_params)
+        {
+            let indices = self.lexical.osc_params[i];
+            *slice = MaybeUninit::new(&self.lexical.osc_raw[indices.0..indices.1]);
         }
 
         unsafe {
-            let num_params = self.osc_num_params;
+            let num_params = self.lexical.osc_num_params;
             let params = &slices[..num_params] as *const [MaybeUninit<&[u8]>] as *const [&[u8]];
-            performer.osc_dispatch(&*params, byte == 0x07);
+            visit(&*params);
         }
     }
 
@@ -282,57 +317,62 @@ impl Parser {
             Action::Print => performer.print(byte as char),
             Action::Execute => performer.execute(byte),
             Action::Hook => {
-                if self.params.is_full() {
-                    self.ignoring = true;
+                if self.lexical.params.is_full() {
+                    self.lexical.ignoring = true;
                 } else {
-                    self.params.push(self.param);
+                    self.lexical.params.push(self.lexical.param);
                 }
 
-                performer.hook(self.params(), self.intermediates(), self.ignoring, byte as char);
-            },
+                performer.hook(
+                    self.params(),
+                    self.intermediates(),
+                    self.lexical.ignoring,
+                    byte as char,
+                );
+            }
             Action::Put => performer.put(byte),
             Action::OscStart => {
-                self.osc_raw.clear();
-                self.osc_num_params = 0;
-            },
+                self.lexical.osc_raw.clear();
+                self.lexical.osc_num_params = 0;
+            }
             Action::OscPut => {
                 #[cfg(feature = "no_std")]
                 {
-                    if self.osc_raw.is_full() {
+                    if self.lexical.osc_raw.is_full() {
                         return;
                     }
                 }
 
-                let idx = self.osc_raw.len();
+                let idx = self.lexical.osc_raw.len();
 
                 // Param separator
                 if byte == b';' {
-                    let param_idx = self.osc_num_params;
+                    let param_idx = self.lexical.osc_num_params;
                     match param_idx {
                         // Only process up to MAX_OSC_PARAMS
                         MAX_OSC_PARAMS => return,
 
                         // First param is special - 0 to current byte index
                         0 => {
-                            self.osc_params[param_idx] = (0, idx);
-                        },
+                            self.lexical.osc_params[param_idx] = (0, idx);
+                        }
 
                         // All other params depend on previous indexing
                         _ => {
-                            let prev = self.osc_params[param_idx - 1];
+                            let prev = self.lexical.osc_params[param_idx - 1];
                             let begin = prev.1;
-                            self.osc_params[param_idx] = (begin, idx);
-                        },
+                            self.lexical.osc_params[param_idx] = (begin, idx);
+                        }
                     }
 
-                    self.osc_num_params += 1;
+                    self.lexical.osc_num_params += 1;
                 } else {
-                    self.osc_raw.push(byte);
+                    self.lexical.osc_raw.push(byte);
                 }
-            },
+            }
             Action::OscEnd => {
-                let param_idx = self.osc_num_params;
-                let idx = self.osc_raw.len();
+                let param_idx = self.lexical.osc_num_params;
+                let idx = self.lexical.osc_raw.len();
 
                 match param_idx {
                     // Finish last parameter if not already maxed
@@ -340,73 +380,77 @@ impl Parser {
 
                     // First param is special - 0 to current byte index
                     0 => {
-                        self.osc_params[param_idx] = (0, idx);
-                        self.osc_num_params += 1;
-                    },
+                        self.lexical.osc_params[param_idx] = (0, idx);
+                        self.lexical.osc_num_params += 1;
+                    }
 
                     // All other params depend on previous indexing
                     _ => {
-                        let prev = self.osc_params[param_idx - 1];
+                        let prev = self.lexical.osc_params[param_idx - 1];
                         let begin = prev.1;
-                        self.osc_params[param_idx] = (begin, idx);
-                        self.osc_num_params += 1;
-                    },
+                        self.lexical.osc_params[param_idx] = (begin, idx);
+                        self.lexical.osc_num_params += 1;
+                    }
                 }
-                self.osc_dispatch(performer, byte);
-            },
+                if byte == 0x07 {
+                    self.with_osc_params(|params| performer.osc_dispatch(params, true));
+                } else {
+                    self.with_osc_params(|params| performer.osc_escape(params));
+                }
+            }
             Action::Unhook => performer.unhook(),
             Action::CsiDispatch => {
-                if self.params.is_full() {
-                    self.ignoring = true;
+                if self.lexical.params.is_full() {
+                    self.lexical.ignoring = true;
                 } else {
-                    self.params.push(self.param);
+                    self.lexical.params.push(self.lexical.param);
                 }
 
                 performer.csi_dispatch(
                     self.params(),
                     self.intermediates(),
-                    self.ignoring,
+                    self.lexical.ignoring,
                     byte as char,
                 );
-            },
+            }
             Action::EscDispatch => {
-                performer.esc_dispatch(self.intermediates(), self.ignoring, byte);
-            },
+                performer.esc_dispatch(self.intermediates(), self.lexical.ignoring, byte);
+            }
             Action::Collect => {
-                if self.intermediate_idx == MAX_INTERMEDIATES {
-                    self.ignoring = true;
+                if self.lexical.intermediate_idx == MAX_INTERMEDIATES {
+                    self.lexical.ignoring = true;
                 } else {
-                    self.intermediates[self.intermediate_idx] = byte;
-                    self.intermediate_idx += 1;
+                    self.lexical.intermediates[self.lexical.intermediate_idx] = byte;
+                    self.lexical.intermediate_idx += 1;
                 }
-            },
+            }
             Action::Param => {
-                if self.params.is_full() {
-                    self.ignoring = true;
+                if self.lexical.params.is_full() {
+                    self.lexical.ignoring = true;
                     return;
                 }
 
                 if byte == b';' {
-                    self.params.push(self.param);
-                    self.param = 0;
+                    self.lexical.params.push(self.lexical.param);
+                    self.lexical.param = 0;
                 } else if byte == b':' {
-                    self.params.extend(self.param);
-                    self.param = 0;
+                    self.lexical.params.extend(self.lexical.param);
+                    self.lexical.param = 0;
                 } else {
                     // Continue collecting bytes into param
-                    self.param = self.param.saturating_mul(10);
-                    self.param = self.param.saturating_add((byte - b'0') as u16);
+                    self.lexical.param = self.lexical.param.saturating_mul(10);
+                    self.lexical.param = self.lexical.param.saturating_add((byte - b'0') as u16);
                 }
-            },
+            }
             Action::Clear => {
                 // Reset everything on ESC/CSI/DCS entry
-                self.intermediate_idx = 0;
-                self.ignoring = false;
-                self.param = 0;
+                self.lexical.intermediate_idx = 0;
+                self.lexical.ignoring = false;
+                self.lexical.param = 0;
 
-                self.params.clear();
-            },
-            Action::BeginUtf8 => self.process_utf8(performer, byte),
+                self.lexical.params.clear();
+            }
+            Action::BeginUtf8 => self.process_utf8::<P, true>(performer, byte),
             Action::Ignore => (),
             Action::None => (),
         }
@@ -451,8 +495,13 @@ pub trait Perform {
     /// terminated.
     fn unhook(&mut self) {}
 
-    /// Dispatch an operating system command.
+    /// Dispatch an operating system command completed by BEL or ESC followed by `\\`.
     fn osc_dispatch(&mut self, _params: &[&[u8]], _bell_terminated: bool) {}
+
+    /// Observe the first ESC after an OSC for presentation effects which
+    /// emulators already apply at that byte. The command may still be
+    /// incomplete or aborted. Device responses belong in `osc_dispatch`.
+    fn osc_escape(&mut self, _params: &[&[u8]]) {}
 
     /// A final character has arrived for a CSI sequence
     ///
@@ -495,6 +544,8 @@ mod tests {
     #[derive(Default)]
     struct Dispatcher {
         dispatched: Vec<Sequence>,
+        #[cfg(feature = "serde")]
+        printed: Vec<char>,
     }
 
     #[derive(Debug, PartialEq, Eq)]
@@ -508,6 +559,11 @@ mod tests {
     }
 
     impl Perform for Dispatcher {
+        #[cfg(feature = "serde")]
+        fn print(&mut self, c: char) {
+            self.printed.push(c);
+        }
+
         fn osc_dispatch(&mut self, params: &[&[u8]], bell_terminated: bool) {
             let params = params.iter().map(|p| p.to_vec()).collect();
             self.dispatched.push(Sequence::Osc(params, bell_terminated));
@@ -516,18 +572,21 @@ mod tests {
         fn csi_dispatch(&mut self, params: &Params, intermediates: &[u8], ignore: bool, c: char) {
             let params = params.iter().map(|subparam| subparam.to_vec()).collect();
             let intermediates = intermediates.to_vec();
-            self.dispatched.push(Sequence::Csi(params, intermediates, ignore, c));
+            self.dispatched
+                .push(Sequence::Csi(params, intermediates, ignore, c));
         }
 
         fn esc_dispatch(&mut self, intermediates: &[u8], ignore: bool, byte: u8) {
             let intermediates = intermediates.to_vec();
-            self.dispatched.push(Sequence::Esc(intermediates, ignore, byte));
+            self.dispatched
+                .push(Sequence::Esc(intermediates, ignore, byte));
         }
 
         fn hook(&mut self, params: &Params, intermediates: &[u8], ignore: bool, c: char) {
             let params = params.iter().map(|subparam| subparam.to_vec()).collect();
             let intermediates = intermediates.to_vec();
-            self.dispatched.push(Sequence::DcsHook(params, intermediates, ignore, c));
+            self.dispatched
+                .push(Sequence::DcsHook(params, intermediates, ignore, c));
         }
 
         fn put(&mut self, byte: u8) {
@@ -537,6 +596,58 @@ mod tests {
         fn unhook(&mut self) {
             self.dispatched.push(Sequence::DcsUnhook);
         }
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn checkpoints_resume_at_every_byte_without_replaying_actions() {
+        let input = b"\x1b[?6n\x1b[38:2::4:5:6m\x1b[1?ignored\x1b]11;?\x1b\\\
+            \x1b]2;title\x07\x1bP1;2qdata\x1b\\\x1b_ignored\x9c\xf0\x9f\x98\x80\xe0\x80\x1b[6n";
+        for cut in 0..=input.len() {
+            let mut original = Parser::new();
+            let mut dispatcher = Dispatcher::default();
+            for &byte in &input[..cut] {
+                original.advance(&mut dispatcher, byte);
+            }
+
+            let saved = serde_json::to_vec(&original.checkpoint()).unwrap();
+            let snapshot = serde_json::from_slice(&saved).unwrap();
+            let mut resumed = Parser::from_checkpoint(snapshot).unwrap();
+            assert_eq!(resumed.is_ground(), original.is_ground(), "cut {cut}");
+
+            let mut expected = Dispatcher::default();
+            let mut actual = Dispatcher::default();
+            for &byte in &input[cut..] {
+                original.advance(&mut expected, byte);
+                resumed.advance(&mut actual, byte);
+            }
+            assert_eq!(actual.dispatched, expected.dispatched, "cut {cut}");
+            assert_eq!(actual.printed, expected.printed, "cut {cut}");
+            assert_eq!(resumed.is_ground(), original.is_ground(), "cut {cut}");
+        }
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn invalid_checkpoint_is_rejected_before_dispatch() {
+        let mut parser = Parser::new();
+        let mut dispatcher = Dispatcher::default();
+        for &byte in b"\x1b]11;?\x1b" {
+            parser.advance(&mut dispatcher, byte);
+        }
+        let saved = serde_json::to_value(parser.checkpoint()).unwrap();
+        let mut bad = saved.clone();
+        bad["osc_params"][0][1] = 10000.into();
+        assert!(Parser::from_checkpoint(serde_json::from_value(bad).unwrap()).is_none());
+        let mut bad = saved.clone();
+        bad["params"]["len"] = (params::MAX_PARAMS + 1).into();
+        assert!(Parser::from_checkpoint(serde_json::from_value(bad).unwrap()).is_none());
+        let mut bad = saved;
+        bad["state"] = "Utf8".into();
+        bad["osc_awaiting_st"] = false.into();
+        bad["utf8_prefix"]["bytes"][0] = b'x'.into();
+        bad["utf8_prefix"]["len"] = 1.into();
+        assert!(Parser::from_checkpoint(serde_json::from_value(bad).unwrap()).is_none());
     }
 
     #[test]
@@ -578,7 +689,7 @@ mod tests {
     #[test]
     fn parse_osc_max_params() {
         let params = ";".repeat(params::MAX_PARAMS + 1);
-        let input = format!("\x1b]{}\x1b", &params[..]).into_bytes();
+        let input = format!("\x1b]{}\x1b\\", &params[..]).into_bytes();
         let mut dispatcher = Dispatcher::default();
         let mut parser = Parser::new();
 
@@ -615,18 +726,53 @@ mod tests {
 
     #[test]
     fn osc_c0_st_terminated() {
-        static INPUT: &[u8] = b"\x1b]11;ff/00/ff\x1b\\";
         let mut dispatcher = Dispatcher::default();
         let mut parser = Parser::new();
 
-        for byte in INPUT {
+        for byte in b"\x1b]11;?\x1b" {
             parser.advance(&mut dispatcher, *byte);
         }
+        assert!(dispatcher.dispatched.is_empty());
+        assert!(!parser.is_ground());
 
-        assert_eq!(dispatcher.dispatched.len(), 2);
-        match &dispatcher.dispatched[0] {
-            Sequence::Osc(_, false) => (),
-            _ => panic!("expected osc with ST terminator"),
+        parser.advance(&mut dispatcher, b'\\');
+        assert_eq!(
+            dispatcher.dispatched,
+            [Sequence::Osc(vec![b"11".to_vec(), b"?".to_vec()], false)]
+        );
+        assert!(parser.is_ground());
+    }
+
+    #[test]
+    fn osc_cancellation_leaves_no_dispatch_and_allows_the_next_command() {
+        let cancellations: &[&[u8]] =
+            &[b"\x18", b"\x1a", b"\x1b\x18", b"\x1b\x1a", b"\x1b[6n", b"\x1b\x1b\\", b"\x1b\r\\"];
+        for cancellation in cancellations {
+            let mut dispatcher = Dispatcher::default();
+            let mut parser = Parser::new();
+            for byte in b"\x1b]11;?".iter().chain(*cancellation) {
+                parser.advance(&mut dispatcher, *byte);
+            }
+            assert!(parser.is_ground(), "cancellation {cancellation:?}");
+            assert!(
+                dispatcher.dispatched.iter().all(|sequence| !matches!(sequence, Sequence::Osc(..))),
+                "cancellation {cancellation:?} unexpectedly dispatched OSC"
+            );
+            if *cancellation == b"\x1b[6n" {
+                assert_eq!(
+                    dispatcher.dispatched,
+                    [Sequence::Csi(vec![vec![6]], vec![], false, 'n')]
+                );
+            }
+
+            let prior = dispatcher.dispatched.len();
+            for byte in b"\x1b]10;?\x07" {
+                parser.advance(&mut dispatcher, *byte);
+            }
+            assert_eq!(
+                dispatcher.dispatched[prior..],
+                [Sequence::Osc(vec![b"10".to_vec(), b"?".to_vec()], true)]
+            );
         }
     }
 
@@ -664,7 +810,7 @@ mod tests {
             parser.advance(&mut dispatcher, *byte);
         }
 
-        assert_eq!(dispatcher.dispatched.len(), 2);
+        assert_eq!(dispatcher.dispatched.len(), 1);
         match &dispatcher.dispatched[0] {
             Sequence::Osc(params, _) => {
                 assert_eq!(params[1], &INPUT[4..(INPUT.len() - 2)]);
@@ -849,7 +995,7 @@ mod tests {
         match &dispatcher.dispatched[0] {
             Sequence::Csi(params, intermediates, ignore, _) => {
                 assert_eq!(params, &[vec![38, 2, 255, 0, 255], vec![1]]);
-                assert_eq!(intermediates, &[]);
+                assert!(intermediates.is_empty());
                 assert!(!ignore);
             },
             _ => panic!("expected csi sequence"),
@@ -976,7 +1122,7 @@ mod tests {
         assert_eq!(dispatcher.dispatched.len(), 1);
         match &dispatcher.dispatched[0] {
             Sequence::Csi(params, intermediates, ignore, c) => {
-                assert_eq!(intermediates, &[]);
+                assert!(intermediates.is_empty());
                 assert_eq!(params, &[[0; 32]]);
                 assert_eq!(c, &'x');
                 assert!(ignore);

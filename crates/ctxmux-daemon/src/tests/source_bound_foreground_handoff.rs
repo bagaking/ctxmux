@@ -16,6 +16,7 @@ async fn actual_old_target_is_refused_before_extract_and_private_runs_keep_ackno
     let mut runs = Vec::new();
     for _ in 0..2 {
         runs.push(server.client.start(ctxmux_protocol::RunSpec {
+            terminal_replies: None,
             program: "/bin/sh".to_owned(),
             args: vec!["-c".to_owned(), "stty -echo; while IFS= read -r line; do printf 'ACK:%s\\n' \"$line\"; done".to_owned()],
             cwd: None, env: std::collections::BTreeMap::new(),
@@ -54,7 +55,7 @@ async fn actual_old_target_is_refused_before_extract_and_private_runs_keep_ackno
                 .unwrap()
                 .unwrap()
             {
-                ctxmux_protocol::RunEvent::Output { chunk } => {
+                ctxmux_protocol::RunEvent::Output { chunk, .. } => {
                     assert_eq!(
                         chunk.start_byte, cursor,
                         "original ordered output continues"

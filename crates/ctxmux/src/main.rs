@@ -362,6 +362,7 @@ async fn start(client: &Client, mut args: Vec<OsString>) -> Result<(), String> {
                 env: BTreeMap::default(),
                 initial_size: size,
                 declared_inputs: Vec::new(),
+                terminal_replies: None,
             },
             operation_key.unwrap_or_else(CreateOperationKey::random),
         )
@@ -580,6 +581,43 @@ async fn stop(client: &Client, mut args: Vec<OsString>) -> Result<(), String> {
     Ok(())
 }
 
+fn present_initial_output(
+    snapshot: &ctxmux_protocol::AttachedSnapshot,
+    physical_terminal: bool,
+    after_byte: u64,
+    stdout: &mut impl Write,
+    recovery: &mut OutputRecovery,
+) -> Result<PendingCarry, String> {
+    let mut carry = if physical_terminal {
+        terminal_presentation::write_history(snapshot, stdout)
+            .map_err(|error| format!("failed to write terminal history: {error}"))?
+    } else {
+        for chunk in &snapshot.replay.chunks {
+            stdout
+                .write_all(&chunk.data)
+                .map_err(|error| format!("failed to write output: {error}"))?;
+        }
+        recovery.raw_cursor = Some(
+            snapshot
+                .replay
+                .chunks
+                .last()
+                .map_or(after_byte, |chunk| chunk.end_byte),
+        );
+        PendingCarry::default()
+    };
+    if physical_terminal
+        && snapshot
+            .run
+            .spec
+            .as_ref()
+            .is_some_and(|spec| spec.terminal_replies.is_some())
+    {
+        carry.use_native_replies();
+    }
+    Ok(carry)
+}
+
 async fn attach(client: &Client, mut args: Vec<OsString>) -> Result<(), String> {
     let id = take_run_id(&mut args)?;
     let after_byte = if args.is_empty() {
@@ -611,24 +649,13 @@ async fn attach(client: &Client, mut args: Vec<OsString>) -> Result<(), String> 
         run_id: id,
         raw_cursor: None,
     };
-    let mut carry = if physical_terminal {
-        terminal_presentation::write_history(&snapshot, &mut stdout)
-            .map_err(|error| format!("failed to write terminal history: {error}"))?
-    } else {
-        for chunk in &snapshot.replay.chunks {
-            stdout
-                .write_all(&chunk.data)
-                .map_err(|error| format!("failed to write output: {error}"))?;
-        }
-        recovery.raw_cursor = Some(
-            snapshot
-                .replay
-                .chunks
-                .last()
-                .map_or(after_byte, |chunk| chunk.end_byte),
-        );
-        PendingCarry::default()
-    };
+    let mut carry = present_initial_output(
+        &snapshot,
+        physical_terminal,
+        after_byte,
+        &mut stdout,
+        &mut recovery,
+    )?;
     stdout
         .flush()
         .map_err(|error| format!("failed to flush output: {error}"))?;
@@ -876,9 +903,9 @@ fn write_event(
     recovery: &mut OutputRecovery,
 ) -> Result<bool, String> {
     match event {
-        RunEvent::Output { chunk } => {
+        RunEvent::Output { chunk, terminal_query_end_bytes } => {
             carry
-                .write_live(&chunk.data, stdout)
+                .write_output(&chunk, terminal_query_end_bytes.as_deref(), stdout)
                 .and_then(|()| stdout.flush())
                 .map_err(|error| format!("failed to write output: {error}"))?;
             if let Some(cursor) = &mut recovery.raw_cursor {
@@ -1445,6 +1472,7 @@ mod tests {
         assert!(
             write_event(
                 RunEvent::Output {
+                    terminal_query_end_bytes: None,
                     chunk: ctxmux_protocol::OutputChunk {
                         start_byte: 40,
                         end_byte: 43,

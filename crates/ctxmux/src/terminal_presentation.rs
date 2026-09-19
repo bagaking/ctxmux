@@ -70,7 +70,11 @@ pub(crate) fn write_history(
 /// Owns only the initial replay/live seam. Diagnostics, detach and a terminal
 /// lifecycle event cannot supply completion bytes for an old control prefix.
 #[derive(Default)]
-pub(crate) struct PendingCarry(Option<Carry>);
+pub(crate) struct PendingCarry {
+    carry: Option<Carry>,
+    native_replies: bool,
+    unclassified_reported: bool,
+}
 
 struct Carry {
     parser: vte::Parser,
@@ -90,15 +94,60 @@ impl PendingCarry {
         for byte in bytes.iter().copied() {
             parser.advance(&mut Ignore, byte);
         }
-        Self(Some(Carry {
-            parser,
-            history_bytes: bytes.len(),
-            bytes,
-        }))
+        Self {
+            carry: Some(Carry {
+                parser,
+                history_bytes: bytes.len(),
+                bytes,
+            }),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn use_native_replies(&mut self) {
+        self.native_replies = true;
+    }
+
+    pub(crate) fn write_output(
+        &mut self,
+        chunk: &ctxmux_protocol::OutputChunk,
+        ends: Option<&[u64]>,
+        output: &mut impl Write,
+    ) -> io::Result<()> {
+        if !self.native_replies {
+            return self.write_live(&chunk.data, output);
+        }
+        let Some(ends) = ends else {
+            if !self.unclassified_reported {
+                eprintln!(
+                    "ctxmux: terminal reply ownership could not be verified for some output; showing those bytes as a transcript"
+                );
+                self.unclassified_reported = true;
+            }
+            self.finish(output)?;
+            return write_transcript(&chunk.data, output);
+        };
+        if !chunk.valid_terminal_query_ends(ends) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid terminal query completion offsets",
+            ));
+        }
+        let mut start = 0;
+        for end in ends {
+            let final_byte = usize::try_from(*end - chunk.start_byte - 1)
+                .expect("validated completion offset belongs to this chunk");
+            self.write_live(&chunk.data[start..final_byte], output)?;
+            // Cancel the query at its final byte, leaving unrelated output and
+            // the exact stdin stream untouched, including response-shaped keys.
+            self.write_live(b"\x18", output)?;
+            start = final_byte + 1;
+        }
+        self.write_live(&chunk.data[start..], output)
     }
 
     pub(crate) fn write_live(&mut self, bytes: &[u8], output: &mut impl Write) -> io::Result<()> {
-        let Some(carry) = &mut self.0 else {
+        let Some(carry) = &mut self.carry else {
             return output.write_all(bytes);
         };
         for (offset, byte) in bytes.iter().copied().enumerate() {
@@ -120,7 +169,7 @@ impl PendingCarry {
                 } else {
                     write_transcript(&carry.bytes[carry.history_bytes..], output)?;
                 }
-                self.0 = None;
+                self.carry = None;
                 return output.write_all(&bytes[offset + 1..]);
             }
         }
@@ -129,7 +178,7 @@ impl PendingCarry {
     }
 
     pub(crate) fn finish(&mut self, output: &mut impl Write) -> io::Result<()> {
-        let Some(carry) = self.0.take() else {
+        let Some(carry) = self.carry.take() else {
             return Ok(());
         };
         // No history prefix reached the TTY. Preserve any held live bytes as
@@ -238,6 +287,23 @@ fn write_transcript(replay: &[u8], output: &mut impl Write) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::PendingCarry;
+
+    #[test]
+    fn native_projection_cancels_only_the_authorized_completion_and_preserves_raw() {
+        let mut carry = PendingCarry::from_history(b"\x1b[6".to_vec());
+        carry.use_native_replies();
+        let original = ctxmux_protocol::OutputChunk {
+            start_byte: 15,
+            end_byte: 20,
+            data: b"nX\x1b[c".to_vec(),
+        };
+        let mut display = Vec::new();
+        carry
+            .write_output(&original, Some(&[16, 20]), &mut display)
+            .unwrap();
+        assert_eq!(display, b"\x1b[6\x18X\x1b[\x18");
+        assert_eq!(original.data, b"nX\x1b[c");
+    }
 
     #[test]
     fn diagnostic_and_end_between_live_fragments_cannot_complete_historical_control() {

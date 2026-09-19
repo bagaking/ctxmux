@@ -98,6 +98,7 @@ async fn prove_serving_without_observer(observer: Stdio, shape: &str) {
             env: BTreeMap::new(),
             initial_size: TerminalSize::default(),
             declared_inputs: Vec::new(),
+            terminal_replies: None,
         })
         .await
         .expect("new real Native PTY after observer departure");

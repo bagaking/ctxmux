@@ -56,5 +56,9 @@ mod term;
 
 pub use attrs::Color;
 pub use cell::Cell;
-pub use parser::{BasicCheckpoint, BasicRestoreGeometryCheckpoint, Parser};
+pub use parser::{
+    BasicCheckpoint, BasicRestoreGeometryCheckpoint, DeviceQuery, Parser, SavedCursorRows,
+};
+#[cfg(feature = "native-checkpoint")]
+pub use parser::NativeParserCheckpoint;
 pub use screen::{MouseProtocolEncoding, MouseProtocolMode, Screen};

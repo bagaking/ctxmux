@@ -325,7 +325,11 @@ impl<'a> NativeOutputTurn<'a> {
                     .as_ref()
                     .map_or(0, PersistentRun::next_replay_start)
     }
-    pub(crate) fn record(mut self, data: &[u8]) -> bool {
+    pub(crate) fn record(
+        mut self,
+        data: &[u8],
+        reply_turn: Option<crate::native_control::TerminalReplyTurn<'_>>,
+    ) -> bool {
         let run = self.run;
         if let Some(journal) = self.journal.as_mut() {
             journal.publish(
@@ -341,7 +345,12 @@ impl<'a> NativeOutputTurn<'a> {
         // An actor settlement can now reuse unrelated slots. This Run's new
         // span cannot be settled before the original OutputLog offers it.
         self.journal.take();
-        run.record_output_locked(data.into(), &mut self.output, self.persistence.as_ref());
+        run.record_output_locked(
+            data.into(),
+            &mut self.output,
+            self.persistence.as_ref(),
+            reply_turn,
+        );
         let unoffered = self.has_unoffered();
         drop(self);
         // No output lock survives into cross-Run reclamation.

@@ -157,7 +157,14 @@ impl ReapedOutput {
             return false;
         }
         let before = self.run.output.snapshot().latest_output_bytes;
-        if read_admitted_output(&self.run, output, &mut self.entry.terminal, turn, capacity) {
+        if read_admitted_output(
+            &self.run,
+            &self.entry.control,
+            output,
+            &mut self.entry.terminal,
+            turn,
+            capacity,
+        ) {
             self.run.output.snapshot().latest_output_bytes > before
         } else {
             self.entry.output = None;

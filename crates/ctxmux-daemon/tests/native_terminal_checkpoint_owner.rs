@@ -1,7 +1,8 @@
 //! Actual public attachment through a private native PTY, not an emulator-only gate.
 use ctxmux_client::{Client, replay_bytes};
 use ctxmux_protocol::{
-    AttachedSnapshot, RunEvent, RunId, RunSpec, TerminalContinuation, TerminalSize,
+    AppliedInputRange, AttachedSnapshot, RunEvent, RunId, RunSpec, TerminalContinuation,
+    TerminalReplyOutcome, TerminalReplyProfile, TerminalReplyReceipt, TerminalSize,
 };
 use std::{
     collections::BTreeMap,
@@ -174,6 +175,7 @@ while True:
         env: BTreeMap::new(),
         initial_size: TerminalSize { rows: 4, cols: 12 },
         declared_inputs: Vec::new(),
+        terminal_replies: None,
     }
 }
 async fn wait_ready(client: &Client, id: RunId) {
@@ -369,7 +371,7 @@ os.read(0,1)
     timeout(Duration::from_secs(5), async {
         let mut next = carry_head;
         while next < end {
-            if let RunEvent::Output { chunk } = resumed.next_event().await.unwrap().unwrap() {
+            if let RunEvent::Output { chunk, .. } = resumed.next_event().await.unwrap().unwrap() {
                 assert_eq!(chunk.start_byte, next);
                 let start = usize::try_from(next - carry_head).unwrap();
                 let limit = usize::try_from(chunk.end_byte - carry_head).unwrap();
@@ -748,6 +750,655 @@ async fn native_checkpoint_file_failure_refuses_exec_before_extract_and_keeps_ol
     daemon.stop_run(run.id).await;
 }
 
+#[tokio::test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one live PTY transcript fixes both reply and ordinary input ranges across two upgrade attempts"
+)]
+async fn native_reply_exec_refusal_preserves_live_query_and_input_order() {
+    // Fund the ordinary handoff envelope but deliberately underfund the
+    // live terminal archive. The same configured daemon can retry after
+    // the opt-in Run has been closed and no longer needs its parser.
+    let mut daemon = Daemon::with_resources(true, Some(r#"{"handoff_bytes":4096}"#)).await;
+    let daemon_pid = daemon.child.id();
+    let original_runtime = daemon.client.runtime_info().await.unwrap();
+    let mut launch = seed_pressure_spec();
+    launch.initial_size = TerminalSize { rows: 24, cols: 80 };
+    launch.terminal_replies = Some(TerminalReplyProfile::NativeDsrDa);
+    launch.args[2] = r"
+import os, tty
+tty.setraw(0)
+os.write(1, b'READY')
+commands = {b'a': b'\x1b[c', b's': b'\x1b[3;7H\x1b[6', b'f': b'n'}
+while byte := os.read(0, 1):
+    os.write(1, commands.get(byte, byte))
+"
+    .into();
+    let run = daemon.client.start(launch).await.unwrap();
+    let other = daemon.client.start(seed_pressure_spec()).await.unwrap();
+    expect_raw_output(&daemon.client, run.id, b"READY").await;
+    expect_raw_output(&daemon.client, other.id, b"READY").await;
+    let (view, _) = daemon.client.attach(run.id, 0).await.unwrap();
+    let (neighbour, _) = daemon.client.attach(other.id, 0).await.unwrap();
+
+    assert_eq!(
+        view.input(b"a".to_vec()).await.unwrap().receipt.range,
+        AppliedInputRange {
+            start_byte: 0,
+            end_byte: 1,
+        }
+    );
+    expect_raw_output(&daemon.client, run.id, b"READY\x1b[c\x1b[?1;2c").await;
+    let (_, before) = daemon
+        .client
+        .observe_terminal_replies(run.id, 0)
+        .await
+        .unwrap();
+    assert_eq!(before.process_id, run.pid.unwrap());
+    assert_eq!(
+        before.replies,
+        [TerminalReplyReceipt {
+            query_end_byte: 8,
+            outcome: TerminalReplyOutcome::Applied {
+                applied_range: AppliedInputRange {
+                    start_byte: 1,
+                    end_byte: 8,
+                },
+            },
+        }]
+    );
+
+    assert_eq!(
+        view.input(b"s".to_vec()).await.unwrap().receipt.range,
+        AppliedInputRange {
+            start_byte: 8,
+            end_byte: 9,
+        }
+    );
+    let split = b"READY\x1b[c\x1b[?1;2c\x1b[3;7H\x1b[6";
+    expect_raw_output(&daemon.client, run.id, split).await;
+
+    daemon.sighup();
+    daemon
+        .wait_log("handoff exceeds handoff_bytes; upgrade remains reversible")
+        .await;
+    assert!(daemon.child.try_wait().unwrap().is_none());
+    assert_eq!(daemon.child.id(), daemon_pid);
+    assert_eq!(
+        daemon.client.runtime_info().await.unwrap(),
+        original_runtime
+    );
+    assert_eq!(daemon.client.status(run.id).await.unwrap().pid, run.pid);
+    assert_eq!(daemon.client.status(other.id).await.unwrap().pid, other.pid);
+    let (_, at_split) = daemon
+        .client
+        .observe_terminal_replies(run.id, 0)
+        .await
+        .unwrap();
+    assert_eq!(at_split.through_output_byte, split.len() as u64);
+    assert_eq!(at_split.applied_input_bytes, 9);
+    assert_eq!(at_split.replies, before.replies);
+
+    assert_eq!(
+        view.input(b"f".to_vec()).await.unwrap().receipt.range,
+        AppliedInputRange {
+            start_byte: 9,
+            end_byte: 10,
+        }
+    );
+    let completed = b"READY\x1b[c\x1b[?1;2c\x1b[3;7H\x1b[6n\x1b[3;7R";
+    expect_raw_output(&daemon.client, run.id, completed).await;
+    let (_, after) = daemon
+        .client
+        .observe_terminal_replies(run.id, 0)
+        .await
+        .unwrap();
+    assert_eq!(after.process_id, before.process_id);
+    assert_eq!(after.applied_input_bytes, 16);
+    assert_eq!(after.replies.len(), 2);
+    assert_eq!(after.replies[0], before.replies[0]);
+    assert_eq!(
+        after.replies[1],
+        TerminalReplyReceipt {
+            query_end_byte: split.len() as u64 + 1,
+            outcome: TerminalReplyOutcome::Applied {
+                applied_range: AppliedInputRange {
+                    start_byte: 10,
+                    end_byte: 16,
+                },
+            },
+        }
+    );
+    let manual_reply_shaped = b"\x1b[9;10R";
+    assert_eq!(
+        view.input(manual_reply_shaped.to_vec())
+            .await
+            .unwrap()
+            .receipt
+            .range,
+        AppliedInputRange {
+            start_byte: 16,
+            end_byte: 23,
+        }
+    );
+    expect_raw_output(
+        &daemon.client,
+        run.id,
+        &[completed.as_slice(), manual_reply_shaped].concat(),
+    )
+    .await;
+    let (_, final_replies) = daemon
+        .client
+        .observe_terminal_replies(run.id, 0)
+        .await
+        .unwrap();
+    assert_eq!(final_replies.replies, after.replies);
+    assert_eq!(final_replies.applied_input_bytes, 23);
+    assert_eq!(
+        neighbour.input(b"z".to_vec()).await.unwrap().receipt.range,
+        AppliedInputRange {
+            start_byte: 0,
+            end_byte: 1,
+        }
+    );
+    expect_raw_output(&daemon.client, other.id, b"READYz").await;
+
+    view.detach().await.unwrap();
+    neighbour.detach().await.unwrap();
+    daemon.stop_run(run.id).await;
+    let (_, closed_before) = daemon
+        .client
+        .observe_terminal_replies(run.id, 0)
+        .await
+        .unwrap();
+    assert_eq!(closed_before, final_replies);
+    daemon.sighup();
+    daemon
+        .wait_log("adopted inherited listener for handoff")
+        .await;
+    let (_, closed_after) = daemon
+        .client
+        .observe_terminal_replies(run.id, 0)
+        .await
+        .unwrap();
+    assert_eq!(
+        closed_after, closed_before,
+        "same-incarnation closed reply evidence disappeared"
+    );
+    assert_eq!(daemon.child.id(), daemon_pid);
+    assert_eq!(
+        daemon.client.runtime_info().await.unwrap(),
+        original_runtime
+    );
+    assert_eq!(daemon.client.status(other.id).await.unwrap().pid, other.pid);
+    assert_eq!(
+        daemon
+            .client
+            .input(other.id, b"w".to_vec())
+            .await
+            .unwrap()
+            .receipt
+            .range,
+        AppliedInputRange {
+            start_byte: 1,
+            end_byte: 2,
+        }
+    );
+    expect_raw_output(&daemon.client, other.id, b"READYzw").await;
+    daemon.stop_run(other.id).await;
+}
+
+#[tokio::test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "the same transcript binds the parser cut, original PID, and ordered input across actual exec"
+)]
+async fn native_active_reply_owner_survives_exec_mid_query() {
+    use ctxmux_protocol::{InputCursorPolicy, InputOperationKey, RecoverableInput};
+
+    let daemon = Daemon::new(true).await;
+    let runtime = daemon.client.runtime_info().await.unwrap();
+    let mut launch = seed_pressure_spec();
+    launch.initial_size = TerminalSize { rows: 4, cols: 9 };
+    launch.terminal_replies = Some(TerminalReplyProfile::NativeDsrDa);
+    launch.args[2] = r"
+import os, tty
+tty.setraw(0)
+os.write(1, b'READY')
+commands = {
+    b'a': b'\x1b[c',
+    b'g': b'\x1b[?47h\x1b[2;4r\x1b[?6h\x1b[1;4H\x1b[2;34m\x1b7\x1b[2;8HT',
+    b's': b'\x1b[?47l\x1b[0m\x1b[3;5H\x1b[6',
+    b'f': b'n',
+    b'r': b'\x1b[?47h\x1b[2;4r\x1b8\x1b[6n\x1b[1;2HZ',
+}
+while byte := os.read(0, 1):
+    os.write(1, commands.get(byte, byte))
+"
+    .into();
+    let run = daemon.client.start(launch).await.unwrap();
+    let neighbour = daemon.client.start(seed_pressure_spec()).await.unwrap();
+    expect_raw_output(&daemon.client, neighbour.id, b"READY").await;
+    expect_raw_output(&daemon.client, run.id, b"READY").await;
+    let command = |key, expected_byte, cursor_policy, byte| RecoverableInput {
+        daemon_instance: runtime.daemon_instance_id.clone(),
+        operation_key: InputOperationKey::new(key).unwrap(),
+        id: run.id,
+        expected_byte,
+        cursor_policy,
+        data: vec![byte],
+    };
+    let first = command("historical-query", 0, InputCursorPolicy::Exact, b'a');
+    let original_receipt = daemon
+        .client
+        .recoverable_input(first.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        original_receipt.receipt,
+        AppliedInputRange {
+            start_byte: 0,
+            end_byte: 1
+        }
+    );
+    let (view, _) = daemon.client.attach(run.id, 0).await.unwrap();
+    let mut raw = b"READY\x1b[c\x1b[?1;2c".to_vec();
+    expect_raw_output(&daemon.client, run.id, &raw).await;
+    assert_eq!(
+        view.input(b"g".to_vec()).await.unwrap().receipt.range,
+        AppliedInputRange {
+            start_byte: 8,
+            end_byte: 9
+        }
+    );
+    raw.extend_from_slice(b"\x1b[?47h\x1b[2;4r\x1b[?6h\x1b[1;4H\x1b[2;34m\x1b7\x1b[2;8HT");
+    expect_raw_output(&daemon.client, run.id, &raw).await;
+    view.resize(TerminalSize { rows: 4, cols: 6 })
+        .await
+        .unwrap();
+    assert_eq!(
+        view.input(b"s".to_vec()).await.unwrap().receipt.range,
+        AppliedInputRange {
+            start_byte: 9,
+            end_byte: 10
+        }
+    );
+    raw.extend_from_slice(b"\x1b[?47l\x1b[0m\x1b[3;5H\x1b[6");
+    let cut = raw.len() as u64;
+    expect_raw_output(&daemon.client, run.id, &raw).await;
+    let (_, before) = daemon
+        .client
+        .observe_terminal_replies(run.id, 0)
+        .await
+        .unwrap();
+    assert_eq!(before.through_output_byte, cut);
+    assert_eq!(before.replies.len(), 1);
+    assert_eq!(before.applied_input_bytes, 10);
+
+    daemon.sighup();
+    daemon
+        .wait_log("adopted inherited listener for handoff")
+        .await;
+    assert_eq!(daemon.client.runtime_info().await.unwrap(), runtime);
+    assert_eq!(daemon.client.status(run.id).await.unwrap().pid, run.pid);
+    assert_eq!(
+        daemon.client.status(neighbour.id).await.unwrap().pid,
+        neighbour.pid
+    );
+    expect_raw_output(&daemon.client, run.id, &raw).await;
+    let (_, adopted) = daemon
+        .client
+        .observe_terminal_replies(run.id, 0)
+        .await
+        .unwrap();
+    assert_eq!(adopted, before);
+    assert_eq!(
+        daemon
+            .client
+            .recoverable_input(first)
+            .await
+            .unwrap()
+            .receipt,
+        original_receipt.receipt
+    );
+    assert_eq!(
+        daemon
+            .client
+            .input(neighbour.id, b"z".to_vec())
+            .await
+            .unwrap()
+            .receipt
+            .range,
+        AppliedInputRange {
+            start_byte: 0,
+            end_byte: 1
+        }
+    );
+    expect_raw_output(&daemon.client, neighbour.id, b"READYz").await;
+
+    let (view, _) = daemon.client.attach(run.id, cut).await.unwrap();
+    assert_eq!(
+        view.input(b"f".to_vec()).await.unwrap().receipt.range,
+        AppliedInputRange {
+            start_byte: 10,
+            end_byte: 11
+        }
+    );
+    raw.extend_from_slice(b"n\x1b[3;5R");
+    expect_raw_output(&daemon.client, run.id, &raw).await;
+    let (_, completed) = daemon
+        .client
+        .observe_terminal_replies(run.id, cut)
+        .await
+        .unwrap();
+    assert_eq!(
+        completed.replies,
+        [TerminalReplyReceipt {
+            query_end_byte: cut + 1,
+            outcome: TerminalReplyOutcome::Applied {
+                applied_range: AppliedInputRange {
+                    start_byte: 11,
+                    end_byte: 17
+                },
+            },
+        }]
+    );
+    let follow = command(
+        "after-reply",
+        11,
+        InputCursorPolicy::AllowTerminalReplies,
+        b'x',
+    );
+    assert_eq!(
+        daemon
+            .client
+            .recoverable_input(follow)
+            .await
+            .unwrap()
+            .receipt,
+        AppliedInputRange {
+            start_byte: 17,
+            end_byte: 18
+        }
+    );
+    raw.push(b'x');
+
+    view.resize(TerminalSize { rows: 4, cols: 9 })
+        .await
+        .unwrap();
+    assert_eq!(
+        view.input(b"r".to_vec()).await.unwrap().receipt.range,
+        AppliedInputRange {
+            start_byte: 18,
+            end_byte: 19
+        }
+    );
+    raw.extend_from_slice(b"\x1b[?47h\x1b[2;4r\x1b8\x1b[6n\x1b[1;2HZ\x1b[2;4R");
+    expect_raw_output(&daemon.client, run.id, &raw).await;
+    let (_, reports) = daemon
+        .client
+        .observe_terminal_replies(run.id, 0)
+        .await
+        .unwrap();
+    assert_eq!(reports.process_id, run.pid.unwrap());
+    assert_eq!(reports.replies.len(), 3);
+    assert_eq!(reports.replies[0], before.replies[0]);
+    assert_eq!(reports.replies[1], completed.replies[0]);
+    assert_eq!(reports.applied_input_bytes, 25);
+    let (terminal, snapshot) = daemon.client.attach_terminal(run.id, 0).await.unwrap();
+    let parser = restore(&snapshot);
+    let screen = parser.screen();
+    assert!(screen.alternate_screen());
+    assert_eq!(screen.cell(2, 7).unwrap().contents(), "T");
+    let saved_style = screen.cell(1, 1).unwrap();
+    assert_eq!(saved_style.contents(), "Z");
+    assert!(saved_style.faint());
+    assert_eq!(saved_style.fgcolor(), vt100::Color::Idx(4));
+    terminal.detach().await.unwrap();
+    view.detach().await.unwrap();
+    daemon.stop_run(run.id).await;
+    daemon.stop_run(neighbour.id).await;
+}
+
+#[tokio::test]
+async fn native_exec_refuses_geometry_drift_until_the_owner_confirms_resize() {
+    let daemon = Daemon::new(true).await;
+    let mut launch = seed_pressure_spec();
+    launch.terminal_replies = Some(TerminalReplyProfile::NativeDsrDa);
+    launch.args[2] = r"
+import fcntl, os, struct, termios, tty
+tty.setraw(0)
+os.write(1, b'READY')
+while byte := os.read(0, 1):
+    if byte == b'g':
+        fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack('HHHH', 3, 17, 0, 0))
+        os.write(1, b'SIZE')
+    elif byte == b'q':
+        os.write(1, b'\x1b[c')
+    else:
+        os.write(1, byte)
+"
+    .into();
+    let run = daemon.client.start(launch).await.unwrap();
+    expect_raw_output(&daemon.client, run.id, b"READY").await;
+    let (view, _) = daemon.client.attach(run.id, 0).await.unwrap();
+    view.input(b"g".to_vec()).await.unwrap();
+    expect_raw_output(&daemon.client, run.id, b"READYSIZE").await;
+
+    daemon.sighup();
+    daemon
+        .wait_log("terminal geometry differs from its live PTY at handoff")
+        .await;
+    assert_eq!(daemon.client.status(run.id).await.unwrap().pid, run.pid);
+    view.input(b"q".to_vec()).await.unwrap();
+    expect_raw_output(&daemon.client, run.id, b"READYSIZE\x1b[c\x1b[?1;2c").await;
+    view.resize(TerminalSize { rows: 3, cols: 17 })
+        .await
+        .unwrap();
+
+    daemon.sighup();
+    daemon
+        .wait_log("adopted inherited listener for handoff")
+        .await;
+    assert_eq!(daemon.client.status(run.id).await.unwrap().pid, run.pid);
+    daemon.client.input(run.id, b"q".to_vec()).await.unwrap();
+    expect_raw_output(
+        &daemon.client,
+        run.id,
+        b"READYSIZE\x1b[c\x1b[?1;2c\x1b[c\x1b[?1;2c",
+    )
+    .await;
+    daemon.stop_run(run.id).await;
+}
+
+#[tokio::test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "the same two real PTYs prove the allowed gap, exact retry and refusals"
+)]
+async fn recoverable_input_only_crosses_own_applied_terminal_replies() {
+    use ctxmux_client::ClientError;
+    use ctxmux_protocol::{
+        CommandDisposition, ErrorCode, InputCursorPolicy, InputOperationKey, RecoverableInput,
+    };
+
+    let daemon = Daemon::new(false).await;
+    let mut launch = seed_pressure_spec();
+    launch.terminal_replies = Some(TerminalReplyProfile::NativeDsrDa);
+    launch.args[2] = r"
+import os, tty
+tty.setraw(0)
+os.write(1, b'READY')
+while byte := os.read(0, 1):
+    os.write(1, b'\x1b[c\x1b[3;7H\x1b[6n' if byte == b'a' else byte)
+"
+    .into();
+    let run = daemon.client.start(launch).await.unwrap();
+    let neighbour = daemon.client.start(seed_pressure_spec()).await.unwrap();
+    expect_raw_output(&daemon.client, run.id, b"READY").await;
+    expect_raw_output(&daemon.client, neighbour.id, b"READY").await;
+    let instance = daemon.client.daemon_instance().await.unwrap();
+    let operation = |key, id, expected_byte, cursor_policy, byte| RecoverableInput {
+        daemon_instance: instance,
+        operation_key: InputOperationKey::new(key).unwrap(),
+        id,
+        expected_byte,
+        cursor_policy,
+        data: vec![byte],
+    };
+    let first = operation("phase-one", run.id, 0, InputCursorPolicy::Exact, b'a');
+    let second = operation(
+        "phase-two",
+        run.id,
+        1,
+        InputCursorPolicy::AllowTerminalReplies,
+        b'b',
+    );
+    assert_eq!(
+        daemon
+            .client
+            .recoverable_input(first)
+            .await
+            .unwrap()
+            .receipt,
+        AppliedInputRange {
+            start_byte: 0,
+            end_byte: 1
+        }
+    );
+    let exchange = b"\x1b[c\x1b[3;7H\x1b[6n\x1b[?1;2c\x1b[3;7R";
+    let mut original_output = [b"READY".as_slice(), exchange].concat();
+    expect_raw_output(&daemon.client, run.id, &original_output).await;
+    let (_, observed) = daemon
+        .client
+        .observe_terminal_replies(run.id, 0)
+        .await
+        .unwrap();
+    assert_eq!(observed.process_id, run.pid.unwrap());
+    assert_eq!(observed.applied_input_bytes, 14);
+    assert_eq!(
+        observed
+            .replies
+            .iter()
+            .map(|reply| reply.outcome.clone())
+            .collect::<Vec<_>>(),
+        [
+            TerminalReplyOutcome::Applied {
+                applied_range: AppliedInputRange {
+                    start_byte: 1,
+                    end_byte: 8
+                }
+            },
+            TerminalReplyOutcome::Applied {
+                applied_range: AppliedInputRange {
+                    start_byte: 8,
+                    end_byte: 14
+                }
+            }
+        ]
+    );
+
+    let assert_rejected = |error, code| {
+        let ClientError::ControlRejected { failure } = error else {
+            panic!("expected typed input rejection, got {error:?}");
+        };
+        assert_eq!(failure.error.code, code);
+        assert_eq!(failure.disposition, CommandDisposition::NotApplied);
+    };
+    let strict = operation("strict", run.id, 1, InputCursorPolicy::Exact, b'x');
+    assert_rejected(
+        daemon.client.recoverable_input(strict).await.unwrap_err(),
+        ErrorCode::InputCursorMismatch,
+    );
+    let accepted = daemon
+        .client
+        .recoverable_input(second.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        accepted.receipt,
+        AppliedInputRange {
+            start_byte: 14,
+            end_byte: 15
+        }
+    );
+    let retry_client = Client::new(daemon.directory.path().join("ctxmux.sock"));
+    assert_eq!(
+        retry_client
+            .recoverable_input(second.clone())
+            .await
+            .unwrap()
+            .receipt,
+        accepted.receipt
+    );
+    let changed_policy = RecoverableInput {
+        cursor_policy: InputCursorPolicy::Exact,
+        ..second
+    };
+    assert_rejected(
+        retry_client
+            .recoverable_input(changed_policy)
+            .await
+            .unwrap_err(),
+        ErrorCode::InputOperationConflict,
+    );
+
+    // The two later replies cannot cover the intervening ordinary write.
+    daemon.client.input(run.id, b"a".to_vec()).await.unwrap();
+    original_output.push(b'b');
+    original_output.extend_from_slice(exchange);
+    expect_raw_output(&daemon.client, run.id, &original_output).await;
+    let gap = operation(
+        "human-gap",
+        run.id,
+        15,
+        InputCursorPolicy::AllowTerminalReplies,
+        b'x',
+    );
+    assert_rejected(
+        retry_client.recoverable_input(gap).await.unwrap_err(),
+        ErrorCode::InputCursorMismatch,
+    );
+    daemon
+        .client
+        .input(neighbour.id, b"h".to_vec())
+        .await
+        .unwrap();
+    let cross_run = operation(
+        "other-run",
+        neighbour.id,
+        0,
+        InputCursorPolicy::AllowTerminalReplies,
+        b'x',
+    );
+    assert_rejected(
+        retry_client.recoverable_input(cross_run).await.unwrap_err(),
+        ErrorCode::InputCursorMismatch,
+    );
+    assert_eq!(daemon.client.status(run.id).await.unwrap().pid, run.pid);
+    assert_eq!(
+        daemon.client.status(neighbour.id).await.unwrap().pid,
+        neighbour.pid
+    );
+    expect_raw_output(&daemon.client, run.id, &original_output).await;
+    expect_raw_output(&daemon.client, neighbour.id, b"READYh").await;
+    daemon.stop_run(run.id).await;
+    daemon.stop_run(neighbour.id).await;
+}
+
+async fn expect_raw_output(client: &Client, id: RunId, expected: &[u8]) {
+    timeout(Duration::from_secs(5), async {
+        while client.status(id).await.unwrap().latest_output_bytes < expected.len() as u64 {
+            sleep(Duration::from_millis(10)).await;
+        }
+        let (view, snapshot) = client.attach(id, 0).await.unwrap();
+        view.detach().await.unwrap();
+        assert_eq!(replay_bytes(&snapshot.replay.chunks), expected);
+    })
+    .await
+    .unwrap();
+}
+
 fn seed_pressure_spec() -> RunSpec {
     let mut launch = spec(false);
     launch.args = vec![
@@ -917,7 +1568,7 @@ async fn native_local_seed_pressure_preserves_two_original_runs_and_raw_controls
         assert_eq!(range.end_byte - range.start_byte, 1);
         timeout(Duration::from_secs(5), async {
             loop {
-                if let Some(RunEvent::Output { chunk }) = view.next_event().await.unwrap() {
+                if let Some(RunEvent::Output { chunk, .. }) = view.next_event().await.unwrap() {
                     assert_eq!(chunk.start_byte, 5);
                     assert_eq!(chunk.end_byte, 6);
                     assert_eq!(chunk.data, b"Z");
@@ -954,4 +1605,55 @@ async fn native_local_seed_pressure_preserves_two_original_runs_and_raw_controls
     assert_eq!(daemon.client.runtime_info().await.unwrap(), runtime);
     raw.detach().await.unwrap();
     daemon.stop_run(first.id).await;
+}
+
+#[tokio::test]
+async fn unattached_device_status_uses_the_original_run_and_exact_byte_range() {
+    let daemon = Daemon::new(false).await;
+    let mut launch = seed_pressure_spec();
+    launch.terminal_replies = Some(TerminalReplyProfile::XtermSixelIdentity);
+    launch.args[2] = r"
+import os, tty
+tty.setraw(0)
+os.write(1, b'READY\x1b[5n')
+while byte := os.read(0, 1):
+    os.write(1, byte)
+"
+    .into();
+    let run = daemon.client.start(launch).await.unwrap();
+    let raw = b"READY\x1b[5n\x1b[0n";
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let status = daemon.client.status(run.id).await.unwrap();
+            assert_eq!(status.pid, run.pid);
+            assert_eq!(status.attachments, 0);
+            if status.latest_output_bytes >= raw.len() as u64 {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("status reply reaches the original unattached PTY");
+    expect_raw_output(&daemon.client, run.id, raw).await;
+    let (_, observation) = daemon
+        .client
+        .observe_terminal_replies(run.id, 0)
+        .await
+        .unwrap();
+    assert_eq!(observation.process_id, run.pid.unwrap());
+    assert_eq!(observation.applied_input_bytes, 4);
+    assert_eq!(
+        observation.replies,
+        [TerminalReplyReceipt {
+            query_end_byte: 9,
+            outcome: TerminalReplyOutcome::Applied {
+                applied_range: AppliedInputRange {
+                    start_byte: 0,
+                    end_byte: 4
+                }
+            }
+        }]
+    );
+    daemon.stop_run(run.id).await;
 }

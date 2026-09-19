@@ -121,7 +121,9 @@ use crate::persistence::{
 };
 use crate::qualification_stats::{Gauge as QualificationGauge, QualificationStats};
 use crate::retention::{RetentionBudget, RetentionVictim};
-use crate::terminal_checkpoint::{StoredCheckpoint, TerminalModel, derive_terminal};
+use crate::terminal_checkpoint::{
+    HandoffTerminal, ReplyTerminalCut, StoredCheckpoint, TerminalModel, derive_terminal,
+};
 use crate::tmux::{
     BoundedLineRead, ControlItem, ControlParser, SocketIdentity as TmuxSocketIdentity,
 };
@@ -315,7 +317,7 @@ pub async fn serve_configured(
         )
         .await;
     };
-    let handoff = match handoff_fd {
+    let mut handoff = match handoff_fd {
         Some(fd) => Some(
             crate::handoff::read_manifest(fd, resources.handoff_bytes)
                 .map_err(|source| ServerError::io("<handoff-fd>", source))?,
@@ -327,7 +329,7 @@ pub async fn serve_configured(
             .as_ref()
             .map_or(resources, |manifest| manifest.resources),
     )?;
-    let manager = if let Some(manifest) = &handoff {
+    let manager = if let Some(manifest) = &mut handoff {
         // Incoming exec-in-place image: reuse the handed-off epoch, exclude
         // the still-live Run set from reconciliation, and adopt the inherited
         // state-lock descriptor rather than re-locking. Each raw fd number in
@@ -336,21 +338,7 @@ pub async fn serve_configured(
         // map. The listener fd is intentionally left untouched: it is wrapped
         // later inside `serve_with_persistence_manager`/`adopt_listener`.
         let live_set: HashSet<RunId> = manifest.runs.iter().map(|run| run.run_id).collect();
-        let mut adopt: HashMap<RunId, (OwnedFd, u32, HandoffInputState, u64)> =
-            HashMap::with_capacity(manifest.runs.len());
-        for run in &manifest.runs {
-            let master = ctxmux_inherited_fd::claim_inherited_process_fd(run.master_fd)
-                .map_err(|source| ServerError::io("<handoff master fd>", source))?;
-            adopt.insert(
-                run.run_id,
-                (
-                    master,
-                    run.child_pid,
-                    run.input_state.clone(),
-                    run.resize_revision,
-                ),
-            );
-        }
+        let adopt = InheritedNativeRun::claim(&mut manifest.runs)?;
         let hint = HandoffHint {
             epoch: manifest.epoch.clone(),
             live_set,
@@ -382,8 +370,8 @@ pub async fn serve_configured(
                 recovered,
                 stats,
                 adopt,
-                manifest.stop_operations.clone(),
-                manifest.closed_inputs.clone(),
+                std::mem::take(&mut manifest.stop_operations),
+                std::mem::take(&mut manifest.closed_inputs),
             )
             .map_err(|error| ServerError::Adopt(error.message))?,
         )
@@ -1379,7 +1367,12 @@ fn perform_exec_upgrade(
         }));
     }
     let stop_operations = snapshot_stop_operations_for_upgrade(manager)?;
-    let retained = manager.registry.snapshot();
+    let retained: HashMap<_, _> = manager
+        .registry
+        .snapshot()
+        .into_iter()
+        .map(|run| (run.id, run))
+        .collect();
     let closed_input_receipts = manager
         .registry
         .snapshot_closed_input()
@@ -1446,13 +1439,32 @@ fn perform_exec_upgrade(
                     "durable state requires recovery; live ownership was preserved".to_owned(),
                 );
             }
-            let retained_ids: HashSet<_> = retained.iter().map(|run| run.id).collect();
-            if live.iter().any(|run| !retained_ids.contains(&run.run_id)) {
-                return Err("handoff native owner contains an unpublished Run".to_owned());
-            }
+            let transferred = live
+                .iter()
+                .map(|entry| {
+                    owner_cancellation.check()?;
+                    let run = retained
+                        .get(&entry.run_id)
+                        .ok_or("handoff native owner contains an unpublished Run")?;
+                    let terminal = run
+                        .uses_native_terminal_replies()
+                        .then_some(ReplyTerminalCut {
+                            run,
+                            reply_through: entry.input_state.terminal_replies.through_output_byte,
+                        });
+                    Ok(crate::handoff::HandoffRun {
+                        run_id: entry.run_id,
+                        resize_revision: entry.resize_revision,
+                        child_pid: entry.child_pid,
+                        master_fd: entry.master_fd,
+                        input_state: entry.input_state.clone(),
+                        terminal,
+                    })
+                })
+                .collect::<Result<Vec<_>, String>>()?;
             let live_ids: HashSet<_> = live.iter().map(|run| run.run_id).collect();
             let mut closed_inputs = closed_input_receipts;
-            for run in &retained {
+            for run in retained.values() {
                 if live_ids.contains(&run.id) {
                     continue;
                 }
@@ -1472,15 +1484,7 @@ fn perform_exec_upgrade(
                 epoch,
                 listener_fd,
                 state_lock_fd,
-                live.iter()
-                    .map(|run| crate::handoff::HandoffRun {
-                        run_id: run.run_id,
-                        resize_revision: run.resize_revision,
-                        child_pid: run.child_pid,
-                        master_fd: run.master_fd,
-                        input_state: run.input_state.clone(),
-                    })
-                    .collect(),
+                transferred,
                 stop_operations,
                 closed_inputs,
                 resources,
@@ -1490,7 +1494,8 @@ fn perform_exec_upgrade(
             manifest
                 .write_preflight(&mut file)
                 .map_err(|error| error.to_string())?;
-            *mutex_lock(&prepared_by_owner) = Some((file, manifest));
+            owner_cancellation.check()?;
+            *mutex_lock(&prepared_by_owner) = Some((file, manifest.all_fds()));
             Ok(())
         }))
         .map_err(|failures| UpgradeAbort::BeforeExtract(ServerError::Shutdown { failures }))?;
@@ -1552,7 +1557,7 @@ fn perform_exec_upgrade(
     live.finish(HandoffDecision::Commit)
         .map_err(|failures| UpgradeAbort::AfterExtract(ServerError::Shutdown { failures }))?;
 
-    let (handoff_file, manifest) = mutex_lock(&prepared)
+    let (handoff_file, inherited_fds) = mutex_lock(&prepared)
         .take()
         .expect("successful parking completed manifest preflight");
     let read_fd = handoff_file.as_raw_fd();
@@ -1560,7 +1565,7 @@ fn perform_exec_upgrade(
     // Clear CLOEXEC LAST, immediately before execve, on exactly the fds that
     // must survive: the manifest's fds ([listener, state_lock, ...masters]) plus
     // the handoff manifest file. Nothing else.
-    for fd in manifest.all_fds() {
+    for fd in inherited_fds {
         ctxmux_inherited_fd::clear_cloexec(fd).map_err(|source| {
             UpgradeAbort::AfterExtract(ServerError::io("<handoff fd cloexec>", source))
         })?;
@@ -2561,6 +2566,10 @@ impl RunManager {
                 ctxmux_protocol::RUNTIME_CAPABILITY_NATIVE_INPUT_RANGE.to_owned(),
                 1,
             ),
+            (
+                ctxmux_protocol::RUNTIME_CAPABILITY_NATIVE_TERMINAL_REPLIES.to_owned(),
+                ctxmux_protocol::NATIVE_TERMINAL_REPLY_VERSION,
+            ),
             (RUNTIME_CAPABILITY_NATIVE_RECOVERABLE_INPUT.to_owned(), 1),
             (
                 ctxmux_protocol::RUNTIME_CAPABILITY_NATIVE_INPUT_RECEIPT.to_owned(),
@@ -2702,7 +2711,7 @@ impl RunManager {
         persistence: Persistence,
         recovered: Vec<RecoveredRun>,
         qualification_stats: QualificationStats,
-        mut adopt: HashMap<RunId, (OwnedFd, u32, HandoffInputState, u64)>,
+        mut adopt: HashMap<RunId, InheritedNativeRun>,
         stop_operations: Vec<HandoffStopOperation>,
         closed_inputs: Vec<crate::handoff::HandoffClosedInput>,
     ) -> Result<Self, ProtocolError> {
@@ -2729,20 +2738,16 @@ impl RunManager {
             .map(|run| (run.run_id, (run.input_state, run.resize_revision)))
             .collect();
         let mut runs = Vec::with_capacity(recovered.len());
+        let mut registrations = Vec::with_capacity(adopt.len());
         for recovered in recovered {
             let operation_key = recovered.operation_key.clone();
             let durable = persistence.recovered_run_with_output(&recovered);
             let metadata_owner = durable.metadata_bytes_owner();
-            let run = if let Some((master_fd, child_pid, input_state, resize_revision)) =
-                adopt.remove(&recovered.info.id)
-            {
-                Run::readopt(
+            let run = if let Some(native) = adopt.remove(&recovered.info.id) {
+                let (run, registration) = Run::readopt(
                     recovered,
                     durable,
-                    master_fd,
-                    child_pid,
-                    input_state,
-                    resize_revision,
+                    native,
                     native_runs.clone(),
                     terminal_publications.clone(),
                     qualification_stats.clone(),
@@ -2752,7 +2757,9 @@ impl RunManager {
                         incarnation_failure: incarnation_failure.clone(),
                     },
                     retention_budget.clone(),
-                )?
+                )?;
+                registrations.push((run.clone(), registration));
+                run
             } else {
                 let (control, resize_revision) = closed_inputs
                     .remove(&recovered.info.id)
@@ -2781,19 +2788,27 @@ impl RunManager {
             };
             runs.push((operation_key, run, metadata_owner));
         }
+        // These receipts already own control memory in the transferred
+        // incarnation. Fund all live/closed Input, reply and Stop records
+        // before the first adopted reader can enqueue a new terminal reply.
+        let registry = RunRegistry::recovered_with_handoff_and_stats(
+            runs,
+            stop_operations,
+            closed_inputs,
+            qualification_stats.clone(),
+            resources,
+            &native_input_drains,
+            &native_runs.owner_wake(),
+        )?;
+        for (run, registration) in registrations {
+            register_adopted_native_run(&native_runs, registration)?;
+            run.start_retained_terminal();
+        }
         Ok(Self {
             runtime_id: persistence.runtime_id(),
             daemon_instance: persistence.daemon_instance(),
             build_id: runtime_build_id(),
-            registry: RunRegistry::recovered_with_handoff_and_stats(
-                runs,
-                stop_operations,
-                closed_inputs,
-                qualification_stats.clone(),
-                resources,
-                &native_input_drains,
-                &native_runs.owner_wake(),
-            )?,
+            registry,
             creation_flights,
             unpublished_cleanups: UnpublishedCleanupOwner::with_slots(
                 qualification_stats.clone(),
@@ -4523,6 +4538,49 @@ enum ResizeWait {
     Control,
 }
 
+fn register_adopted_native_run(
+    owner: &NativeRuntimeOwner,
+    registration: NativeRunRegistration,
+) -> Result<(), ProtocolError> {
+    owner.register(registration).map_err(|error| {
+        let (message, registration) = error.into_parts();
+        drop(registration);
+        spawn_error("register re-adopted native Run owner", message)
+    })
+}
+
+struct InheritedNativeRun {
+    resize_revision: u64,
+    master_fd: OwnedFd,
+    child_pid: u32,
+    input_state: HandoffInputState,
+    terminal: Option<HandoffTerminal>,
+}
+
+impl InheritedNativeRun {
+    fn claim(runs: &mut [handoff::HandoffRun]) -> Result<HashMap<RunId, Self>, ServerError> {
+        let mut adopt = HashMap::with_capacity(runs.len());
+        for run in runs {
+            let master_fd = ctxmux_inherited_fd::claim_inherited_process_fd(run.master_fd)
+                .map_err(|source| ServerError::io("<handoff master fd>", source))?;
+            adopt.insert(
+                run.run_id,
+                InheritedNativeRun {
+                    master_fd,
+                    child_pid: run.child_pid,
+                    input_state: std::mem::replace(
+                        &mut run.input_state,
+                        HandoffInputState::empty(),
+                    ),
+                    terminal: run.terminal.take(),
+                    resize_revision: run.resize_revision,
+                },
+            );
+        }
+        Ok(adopt)
+    }
+}
+
 struct Run {
     id: RunId,
     spec: Option<RunSpec>,
@@ -4605,7 +4663,7 @@ struct LiveEventCursor {
 impl LiveEventCursor {
     fn record(&mut self, event: &RunEvent) {
         match event {
-            RunEvent::Output { chunk } => {
+            RunEvent::Output { chunk, .. } => {
                 self.output_bytes = self.output_bytes.max(chunk.end_byte);
             }
             RunEvent::Gap {
@@ -4796,7 +4854,7 @@ impl LiveEventOwner {
         let memory = prepared.memory;
         if memory.is_none() {
             event = match event {
-                RunEvent::Output { chunk } => RunEvent::Gap {
+                RunEvent::Output { chunk, .. } => RunEvent::Gap {
                     latest_output_bytes: chunk.end_byte,
                     causes: ctxmux_protocol::OutputGapCauses::LIVE_EVENT_PRESSURE,
                 },
@@ -4832,7 +4890,15 @@ impl LiveEventOwner {
 
     fn payload_capacity(event: &RunEvent) -> usize {
         match event {
-            RunEvent::Output { chunk } => chunk.data.capacity(),
+            RunEvent::Output {
+                chunk,
+                terminal_query_end_bytes,
+            } => {
+                chunk.data.capacity()
+                    + terminal_query_end_bytes
+                        .as_ref()
+                        .map_or(0, |ends| ends.capacity() * std::mem::size_of::<u64>())
+            }
             RunEvent::Tmux {
                 event: TmuxRunEvent::SessionRenamed { name },
             } => name.capacity(),
@@ -5309,6 +5375,7 @@ impl Run {
                     env: std::collections::BTreeMap::new(),
                     initial_size: TerminalSize::default(),
                     declared_inputs: Vec::new(),
+                    terminal_replies: None,
                 },
                 lineage: None,
                 persistence_mode: PersistenceMode::MemoryOnly,
@@ -5925,19 +5992,23 @@ impl Run {
     fn readopt(
         recovered: RecoveredRun,
         persistence: PersistentRun,
-        master_fd: OwnedFd,
-        child_pid: u32,
-        input_state: HandoffInputState,
-        resize_revision: u64,
+        native: InheritedNativeRun,
         native_runs: NativeRuntimeOwner,
-
         terminal_publications: TerminalPublicationOwner,
         qualification_stats: QualificationStats,
         input_drains: InputDrainGate,
         wait_failure: NativeWaitFailure,
         retention_budget: RetentionBudget,
-    ) -> Result<Arc<Self>, ProtocolError> {
+    ) -> Result<(Arc<Self>, NativeRunRegistration), ProtocolError> {
         let id = recovered.info.id;
+        let InheritedNativeRun {
+            master_fd,
+            child_pid,
+            input_state,
+            terminal,
+            resize_revision,
+        } = native;
+        let reply_through = input_state.terminal_replies.through_output_byte;
 
         // Derive the reader and writer as independent CLOEXEC dups of the
         // inherited master BEFORE it is moved into the control adapter. Reading
@@ -5999,6 +6070,35 @@ impl Run {
         // `recover_then_publish_on_the_same_cell_panics_the_single_set_contract`
         // in creation.rs.
         let terminal_ordinal = OnceLock::new();
+        let mut output = OutputLog::from_replay(
+            recovered.replay,
+            retention_budget.clone(),
+            recovered.source_gap_after_byte,
+        );
+        let confirmed_size = native_control.confirmed_size();
+        if recovered
+            .info
+            .spec
+            .as_ref()
+            .is_some_and(|spec| spec.terminal_replies.is_some())
+        {
+            output.resize_revision = resize_revision;
+            output.resume_reply_terminal(
+                id,
+                terminal.as_ref(),
+                reply_through,
+                &persistence,
+                confirmed_size,
+            );
+        } else {
+            output = output.recover_terminal(
+                id,
+                &persistence,
+                recovered.info.first_available_byte,
+                confirmed_size,
+                Some(resize_revision),
+            );
+        }
         let run = Arc::new(Self {
             id,
             spec: recovered.info.spec,
@@ -6007,21 +6107,8 @@ impl Run {
             capabilities: recovered.info.capabilities,
             pid: Some(child_pid),
             state: Mutex::new(recovered.info.state),
-            output: crate::native_output::OutputOwner::new(
-                OutputLog::from_replay(
-                    recovered.replay,
-                    retention_budget.clone(),
-                    recovered.source_gap_after_byte,
-                )
-                .recover_terminal(
-                    recovered.info.id,
-                    &persistence,
-                    recovered.info.first_available_byte,
-                    native_control.confirmed_size(),
-                    Some(resize_revision),
-                ),
-            ),
-            incarnation_control: Some(RunControl::Native(native_control)),
+            output: crate::native_output::OutputOwner::new(output),
+            incarnation_control: Some(RunControl::Native(native_control.clone())),
             native_runs: Some(native_runs),
             native_service: Some(native_service::NativeService::new(false)),
             persistence_mode: PersistenceMode::PersistentCapable,
@@ -6044,34 +6131,18 @@ impl Run {
         });
         let run = Self::register_retention(run);
 
-        let registration_control = run
-            .native_control()
-            .expect("re-adopted Run retains native control")
-            .clone();
-        let native_runs = run
-            .native_runs
-            .as_ref()
-            .expect("re-adopted Run retains its daemon-wide owner")
-            .clone();
         let registration = NativeRunRegistration::new(
             &run,
             reader,
             pending_child,
             session,
-            registration_control,
+            native_control,
             wait_failure,
             || {},
             reader_guard,
             waiter_guard,
         );
-        native_runs.register(registration).map_err(|error| {
-            let (message, registration) = error.into_parts();
-            drop(registration);
-            spawn_error("register re-adopted native Run owner", message)
-        })?;
-
-        run.start_retained_terminal();
-        Ok(run)
+        Ok((run, registration))
     }
 
     fn resident_metadata_bytes(&self) -> u64 {
@@ -6296,6 +6367,7 @@ impl Run {
             .begin_recoverable_input_async(
                 operation.operation_key,
                 operation.expected_byte,
+                operation.cursor_policy,
                 operation.data,
             )
             .await?
@@ -6458,7 +6530,7 @@ impl Run {
         } else {
             None
         };
-        self.record_output_locked(data.into(), &mut output, persistence.as_ref());
+        self.record_output_locked(data.into(), &mut output, persistence.as_ref(), None);
         drop(output);
         drop(transition);
         self.retention_budget.reclaim_excess(self.id);
@@ -6471,6 +6543,7 @@ impl Run {
         data: Cow<'_, [u8]>,
         output: &mut OutputLog,
         persistence: Option<&PersistentRun>,
+        mut reply_turn: Option<crate::native_control::TerminalReplyTurn<'_>>,
     ) {
         if data.is_empty() {
             return;
@@ -6480,7 +6553,10 @@ impl Run {
         } else {
             persistence.map_or(0, PersistentRun::retention_protected_from)
         };
-        let (start_byte, end_byte) = output.push_protected(&data, protected);
+        let profile = self.spec.as_ref().and_then(|spec| spec.terminal_replies);
+        let (start_byte, end_byte, terminal_query_end_bytes) =
+            output.push_protected(&data, protected, reply_turn.as_mut().zip(profile));
+        drop(reply_turn);
         output.terminal_pressure(self.id);
         // Raw and geometry publications share this admission lock. Both memory
         // and persistent Runs publish the actual chunk, independently of a
@@ -6496,6 +6572,7 @@ impl Run {
                     bytes => bytes.as_ref().to_vec(),
                 },
             },
+            terminal_query_end_bytes,
         });
         if let Some(durable) = persistence
             && !durable.is_failed()
@@ -6744,6 +6821,12 @@ impl Run {
             return;
         }
         self.events.publish(event());
+    }
+
+    pub(crate) fn uses_native_terminal_replies(&self) -> bool {
+        self.spec
+            .as_ref()
+            .is_some_and(|spec| spec.terminal_replies.is_some())
     }
 
     fn native_control(&self) -> Result<&NativeControlOwner, ProtocolError> {
@@ -7942,6 +8025,37 @@ impl OutputLog {
         self
     }
 
+    fn resume_reply_terminal(
+        &mut self,
+        id: RunId,
+        terminal: Option<&HandoffTerminal>,
+        reply_through: u64,
+        persistence: &PersistentRun,
+        confirmed_size: Option<TerminalSize>,
+    ) {
+        self.terminal = derive_terminal(|| {
+            if reply_through != self.latest_output_bytes
+                || terminal?.resize_revision != self.resize_revision
+            {
+                return None;
+            }
+            TerminalModel::resume(
+                terminal?,
+                confirmed_size?,
+                persistence.load_terminal_checkpoint(id).filter(|saved| {
+                    saved.valid_for(id, self.first_available_byte(), self.latest_output_bytes)
+                }),
+            )
+        })
+        .flatten();
+        if let Some(terminal) = &self.terminal {
+            self.resize_revision = terminal.resize_revision();
+        } else {
+            self.terminal_absence = TerminalCheckpointUnavailableReason::InvalidCheckpoint;
+            self.note_terminal_fault(ctxmux_protocol::NativeTerminalFaultStage::Recovery);
+        }
+    }
+
     fn resize_terminal(&mut self, size: TerminalSize) -> TerminalResize {
         self.resize_revision += 1;
         let through_byte = self.latest_output_bytes;
@@ -8093,7 +8207,7 @@ impl OutputLog {
 
     #[cfg(test)]
     fn push(&mut self, data: Vec<u8>) -> OutputChunk {
-        let (start_byte, end_byte) = self.push_protected(&data, u64::MAX);
+        let (start_byte, end_byte, _) = self.push_protected(&data, u64::MAX, None);
         OutputChunk {
             start_byte,
             end_byte,
@@ -8101,7 +8215,15 @@ impl OutputLog {
         }
     }
 
-    fn push_protected(&mut self, data: &[u8], protected: u64) -> (u64, u64) {
+    fn push_protected(
+        &mut self,
+        data: &[u8],
+        protected: u64,
+        reply_turn: Option<(
+            &mut crate::native_control::TerminalReplyTurn<'_>,
+            ctxmux_protocol::TerminalReplyProfile,
+        )>,
+    ) -> (u64, u64, Option<Vec<u64>>) {
         assert!(
             !data.is_empty(),
             "output chunks must contain at least one byte"
@@ -8132,17 +8254,56 @@ impl OutputLog {
         }
         self.publish_facts();
         // The complete source chunk is admitted before optional derived work.
-        self.derive_terminal(
-            ctxmux_protocol::NativeTerminalFaultStage::Process,
-            |terminal| terminal.process(data),
-        );
+        let terminal_query_end_bytes = if let Some((turn, profile)) = reply_turn {
+            if let Some(queries) = self.derive_terminal(
+                ctxmux_protocol::NativeTerminalFaultStage::Process,
+                |terminal| terminal.process_live_queries(data),
+            ) {
+                let ends = queries
+                    .into_iter()
+                    .filter_map(|(end, query)| {
+                        use ctxmux_protocol::TerminalReplyProfile::{
+                            NativeDsrDa, XtermSixelIdentity,
+                        };
+                        use vt100::DeviceQuery::{
+                            CursorPosition, PrimaryAttributes, SecondaryAttributes,
+                        };
+                        let end_byte = start_byte + end as u64;
+                        let reply = match (profile, query) {
+                            (_, vt100::DeviceQuery::DeviceStatus) => b"\x1b[0n".to_vec(),
+                            (_, CursorPosition { row, col }) => {
+                                format!("\x1b[{};{}R", u32::from(row) + 1, u32::from(col) + 1)
+                                    .into_bytes()
+                            }
+                            (NativeDsrDa, PrimaryAttributes) => b"\x1b[?1;2c".to_vec(),
+                            (XtermSixelIdentity, PrimaryAttributes) => b"\x1b[?62;4;9;22c".to_vec(),
+                            (XtermSixelIdentity, SecondaryAttributes) => b"\x1b[>0;276;0c".to_vec(),
+                            (NativeDsrDa, SecondaryAttributes) => return None,
+                        };
+                        turn.admit(end_byte, reply);
+                        Some(end_byte)
+                    })
+                    .collect();
+                turn.advance(end_byte);
+                Some(ends)
+            } else {
+                turn.lose_coverage(end_byte);
+                None
+            }
+        } else {
+            self.derive_terminal(
+                ctxmux_protocol::NativeTerminalFaultStage::Process,
+                |terminal| terminal.process(data),
+            );
+            None
+        };
         let excess = self
             .retained_bytes
             .saturating_sub(self.budget.per_run_limit());
         let reclaimable = usize::try_from(protected.saturating_sub(self.first_available_byte()))
             .unwrap_or(usize::MAX);
         self.trim_front_bounded(excess, reclaimable);
-        (start_byte, end_byte)
+        (start_byte, end_byte, terminal_query_end_bytes)
     }
 
     /// Trim exactly the requested reclaimable prefix, even inside a block.
@@ -8796,6 +8957,30 @@ async fn execute_request(
                 .await?;
             Ok(Response::InputReceipt { key, outcome })
         }
+        Request::ObserveTerminalReplies {
+            id,
+            after_output_byte,
+        } => {
+            let (run, _archive) = manager.pin_for_read(id).await?;
+            if !run.uses_native_terminal_replies() {
+                return Err(ProtocolError::new(
+                    ErrorCode::UnsupportedCapability,
+                    "Run did not opt into Native terminal replies",
+                ));
+            }
+            let process_id = run.pid.ok_or_else(|| {
+                ProtocolError::new(
+                    ErrorCode::BackendUnavailable,
+                    "Original terminal process identity is unavailable",
+                )
+            })?;
+            let observation = run
+                .native_control()?
+                .observe_terminal_replies(process_id, after_output_byte)
+                .await
+                .map_err(|failure| failure.error)?;
+            Ok(Response::TerminalReplies { observation })
+        }
         Request::Status { id } => Ok(Response::Status {
             run: manager.public_info(id).await?,
         }),
@@ -9147,6 +9332,7 @@ mod tests {
                 cwd: None,
                 env: std::collections::BTreeMap::new(),
                 initial_size: TerminalSize::default(),
+                terminal_replies: None,
                 declared_inputs: vec![RunInputReference {
                     kind: RunInputKind::Context,
                     reference: "r".repeat(reference_bytes),
@@ -9604,13 +9790,16 @@ mod tests {
             incarnation_failure: incarnation.clone(),
         };
 
-        let run = Run::readopt(
+        let (run, registration) = Run::readopt(
             recovered,
             persistence_run,
-            master_fd,
-            child_pid,
-            HandoffInputState::empty(),
-            u64::MAX - 1,
+            super::InheritedNativeRun {
+                master_fd,
+                child_pid,
+                input_state: HandoffInputState::empty(),
+                terminal: None,
+                resize_revision: u64::MAX - 1,
+            },
             native_runs.clone(),
             TerminalPublicationOwner::default(),
             crate::qualification_stats::QualificationStats::default(),
@@ -9619,6 +9808,12 @@ mod tests {
             crate::retention::RetentionBudget::production(),
         )
         .expect("readopt rebinds live control onto the recovered Run");
+        assert_eq!(
+            native_runs.diagnostic_snapshot().registrations,
+            0,
+            "preparing an inherited PTY must not read while other ledgers are still unfunded",
+        );
+        super::register_adopted_native_run(&native_runs, registration).unwrap();
 
         // Snapshot before any I/O so the durable assertion cannot be perturbed
         // by echoed output committing asynchronously.
@@ -10629,6 +10824,7 @@ mod tests {
                 env: BTreeMap::new(),
                 initial_size: TerminalSize::default(),
                 declared_inputs: Vec::new(),
+                terminal_replies: None,
             },
             PersistenceMode::MemoryOnly,
             move || {
@@ -10814,6 +11010,7 @@ mod tests {
             operation_key: ctxmux_protocol::InputOperationKey::new("original-input").unwrap(),
             id: started.id,
             expected_byte: 0,
+            cursor_policy: ctxmux_protocol::InputCursorPolicy::Exact,
             data: b"hello\n".to_vec(),
         };
         let applied = client
@@ -10949,6 +11146,7 @@ mod tests {
                 args: vec!["-c".into(), "stty -echo -onlcr; printf READY; while IFS= read -r line; do printf '%s\\n' \"$line\"; done".into()],
                 cwd: None, env: BTreeMap::new(), initial_size: TerminalSize { rows: 4, cols: 12 },
                 declared_inputs: Vec::new(),
+                terminal_replies: None,
             }).await.unwrap();
             expect_original_raw(client, &run, b"READY").await;
             runs.push(run);
@@ -11119,6 +11317,7 @@ mod tests {
         let baseline = budget.used();
         let before = owner.cursor();
         owner.publish(RunEvent::Output {
+            terminal_query_end_bytes: None,
             chunk: ctxmux_protocol::OutputChunk {
                 start_byte: 0,
                 end_byte: 2,
@@ -11269,6 +11468,7 @@ mod tests {
                 args: vec!["-c".into(), "stty -echo -onlcr; printf READY; while IFS= read -r line; do printf '%s\n' \"$line\"; done".into()],
                 cwd: None, env: BTreeMap::new(), initial_size: TerminalSize { rows: 4, cols: 12 },
                 declared_inputs: Vec::new(),
+                terminal_replies: None,
             }).await.unwrap();
             expect_original_raw(&server.client, &run, b"READY").await;
             runs.push(run);
@@ -11882,7 +12082,7 @@ mod tests {
                 let mut observed = Vec::new();
                 loop {
                     match attachment.next_event().await.unwrap().unwrap() {
-                        RunEvent::Output { chunk } => observed.extend(chunk.data),
+                        RunEvent::Output { chunk, .. } => observed.extend(chunk.data),
                         RunEvent::ServiceChanged { .. } => {}
                         event => panic!("unexpected live event during preflight: {event:?}"),
                     }
@@ -12073,7 +12273,7 @@ mod tests {
                     .windows(bytes.len() - 1)
                     .any(|part| part == &bytes[..bytes.len() - 1])
                 {
-                    if let RunEvent::Output { chunk } =
+                    if let RunEvent::Output { chunk, .. } =
                         attachment.next_event().await.unwrap().unwrap()
                     {
                         observed.extend(chunk.data);
@@ -12717,7 +12917,7 @@ mod tests {
             .expect("post-snapshot output arrives")
             .expect("read post-snapshot output")
             .expect("attachment stays live");
-        let RunEvent::Output { chunk } = event else {
+        let RunEvent::Output { chunk, .. } = event else {
             panic!("expected post-snapshot output, got {event:?}");
         };
         assert_eq!(
@@ -12811,6 +13011,7 @@ mod tests {
                     env: BTreeMap::new(),
                     initial_size: TerminalSize::default(),
                     declared_inputs: Vec::new(),
+                    terminal_replies: None,
                 },
                 move || {
                     wait_reached_tx.send(()).expect("publish wait barrier");
@@ -12841,7 +13042,7 @@ mod tests {
                 .expect("final output event arrives")
                 .expect("read final output event")
                 .expect("attachment remains live for final output");
-        let RunEvent::Output { chunk } = output else {
+        let RunEvent::Output { chunk, .. } = output else {
             panic!("expected final output before exit, got {output:?}");
         };
         assert_eq!(chunk.data, b"FINAL-AFTER-WAIT");
@@ -12999,6 +13200,7 @@ mod tests {
             env: BTreeMap::new(),
             initial_size: TerminalSize::default(),
             declared_inputs: Vec::new(),
+            terminal_replies: None,
         }
     }
 
@@ -13281,6 +13483,7 @@ mod tests {
             operation_key: ctxmux_protocol::InputOperationKey::new("held-public-owner").unwrap(),
             id: runs[0].id,
             expected_byte: 0,
+            cursor_policy: ctxmux_protocol::InputCursorPolicy::Exact,
             data: b"not-replayed".to_vec(),
         };
         let input_client = clients[0].clone();
@@ -13372,6 +13575,7 @@ mod tests {
                     env: BTreeMap::new(),
                     initial_size: TerminalSize { rows: 4, cols: 12 },
                     declared_inputs: Vec::new(),
+                    terminal_replies: None,
                 })
                 .await
                 .unwrap();
@@ -13425,15 +13629,21 @@ mod tests {
             reported.terminal_fault,
             Some(ctxmux_protocol::NativeTerminalFault {
                 stage: ctxmux_protocol::NativeTerminalFaultStage::Process,
-                through_byte: b"A:READY\nA:!\n".len() as u64,
+                through_byte: b"A:READY\nA:!\n\x1b[c".len() as u64,
             })
         );
         reported
     }
 
-    async fn start_derivation_fault_runs(clients: &[Client; 2]) -> Vec<RunInfo> {
+    async fn start_derivation_fault_runs(
+        clients: &[Client; 2],
+        first_replies: bool,
+        query_fence: Option<&std::path::Path>,
+    ) -> Vec<RunInfo> {
         let mut runs = Vec::new();
         for (name, client) in ["A", "B"].into_iter().zip(clients) {
+            let native_replies = first_replies && name == "A";
+            let query = if native_replies { r"\x1b[c" } else { "" };
             let script = format!(
                 "import os,signal,termios\n\
                  a=termios.tcgetattr(0);a[3]&=~(termios.ICANON|termios.ECHO);a[3]|=termios.ISIG\n\
@@ -13442,17 +13652,29 @@ mod tests {
                  name={name:?}.encode()\n\
                  def interrupt(s,f):\n os.write(1,name+b':CTRL_C\\n');raise SystemExit(0)\n\
                  signal.signal(signal.SIGINT,interrupt)\n\
+                 def query(s,f):\n os.write(1,b'\\x1b[3;7H\\x1b[6n\\x1b[c')\n with open(os.environ['REPLY_FIXTURE_FENCE'],'wb'):pass\n\
+                 if 'REPLY_FIXTURE_FENCE' in os.environ:signal.signal(signal.SIGUSR1,query)\n\
                  os.write(1,name+b':READY\\n')\n\
-                 while True:\n b=os.read(0,1)\n if not b:break\n os.write(1,name+b':'+b+b'\\n')\n"
+                 while True:\n b=os.read(0,1)\n if not b:break\n os.write(1,name+b':'+b+b'\\n'+(b'{query}' if b==b'!' else b''))\n"
             );
             let run = client
                 .start(RunSpec {
                     program: "/usr/bin/python3".to_owned(),
                     args: vec!["-u".to_owned(), "-c".to_owned(), script],
                     cwd: None,
-                    env: BTreeMap::new(),
+                    env: query_fence
+                        .filter(|_| native_replies)
+                        .map(|path| {
+                            BTreeMap::from([(
+                                "REPLY_FIXTURE_FENCE".to_owned(),
+                                path.to_string_lossy().into_owned(),
+                            )])
+                        })
+                        .unwrap_or_default(),
                     initial_size: TerminalSize { rows: 4, cols: 12 },
                     declared_inputs: Vec::new(),
+                    terminal_replies: native_replies
+                        .then_some(ctxmux_protocol::TerminalReplyProfile::NativeDsrDa),
                 })
                 .await
                 .unwrap();
@@ -13478,7 +13700,7 @@ mod tests {
             server.client.clone(),
             Client::new(server.directory.path().join("ctxmux.sock")),
         ];
-        let runs = start_derivation_fault_runs(&clients).await;
+        let runs = start_derivation_fault_runs(&clients, false, None).await;
         persistence.barrier().unwrap();
         let (before, snapshot) = clients[1].attach_terminal(runs[0].id, 0).await.unwrap();
         assert!(matches!(
@@ -13573,7 +13795,7 @@ mod tests {
             server.client.clone(),
             Client::new(server.directory.path().join("ctxmux.sock")),
         ];
-        let runs = start_derivation_fault_runs(&clients).await;
+        let runs = start_derivation_fault_runs(&clients, false, None).await;
         let (view, before) = clients[0].attach_terminal(runs[0].id, 0).await.unwrap();
         assert!(matches!(
             before.terminal,
@@ -13621,7 +13843,7 @@ mod tests {
             recovered,
         )));
         let clients = [server.client.clone(), server.client.clone()];
-        let runs = start_derivation_fault_runs(&clients).await;
+        let runs = start_derivation_fault_runs(&clients, false, None).await;
         for run in &runs {
             server
                 .manager
@@ -13706,7 +13928,7 @@ mod tests {
             Client::new(server.directory.path().join("ctxmux.sock"))
                 .with_expected_runtime_identity(identity),
         ];
-        let runs = start_derivation_fault_runs(&clients).await;
+        let runs = start_derivation_fault_runs(&clients, true, None).await;
         assert_ne!(runs[0].id, runs[1].id);
         assert_ne!(runs[0].pid, runs[1].pid);
         let (live, before_fault) = clients[1].attach(runs[0].id, 0).await.unwrap();
@@ -13725,8 +13947,23 @@ mod tests {
         let accepted = clients[0].input(runs[0].id, b"!".to_vec()).await.unwrap();
         let range = accepted.receipt.range;
         assert_eq!(range.end_byte - range.start_byte, 1);
-        expect_original_raw(&clients[0], &runs[0], b"A:READY\nA:!\n").await;
+        expect_original_raw(&clients[0], &runs[0], b"A:READY\nA:!\n\x1b[c").await;
         let reported = expect_local_derivation_fault(&live, &before_service).await;
+        let (_, reply_observation) = clients[1]
+            .observe_terminal_replies(runs[0].id, 0)
+            .await
+            .unwrap();
+        assert_eq!(reply_observation.process_id, runs[0].pid.unwrap());
+        assert!(reply_observation.replies.is_empty());
+        assert_eq!(
+            reply_observation.covers_after_output_byte,
+            b"A:READY\nA:!\n\x1b[c".len() as u64
+        );
+        assert_eq!(
+            reply_observation.through_output_byte,
+            reply_observation.covers_after_output_byte
+        );
+        assert_eq!(reply_observation.applied_input_bytes, 1);
         live.detach().await.unwrap();
         let (failed_view, snapshot) = clients[1].attach_terminal(runs[0].id, 0).await.unwrap();
         assert_eq!(
@@ -13740,7 +13977,10 @@ mod tests {
             snapshot.run.native_service.unwrap().terminal_fault,
             reported.terminal_fault
         );
-        assert_eq!(replay_bytes(&snapshot.replay.chunks), b"A:READY\nA:!\n");
+        assert_eq!(
+            replay_bytes(&snapshot.replay.chunks),
+            b"A:READY\nA:!\n\x1b[c"
+        );
         failed_view.detach().await.unwrap();
         clients[1].input(runs[1].id, b"b".to_vec()).await.unwrap();
         expect_original_raw(&clients[1], &runs[1], b"B:READY\nB:b\n").await;
@@ -13751,7 +13991,7 @@ mod tests {
             .unwrap();
         healthy_view.detach().await.unwrap();
         clients[1].input(runs[0].id, b"z".to_vec()).await.unwrap();
-        expect_original_raw(&clients[1], &runs[0], b"A:READY\nA:!\nA:z\n").await;
+        expect_original_raw(&clients[1], &runs[0], b"A:READY\nA:!\n\x1b[cA:z\n").await;
         assert_eq!(
             clients[0]
                 .status(runs[0].id)
@@ -13766,7 +14006,7 @@ mod tests {
             assert!(status.state.is_running());
             clients[index].input(runs[index].id, vec![3]).await.unwrap();
             let expected: &[u8] = if name == "A" {
-                b"A:READY\nA:!\nA:z\nA:CTRL_C\n"
+                b"A:READY\nA:!\n\x1b[cA:z\nA:CTRL_C\n"
             } else {
                 b"B:READY\nB:b\nB:CTRL_C\n"
             };
@@ -13778,6 +14018,116 @@ mod tests {
             );
         }
     }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn native_reply_control_contention_and_pressure_stay_on_the_original_run() {
+        use ctxmux_protocol::{AppliedInputRange, TerminalReplyOutcome, TerminalReplyReceipt};
+        use rustix::process::{Pid, Signal, kill_process};
+
+        let manager = Arc::new(RunManager::with_instance_stats_and_resources(
+            ctxmux_protocol::DaemonInstanceId::new(),
+            super::QualificationStats::default(),
+            super::ResourceLimits {
+                input_queue_commands: 1,
+                ..super::ResourceLimits::DEFAULT
+            },
+        ));
+        let server = InProcessServer::start(manager);
+        let clients = [
+            server.client.clone(),
+            Client::new(server.directory.path().join("ctxmux.sock")),
+        ];
+        let query_fence = server.directory.path().join("query-written");
+        let runs = start_derivation_fault_runs(&clients, true, Some(&query_fence)).await;
+        let original = server.manager.pin(runs[0].id).unwrap();
+        let (ready, reached) = std::sync::mpsc::channel();
+        let (release, blocked) = std::sync::mpsc::channel();
+        let held = HeldPublicOwner {
+            release: Some(release),
+            worker: Some(std::thread::spawn(move || {
+                original.native_control().unwrap().with_metadata(|_, _| {
+                    ready.send(()).unwrap();
+                    blocked.recv().unwrap();
+                });
+            })),
+        };
+        reached.recv().unwrap();
+        let pid = Pid::from_raw(i32::try_from(runs[0].pid.unwrap()).unwrap()).unwrap();
+        kill_process(pid, Signal::USR1).unwrap();
+        let ready_bytes = b"A:READY\n";
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !query_fence.exists() {
+                tokio::task::yield_now().await;
+            }
+            // A ready PTY stays disarmed while its control owner is held.
+            loop {
+                let blocked = clients[0].status(runs[0].id).await.unwrap();
+                if matches!(
+                    blocked.native_service.unwrap().output,
+                    ctxmux_protocol::NativeOutputStatus::Backpressured {}
+                ) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            // Original A issued both queries into its PTY while its input owner
+            // was held. B stays independent even though the same reactor sees A.
+            clients[1].input(runs[1].id, b"b".to_vec()).await.unwrap();
+            expect_original_raw(&clients[1], &runs[1], b"B:READY\nB:b\n").await;
+            let original = clients[0].status(runs[0].id).await.unwrap();
+            assert_eq!(original.latest_output_bytes, ready_bytes.len() as u64);
+            assert_eq!(original.pid, runs[0].pid);
+        })
+        .await
+        .expect("contention stays local to the exact original Run");
+        drop(held);
+
+        let mut expected = ready_bytes.to_vec();
+        expected.extend_from_slice(b"\x1b[3;7H\x1b[6n\x1b[c");
+        let after_query = expected.len() as u64;
+        for byte in b"\x1b[3;7R" {
+            expected.extend_from_slice(&[b'A', b':', *byte, b'\n']);
+        }
+        expect_original_raw(&clients[0], &runs[0], &expected).await;
+        let (_, observation) = clients[0]
+            .observe_terminal_replies(runs[0].id, ready_bytes.len() as u64)
+            .await
+            .unwrap();
+        assert_eq!(observation.applied_input_bytes, 6);
+        assert_eq!(
+            observation.replies,
+            vec![
+                TerminalReplyReceipt {
+                    query_end_byte: after_query - 3,
+                    outcome: TerminalReplyOutcome::Applied {
+                        applied_range: AppliedInputRange {
+                            start_byte: 0,
+                            end_byte: 6
+                        }
+                    }
+                },
+                TerminalReplyReceipt {
+                    query_end_byte: after_query,
+                    outcome: TerminalReplyOutcome::NotApplied {}
+                },
+            ]
+        );
+        let manual = clients[0].input(runs[0].id, b"z".to_vec()).await.unwrap();
+        assert_eq!(
+            manual.receipt.range,
+            AppliedInputRange {
+                start_byte: 6,
+                end_byte: 7
+            }
+        );
+        expected.extend_from_slice(b"A:z\n");
+        expect_original_raw(&clients[0], &runs[0], &expected).await;
+        for (client, run) in clients.iter().zip(&runs) {
+            client.input(run.id, vec![3]).await.unwrap();
+            wait_for_exit(client, run.id).await;
+            assert!(!process_exists(run.pid.unwrap()));
+        }
+    }
+
     #[test]
     fn the_two_wire_byte_counters_diverge_once_trimming_starts() {
         // The reason `retained_output_bytes` exists as a separate wire field.
@@ -13887,6 +14237,7 @@ mod tests {
                 env: BTreeMap::new(),
                 initial_size: TerminalSize::default(),
                 declared_inputs: Vec::new(),
+                terminal_replies: None,
             }),
             lineage: None,
             backend: RunBackend::Native,
@@ -13943,7 +14294,7 @@ mod tests {
             .try_recv()
             .expect("subscribed raw event is published");
         assert!(
-            matches!(envelope.event().unwrap().as_ref(), RunEvent::Output { chunk }
+            matches!(envelope.event().unwrap().as_ref(), RunEvent::Output { chunk, .. }
             if chunk.start_byte == 0 && chunk.end_byte == 5 && chunk.data == b"alpha")
         );
         reached
@@ -14052,6 +14403,7 @@ mod tests {
                 env: BTreeMap::new(),
                 initial_size: TerminalSize::default(),
                 declared_inputs: Vec::new(),
+                terminal_replies: None,
             }),
             lineage: None,
             backend: RunBackend::Native,
@@ -14209,6 +14561,7 @@ mod tests {
                 env: BTreeMap::new(),
                 initial_size: TerminalSize::default(),
                 declared_inputs: Vec::new(),
+                terminal_replies: None,
             }),
             lineage: None,
             backend: RunBackend::Native,
@@ -14312,6 +14665,7 @@ mod tests {
                 env: BTreeMap::new(),
                 initial_size: TerminalSize::default(),
                 declared_inputs: Vec::new(),
+                terminal_replies: None,
             }),
             lineage: None,
             backend: RunBackend::Native,
@@ -14760,6 +15114,7 @@ mod tests {
         let mut first = receivers.pop().unwrap();
         let mut second = receivers.pop().unwrap();
         owner.publish(RunEvent::Output {
+            terminal_query_end_bytes: None,
             chunk: ctxmux_protocol::OutputChunk {
                 start_byte: 0,
                 end_byte: 8,
@@ -15342,6 +15697,7 @@ mod tests {
                 env,
                 initial_size: TerminalSize::default(),
                 declared_inputs: Vec::new(),
+                terminal_replies: None,
             })
             .await
             .expect("start controlled Gap Run");
@@ -15854,7 +16210,7 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), async {
             while observed.len() < data.len() {
                 match next_non_service_event(view).await.unwrap().unwrap() {
-                    RunEvent::Output { chunk } => observed.extend_from_slice(&chunk.data),
+                    RunEvent::Output { chunk, .. } => observed.extend_from_slice(&chunk.data),
                     event => panic!("original live Native output was replaced: {event:?}"),
                 }
             }
@@ -15895,6 +16251,7 @@ mod tests {
             env: BTreeMap::new(),
             initial_size: TerminalSize { rows: 4, cols: 12 },
             declared_inputs: Vec::new(),
+            terminal_replies: None,
         };
         let mut runs = Vec::new();
         let mut views = Vec::new();
@@ -16164,7 +16521,7 @@ mod tests {
                 .any(|window| window == expected)
             {
                 match next_non_service_event(view).await.unwrap().unwrap() {
-                    RunEvent::Output { chunk } => {
+                    RunEvent::Output { chunk, .. } => {
                         assert_eq!(chunk.start_byte, *cursor);
                         *cursor = chunk.end_byte;
                         bytes.extend_from_slice(&chunk.data);

@@ -38,6 +38,7 @@ fn sleeper() -> RunSpec {
         env: BTreeMap::new(),
         initial_size: TerminalSize::default(),
         declared_inputs: Vec::new(),
+        terminal_replies: None,
     }
 }
 
@@ -54,6 +55,7 @@ fn delayed_stop() -> RunSpec {
         env: BTreeMap::new(),
         initial_size: TerminalSize::default(),
         declared_inputs: Vec::new(),
+        terminal_replies: None,
     }
 }
 
@@ -71,6 +73,7 @@ fn outage_output() -> RunSpec {
         env: BTreeMap::new(),
         initial_size: TerminalSize::default(),
         declared_inputs: Vec::new(),
+        terminal_replies: None,
     }
 }
 

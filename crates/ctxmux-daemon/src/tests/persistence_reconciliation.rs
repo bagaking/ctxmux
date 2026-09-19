@@ -15,6 +15,7 @@ fn echo_spec(name: &str) -> RunSpec {
         env: BTreeMap::new(),
         initial_size: TerminalSize::default(),
         declared_inputs: Vec::new(),
+        terminal_replies: None,
     }
 }
 

@@ -4,6 +4,10 @@ static EMPTY_CELL: std::sync::LazyLock<crate::cell::Cell> =
     std::sync::LazyLock::new(crate::cell::Cell::default);
 
 #[derive(Clone, Debug)]
+#[cfg_attr(
+    feature = "native-checkpoint",
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub struct Row {
     cells: Vec<crate::cell::Cell>,
     // Omitted cells at either edge have the exact default value.
@@ -14,6 +18,35 @@ pub struct Row {
 }
 
 impl Row {
+    #[cfg(feature = "native-checkpoint")]
+    pub(crate) fn valid_native_geometry(&self, cols: u16, normal: bool) -> bool {
+        let width = usize::from(cols);
+        self.cols == cols
+            && self.cells.len() <= width
+            && !self
+                .cells
+                .first()
+                .is_some_and(crate::Cell::is_wide_continuation)
+            && self.retained.as_ref().is_none_or(|cells| {
+                !normal
+                    && width < cells.len()
+                    && u16::try_from(cells.len()).is_ok()
+                    && !cells.first().is_some_and(crate::Cell::is_wide_continuation)
+            })
+    }
+
+    #[cfg(feature = "native-checkpoint")]
+    pub(crate) fn heap_payload_bytes(&self) -> usize {
+        let storage = |cells: &Vec<crate::Cell>| {
+            cells.capacity() * std::mem::size_of::<crate::Cell>()
+                + cells
+                    .iter()
+                    .map(crate::Cell::heap_payload_bytes)
+                    .sum::<usize>()
+        };
+        storage(&self.cells) + self.retained.as_ref().map_or(0, storage)
+    }
+
     pub fn new(cols: u16) -> Self {
         Self {
             cells: Vec::new(),

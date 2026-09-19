@@ -65,6 +65,7 @@ async fn controlling_pty_attach_restores_terminal_and_leaves_the_run_alive() {
             env: BTreeMap::new(),
             initial_size: TerminalSize { cols: 80, rows: 24 },
             declared_inputs: Vec::new(),
+            terminal_replies: None,
         })
         .await
         .expect("start CLI PTY fixture Run");
@@ -281,6 +282,7 @@ async fn check_controlling_pty_history(physical_size: TerminalSize) {
             env: BTreeMap::new(),
             initial_size: TerminalSize { cols: 80, rows: 24 },
             declared_inputs: Vec::new(),
+            terminal_replies: None,
         })
         .await
         .expect("start CLI screen fixture Run");

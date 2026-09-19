@@ -38,6 +38,7 @@ import type { DaemonInstanceId } from "./generated/DaemonInstanceId.js";
 import type { ForkPlan } from "./generated/ForkPlan.js";
 import type { RunStorageObservation } from "./generated/RunStorageObservation.js";
 import type { RunForegroundObservation } from "./generated/RunForegroundObservation.js";
+import type { InputCursorPolicy } from "./generated/InputCursorPolicy.js";
 import type { InputOperationKey } from "./generated/InputOperationKey.js";
 import type { InputReceiptKey } from "./generated/InputReceiptKey.js";
 import type { InputReceiptObservation } from "./generated/InputReceiptObservation.js";
@@ -49,6 +50,8 @@ import {
   RUNTIME_CAPABILITY_NATIVE_RECOVERABLE_STOP,
   RUNTIME_CAPABILITY_NATIVE_TERMINAL_READ_POSITION,
   RUNTIME_CAPABILITY_NATIVE_LIST_LIVE,
+  NATIVE_TERMINAL_REPLY_VERSION,
+  RUNTIME_CAPABILITY_NATIVE_TERMINAL_REPLIES,
   RUNTIME_CAPABILITY_FOREGROUND_OBSERVATION,
   RUNTIME_CAPABILITY_STORAGE_OBSERVATION,
   RUNTIME_CAPABILITY_CREATION_OBSERVATION,
@@ -64,6 +67,7 @@ import type { DiagnosticsSnapshot } from "./generated/DiagnosticsSnapshot.js";
 import type { RuntimeIdentity } from "./generated/RuntimeIdentity.js";
 import type { ServerFrame } from "./generated/ServerFrame.js";
 import type { TerminalReadPosition } from "./generated/TerminalReadPosition.js";
+import type { TerminalReplyObservation } from "./generated/TerminalReplyObservation.js";
 import type { TerminalSize } from "./generated/TerminalSize.js";
 import type { TmuxPaneInfo } from "./generated/TmuxPaneInfo.js";
 import {
@@ -173,6 +177,7 @@ export interface RecoverableInputOperation {
   readonly operationKey: InputOperationKey;
   readonly runId: RunId;
   readonly expectedByte: number;
+  readonly cursorPolicy: InputCursorPolicy;
   readonly data: ByteInput;
 }
 
@@ -637,6 +642,52 @@ export class CtxmuxClient {
     }
   }
 
+  /** Read exact live terminal reply dispositions independently of attachments. */
+  public async observeTerminalReplies(
+    runId: RunId,
+    afterOutputByte: number,
+    options: { readonly signal?: AbortSignal } = {},
+  ): Promise<{
+    readonly runtime: RuntimeIdentity;
+    readonly observation: TerminalReplyObservation;
+  }> {
+    validateCursor(afterOutputByte, "afterOutputByte");
+    const { wire, runtime } = await this.#connectForDispatch(options.signal);
+    try {
+      const capability = RUNTIME_CAPABILITY_NATIVE_TERMINAL_REPLIES;
+      const advertised = runtime.capabilities[capability];
+      if (advertised !== NATIVE_TERMINAL_REPLY_VERSION)
+        throw new CtxmuxUnsupportedCapabilityError(
+          capability,
+          NATIVE_TERMINAL_REPLY_VERSION,
+          advertised,
+        );
+      await wire.send({
+        type: "request",
+        request: {
+          type: "observe_terminal_replies",
+          id: runId,
+          after_output_byte: afterOutputByte,
+        },
+      } satisfies ClientFrame);
+      const frame = serverFrame(await wire.receive());
+      if (frame.type === "error") throw protocolError(frame.error);
+      if (
+        frame.type !== "response" ||
+        frame.response.type !== "terminal_replies" ||
+        frame.response.observation.run_id !== runId ||
+        frame.response.observation.replies.some(
+          (receipt) => receipt.query_end_byte <= afterOutputByte,
+        )
+      ) {
+        throw unexpected("exact Run terminal reply observation", frame.type);
+      }
+      return { runtime, observation: frame.response.observation };
+    } finally {
+      wire.close();
+    }
+  }
+
   /** One-shot physical facts from the SAME connection's Hello identity. */
   public async observeForeground({
     runId,
@@ -780,6 +831,7 @@ export class CtxmuxClient {
         operation_key: inputOperationKey(operation.operationKey),
         id: operation.runId,
         expected_byte: operation.expectedByte,
+        cursor_policy: operation.cursorPolicy,
         data: payload,
       },
     });
@@ -793,14 +845,15 @@ export class CtxmuxClient {
         "unknown",
       );
     }
-    const expectedEnd = operation.expectedByte + payload.length;
+    const { start_byte: start, end_byte: end } = response.range;
     if (
-      !Number.isSafeInteger(expectedEnd) ||
       response.run.id !== operation.runId ||
-      response.range.start_byte !== operation.expectedByte ||
-      response.range.end_byte !== expectedEnd ||
+      start < operation.expectedByte ||
+      (operation.cursorPolicy === "exact" &&
+        start !== operation.expectedByte) ||
+      end - start !== payload.length ||
       response.run.applied_input_bytes === null ||
-      response.run.applied_input_bytes < expectedEnd
+      response.run.applied_input_bytes < end
     ) {
       throw new CtxmuxCommandError(
         "internal",

@@ -435,6 +435,15 @@ command correlation, make Resize or Signal recoverable, or claim that the child
 read or interpreted the bytes. Decision 017 separately defines the narrower
 recoverable complete-session Stop contract.
 
+For [opted-in terminal replies](protocol.md#native-terminal-reply-ownership)
+the reactor reserves the same Run's input owner before reading PTY bytes.
+Contention disarms only that reader until the owner wakes it. Original output
+is retained before derived dispatch. The live parser records classified
+query offsets and submits replies to the existing FIFO before publishing the
+event. A derived parser fault leaves raw output and neighboring Runs available.
+The handoff captures the exact lexical and screen state of opted-in Runs.
+It restores all transferred control funding before resuming any reader.
+
 The success vocabulary is deliberately layered:
 
 ```text

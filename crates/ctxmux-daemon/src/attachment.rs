@@ -319,9 +319,9 @@ pub(super) async fn handle_pinned(
                         if snapshot_needed { continue; }
                         let Some(event) = envelope.event() else { continue; };
                         match event.as_ref() {
-                            RunEvent::Output { chunk }
+                            RunEvent::Output { chunk, .. }
                                 if chunk.end_byte <= sent_through_byte => {}
-                            RunEvent::Output { chunk } => {
+                            RunEvent::Output { chunk, .. } => {
                                 sent_through_byte = chunk.end_byte;
                                 send_event(&mut wire, event.as_ref()).await?;
                             }
@@ -550,7 +550,10 @@ async fn send_replay(
         send(
             wire,
             &ServerFrame::Event {
-                event: RunEvent::Output { chunk },
+                event: RunEvent::Output {
+                    chunk,
+                    terminal_query_end_bytes: None,
+                },
             },
         )
         .await?;
@@ -944,6 +947,7 @@ mod tests {
             env: BTreeMap::new(),
             initial_size: TerminalSize::default(),
             declared_inputs: Vec::new(),
+            terminal_replies: None,
         };
         // This oracle is input FIFO, not dd's one-byte output chunking. Read
         // every original byte before emitting the same complete sequence.
@@ -1083,7 +1087,11 @@ mod tests {
                     );
                 }
                 ServerFrame::Event {
-                    event: RunEvent::Output { chunk },
+                    event:
+                        RunEvent::Output {
+                            chunk,
+                            terminal_query_end_bytes: None,
+                        },
                 } => {
                     assert_eq!(chunk.start_byte, 5 + bytes.len() as u64);
                     bytes.extend_from_slice(&chunk.data);
@@ -1163,6 +1171,7 @@ mod tests {
                 env: BTreeMap::new(),
                 initial_size: TerminalSize::default(),
                 declared_inputs: Vec::new(),
+                terminal_replies: None,
             })
             .await
             .unwrap();
@@ -1331,6 +1340,7 @@ mod tests {
                 env: BTreeMap::new(),
                 initial_size: TerminalSize::default(),
                 declared_inputs: Vec::new(),
+                terminal_replies: None,
             })
             .await
             .unwrap();
@@ -1374,7 +1384,11 @@ mod tests {
             let frame: ServerFrame = ctxmux_protocol::decode_frame(line.unwrap()).unwrap();
             match frame {
                 ServerFrame::Event {
-                    event: RunEvent::Output { chunk },
+                    event:
+                        RunEvent::Output {
+                            chunk,
+                            terminal_query_end_bytes: None,
+                        },
                 } => {
                     assert!(
                         !pressure,
@@ -1442,6 +1456,7 @@ mod tests {
                 env: std::collections::BTreeMap::new(),
                 initial_size: ctxmux_protocol::TerminalSize::default(),
                 declared_inputs: Vec::new(),
+                terminal_replies: None,
             })
             .await
             .unwrap();

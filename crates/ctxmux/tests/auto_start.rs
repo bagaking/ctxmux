@@ -161,6 +161,7 @@ async fn stop_replays_a_caller_retained_operation_and_prints_its_disposition() {
             env: BTreeMap::new(),
             initial_size: TerminalSize::default(),
             declared_inputs: Vec::new(),
+            terminal_replies: None,
         })
         .await
         .expect("start CLI recoverable Stop fixture");
@@ -315,6 +316,7 @@ async fn closed_cli_listing_pipe_exits_cleanly_and_preserves_the_run() {
             env: BTreeMap::new(),
             initial_size: TerminalSize::default(),
             declared_inputs: Vec::new(),
+            terminal_replies: None,
         })
         .await
         .unwrap();

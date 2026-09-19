@@ -659,6 +659,7 @@ mod tests {
                 env: std::collections::BTreeMap::new(),
                 initial_size: TerminalSize { rows: 4, cols: 80 },
                 declared_inputs: Vec::new(),
+                terminal_replies: None,
             };
             let active = client.start(spec.clone()).await.expect("start flood Run");
             children.push(active.clone());
@@ -684,6 +685,7 @@ mod tests {
                         operation_key: InputOperationKey::new("retention-flood").unwrap(),
                         id: active.id,
                         expected_byte: 0,
+                        cursor_policy: ctxmux_protocol::InputCursorPolicy::Exact,
                         data: b"f".to_vec(),
                     })
                     .await
@@ -711,6 +713,7 @@ mod tests {
                         .unwrap(),
                     id: quiet.id,
                     expected_byte: index as u64,
+                    cursor_policy: ctxmux_protocol::InputCursorPolicy::Exact,
                     data: vec![byte],
                 };
                 let accepted = reconnected.recoverable_input(operation.clone()).await.unwrap();

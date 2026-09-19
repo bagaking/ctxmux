@@ -258,6 +258,7 @@ mod tests {
                 env: std::collections::BTreeMap::new(),
                 initial_size: ctxmux_protocol::TerminalSize::default(),
                 declared_inputs: Vec::new(),
+                terminal_replies: None,
             })
             .await
             .unwrap();
@@ -270,7 +271,7 @@ mod tests {
             .collect();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         while !String::from_utf8_lossy(&ready).contains("READY") {
-            if let Some(ctxmux_protocol::RunEvent::Output { chunk }) =
+            if let Some(ctxmux_protocol::RunEvent::Output { chunk, .. }) =
                 tokio::time::timeout_at(deadline, attachment.next_event())
                     .await
                     .unwrap()
@@ -361,6 +362,7 @@ mod tests {
                 args: vec!["-c".to_owned(), "stty -echo; while IFS= read -r line; do printf 'ACK:%s\\n' \"$line\"; done".to_owned()],
                 cwd: None, env: std::collections::BTreeMap::new(),
                 initial_size: ctxmux_protocol::TerminalSize::default(), declared_inputs: Vec::new(),
+                terminal_replies: None,
             }).await.unwrap());
         }
         let owner = &manager.foreground_observations;
@@ -426,7 +428,7 @@ mod tests {
                         .unwrap()
                         .unwrap()
                     {
-                        ctxmux_protocol::RunEvent::Output { chunk } => {
+                        ctxmux_protocol::RunEvent::Output { chunk, .. } => {
                             assert_eq!(chunk.start_byte, cursor);
                             cursor = chunk.end_byte;
                             bytes.extend(chunk.data);
