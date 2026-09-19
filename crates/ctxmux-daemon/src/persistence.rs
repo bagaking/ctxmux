@@ -19894,7 +19894,24 @@ mod tests {
     )]
     fn sqlite_page_capacity_reclaims_when_one_free_page_cannot_fit_the_original_group() {
         const READABLE_NEIGHBOR: &[u8] = b"neighbor-raw";
-        const ADDITIONAL: usize = 12_288;
+        const ADDITIONAL: usize = super::MAX_TRANSACTION_PAYLOAD_BYTES;
+
+        // Repeated equal-sized extents compress into one page. Vary boundaries
+        // while keeping the same original bytes and real SQLite capacity limit.
+        fn fragmented(start: u64, bytes: &[u8]) -> Vec<OutputChunk> {
+            let mut state = 1_u32;
+            let mut cursor = 0;
+            let mut output = Vec::new();
+            while cursor < bytes.len() {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                let width = (state as usize % 128 + 1).min(bytes.len() - cursor);
+                output.push(chunk(start + cursor as u64, &bytes[cursor..cursor + width]));
+                cursor += width;
+            }
+            output
+        }
 
         let temp = TempDir::new().unwrap();
         let state_dir = temp.path().join("state");
@@ -19908,11 +19925,7 @@ mod tests {
             StateStore::open(&state_dir, &limits, None, Arc::clone(&hooks)).unwrap();
         let [oldest, neighbor] = insert_valid_replay_test_runs(&mut store);
         let group_size = super::MAX_TRANSACTION_PAYLOAD_BYTES;
-        let history = replay(
-            (0..group_size / 64)
-                .map(|index| chunk((index * 64) as u64, &[b'h'; 64]))
-                .collect(),
-        );
+        let history = replay(fragmented(0, &vec![b'h'; group_size]));
         let old_head = Arc::new(AtomicU64::new(0));
         assert!(
             store
@@ -19967,10 +19980,10 @@ mod tests {
         store.truncate_wal_to_zero_with_shutdown(None).unwrap();
 
         let prefix = READABLE_NEIGHBOR.len() as u64;
-        let fresh = (0_u64..ADDITIONAL as u64)
-            .map(|offset| chunk(prefix + offset, &[u8::try_from(offset % 251).unwrap()]))
+        let suffix: Vec<_> = (0..ADDITIONAL)
+            .map(|offset| u8::try_from(offset % 251).unwrap())
             .collect();
-        let offer = replay(fresh);
+        let offer = replay(fragmented(prefix, &suffix));
         let batch = [(neighbor, offer.clone(), Arc::clone(&prior_head))];
         let error = store
             .append_transaction_once(&batch, None, None)
@@ -20041,11 +20054,7 @@ mod tests {
             .find(|run| run.info.id == neighbor)
             .unwrap();
         assert_eq!(neighbor.info.state, exited_state());
-        let expected: Vec<_> = READABLE_NEIGHBOR
-            .iter()
-            .copied()
-            .chain((0..ADDITIONAL).map(|offset| u8::try_from(offset % 251).unwrap()))
-            .collect();
+        let expected: Vec<_> = READABLE_NEIGHBOR.iter().copied().chain(suffix).collect();
         assert_eq!(
             ctxmux_client::replay_bytes(&neighbor.replay.chunks),
             expected
