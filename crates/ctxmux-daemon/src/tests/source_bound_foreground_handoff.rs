@@ -82,8 +82,8 @@ async fn actual_old_target_is_refused_before_extract_and_private_runs_keep_ackno
         crate::UpgradeAbort::BeforeExtract(error) => {
             panic!("wrong reversible preflight refusal: {error}")
         }
-        crate::UpgradeAbort::AfterExtract(error) => {
-            panic!("unexpected irreversible refusal: {error}")
+        crate::UpgradeAbort::Restored(error) | crate::UpgradeAbort::AfterExtract(error) => {
+            panic!("unexpected refusal after parking: {error}")
         }
     };
     assert!(

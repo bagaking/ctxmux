@@ -106,11 +106,14 @@ to reach zero, and seals. Under the same native owner turn, complete serializati
 preflight occur before relinquishing the first entry: lifecycle must be `Watching`, the master and PID must
 exist, and no input, signal, Stop, child command, or pending recoverable
 operation may cross the snapshot. Timeout or preflight failure drops the fence
-and restores full service. Extraction is the point of no return; later barrier, CLOEXEC or `execve`
-failure is fail-stop. A known persistence failure rejects before extraction.
-SIGHUP runs its ordered worker without blocking Ctrl-C: cancellation ends
-storage retries, and a shared final mutex gate chooses cancellation or exec
-atomically even if the durable barrier has just completed. No timeout discards
+and restores full service. The Native owner parks the original entries with
+their reader, child and control handles until the durable barrier settles.
+A refused barrier restores those entries. A shared final gate orders
+cancellation and irreversible transfer even if the barrier has just completed.
+A winning SIGINT cancels only the upgrade's storage waits and requests cold
+shutdown through the original Native and persistence owners. A known
+persistence failure rejects before parking. Unconfirmed restoration or a
+failure after committing transfer is fail-stop. No timeout discards
 committed output merely to complete an upgrade faster. [Decision 019](019-resource-policy-and-honest-qualification.md)
 owns the configurable byte and worker policy; preflight never sheds settled
 receipts to fit it.
@@ -216,8 +219,9 @@ re-exec changes no frame.
 - Memory-only mode makes no upgrade-continuity claim and treats `SIGHUP` as a
   no-op.
 - Every pre-extract failure is reversible: the current image keeps all Run,
-  child, PTY, creation, and tmux ownership and returns to full service. Every
-  post-extract failure is fail-stop; no partial owner resumes.
+  child, PTY, creation, and tmux ownership and returns to full service. A barrier
+  refusal restores the parked owners. Unconfirmed restoration or failure after
+  transfer commits is fail-stop.
 - A preserved daemon instance requires preservation of the complete settled
   recoverable-Input ledger and cursor. A response-loss retry after upgrade
   returns the original range without another physical write.
@@ -294,8 +298,9 @@ owner preflight must drain them first or abort before extraction.
 - A blocked crossing mutation must keep extraction fenced until its unique
   response is written; a later old-attachment command is explicitly
   `not_applied` or the connection is closed.
-- A failure before extraction must reopen full service with the original child
-  and PTY; a failure after extraction must fail-stop.
+- A preflight or durable barrier refusal must restore full service with the
+  original child and PTY. Unconfirmed restoration or failure after transfer
+  commits must fail-stop.
 - Reader activity in the barrier-to-exec window can consume output that neither
   image publishes; extraction must stop the old reader before the durable
   barrier.

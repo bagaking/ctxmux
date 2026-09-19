@@ -135,8 +135,16 @@ impl NativeService {
         });
     }
 
-    pub(crate) fn draining(&self) {
-        self.update(|snapshot| snapshot.owner = NativeOwnerStatus::Draining {});
+    pub(crate) fn set_handoff_draining(&self, draining: bool) {
+        self.update(|snapshot| match (&snapshot.owner, draining) {
+            (NativeOwnerStatus::Serving {}, true) => {
+                snapshot.owner = NativeOwnerStatus::Draining {}
+            }
+            (NativeOwnerStatus::Draining {}, false) => {
+                snapshot.owner = NativeOwnerStatus::Serving {}
+            }
+            _ => {}
+        });
     }
 
     pub(crate) fn stopped(&self, reason: NativeServiceFailure) {

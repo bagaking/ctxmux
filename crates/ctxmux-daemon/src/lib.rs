@@ -105,7 +105,7 @@ use crate::native_control::{
     NativeControlOwner, PendingInput, PendingSignal, PendingStop, to_pty_size,
 };
 use crate::native_runtime::{
-    LiveDescriptors, NativeRunOwner as NativeRuntimeOwner, NativeRunRegistration,
+    HandoffDecision, LiveDescriptors, NativeRunOwner as NativeRuntimeOwner, NativeRunRegistration,
 };
 use crate::native_session::{AdoptedChild, NativeSession};
 use crate::persistence::{
@@ -710,6 +710,8 @@ async fn serve_with_publication(
 
     let mut sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
         .map_err(|source| ServerError::io("<sighup>", source))?;
+    let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
+        .map_err(|source| ServerError::io("<sigint>", source))?;
     let mut sigchld = arm_native_exit_relay(&manager)?;
 
     loop {
@@ -741,19 +743,10 @@ async fn serve_with_publication(
                     }
                 });
             }
-            signal = tokio::signal::ctrl_c() => {
-                signal.map_err(|source| ServerError::io(&socket_path, source))?;
-                let _fence = match prepare_cold_shutdown(&manager, &mut sigchld).await {
-                    Ok(fence) => fence,
-                    Err(error) => {
-                        let _ = diagnostics::record(format_args!("ctxmuxd: cold shutdown refused: {error}"));
-                        continue;
-                    }
-                };
-                manager.shutdown_owned_controls(TMUX_SHUTDOWN_TIMEOUT)?;
-                manager.qualification_stats.finish();
-                let _ = diagnostics::shutdown();
-                return Ok(());
+            _ = sigint.recv() => {
+                if try_cold_shutdown(&manager, &mut sigchld).await? {
+                    return Ok(());
+                }
             }
             _ = sigchld.recv() => manager.native_runs.owner_wake().wake(),
             _ = sighup.recv() => {
@@ -775,19 +768,27 @@ async fn serve_with_publication(
                     ));
                     continue;
                 }
-                let Some(result) = drive_exec_upgrade(
+                match drive_exec_upgrade(
                     socket_path.clone(), state_dir.to_path_buf(), &publication,
-                    Arc::clone(&manager), upgrade_target.clone(), &mut sigchld
-                ).await? else { return Ok(()); };
-                match result {
-                    Ok(()) => unreachable!("successful exec replaces the process image"),
-                    Err(UpgradeAbort::BeforeExtract(error)) => {
+                    Arc::clone(&manager), upgrade_target.clone(), &mut sigint, &mut sigchld
+                ).await? {
+                    UpgradeOutcome::ColdShutdown => {
+                        if try_cold_shutdown(&manager, &mut sigchld).await? {
+                            return Ok(());
+                        }
+                    }
+                    UpgradeOutcome::Aborted(UpgradeAbort::BeforeExtract(error)) => {
                         let _ = crate::diagnostics::record(format_args!(
                             "ctxmuxd: exec-in-place upgrade aborted before extract, continuing to serve: {error}"
                         ));
                     }
-                    Err(UpgradeAbort::AfterExtract(error)) => {
-                        let message = format!("exec-in-place upgrade failed after extract: {error}");
+                    UpgradeOutcome::Aborted(UpgradeAbort::Restored(error)) => {
+                        let _ = diagnostics::record(format_args!(
+                            "ctxmuxd: exec-in-place upgrade aborted with original Native owners restored: {error}"
+                        ));
+                    }
+                    UpgradeOutcome::Aborted(UpgradeAbort::AfterExtract(error)) => {
+                        let message = format!("exec-in-place upgrade could not return ownership to the original daemon: {error}");
                         manager.incarnation_failure.record(message.clone());
                         let _ = manager.shutdown_owned_controls(TMUX_SHUTDOWN_TIMEOUT);
                         manager.qualification_stats.finish();
@@ -808,47 +809,108 @@ async fn serve_with_publication(
     }
 }
 
+async fn try_cold_shutdown(
+    manager: &Arc<RunManager>,
+    sigchld: &mut tokio::signal::unix::Signal,
+) -> Result<bool, ServerError> {
+    let _fence = match prepare_cold_shutdown(manager, sigchld).await {
+        Ok(fence) => fence,
+        Err(error) => {
+            let _ = diagnostics::record(format_args!(
+                "ctxmuxd: cold shutdown refused: {error}. The original daemon is still serving."
+            ));
+            return Ok(false);
+        }
+    };
+    manager.shutdown_owned_controls(TMUX_SHUTDOWN_TIMEOUT)?;
+    manager.qualification_stats.finish();
+    let _ = diagnostics::shutdown();
+    Ok(true)
+}
+
+/// Confirm prior terminal receipts before consulting the shared writer so a
+/// stopped writer cannot mask the identity of an already unsettled Run.
+fn fence_cold_shutdown(
+    manager: &RunManager,
+) -> Result<(UpgradeRequestFence, Vec<Arc<Run>>), String> {
+    let deadline = Instant::now() + UPGRADE_QUIESCE_TIMEOUT;
+    let fence = manager
+        .upgrade_requests
+        .begin_drain(UPGRADE_QUIESCE_TIMEOUT)?;
+    let originals = manager.registry.pin_native_for_shutdown();
+    for run in &originals {
+        if let Some(Err(error)) = run.durable_terminal.get() {
+            return Err(format!("Run {}: durable terminal: {error}", run.id));
+        }
+    }
+    if let Some(writer) = &manager.persistence {
+        writer.drain_for_shutdown(deadline)?;
+    }
+    Ok((fence, originals))
+}
+
 /// Stop the published Native owners while their daemon still owns their kernel
 /// identities. Dropping the fence on failure restores ordinary RPC admission.
 async fn prepare_cold_shutdown(
     manager: &Arc<RunManager>,
     sigchld: &mut tokio::signal::unix::Signal,
 ) -> Result<UpgradeRequestFence, String> {
-    let gate = manager.upgrade_requests.clone();
     let shutdown = async {
-        let fence = tokio::task::spawn_blocking(move || gate.begin_drain(UPGRADE_QUIESCE_TIMEOUT))
+        let owner = Arc::clone(manager);
+        let (fence, originals) = tokio::task::spawn_blocking(move || fence_cold_shutdown(&owner))
             .await
             .map_err(|error| format!("request drain failed: {error}"))??;
-        let stops = manager
-            .registry
-            .pin_native_for_checkpoint()
-            .into_iter()
+        let check_storage = || {
+            manager
+                .persistence
+                .as_ref()
+                .map_or(Ok(()), Persistence::check_cold_shutdown)
+        };
+        let original_count = originals.len();
+        // A Stop's public admission clock starts at submission. Submit at the
+        // cleanup pool's width so queued Runs can wait outside that clock.
+        // Terminal publication has its own workers and keeps its own deadline.
+        let failures: Vec<_> = futures_util::stream::iter(originals)
             .map(|run| async move {
-                let result = match run.begin_stop_async().await {
-                    Ok(stop) => stop.resolve(STOP_ACK_TIMEOUT).await,
-                    Err(error) => Err(error),
-                };
+                let result = async {
+                    check_storage()?;
+                    if run.child_reaped() {
+                        return Ok(());
+                    }
+                    let stop = run
+                        .begin_stop_async()
+                        .await
+                        .map_err(|error| error.error.message)?;
+                    stop.resolve(STOP_ACK_TIMEOUT)
+                        .await
+                        .map(|_| ())
+                        .map_err(|error| error.error.message)
+                }
+                .await;
+                (run, result)
+            })
+            .buffer_unordered(manager.resources.cleanup_workers)
+            .map(|(run, result)| async move {
                 run.await_reaped_publication(Instant::now() + TERMINAL_VISIBILITY_GRACE)
                     .await;
                 match result {
-                    Ok(_) if run.terminal_visibility_ready() => None,
-                    Err(error) => Some(format!("Run {}: {}", run.id, error.error.message)),
-                    _ => Some(format!(
+                    Err(error) => Some(format!("Run {}: {error}", run.id)),
+                    Ok(()) if run.cold_shutdown_ready() => None,
+                    Ok(()) => Some(format!(
                         "Run {}: terminal publication is unconfirmed",
                         run.id
                     )),
                 }
-            });
-        let failures: Vec<_> = futures_util::future::join_all(stops)
-            .await
-            .into_iter()
-            .flatten()
-            .collect();
-        if failures.is_empty() {
-            Ok(fence)
-        } else {
-            Err(failures.join("; "))
+            })
+            .buffer_unordered(original_count.max(1))
+            .filter_map(futures_util::future::ready)
+            .collect()
+            .await;
+        if !failures.is_empty() {
+            return Err(failures.join("; "));
         }
+        check_storage()?;
+        Ok(fence)
     };
     tokio::pin!(shutdown);
     loop {
@@ -885,18 +947,18 @@ fn publish_readiness(
     Ok(())
 }
 
-/// How an aborted exec-in-place upgrade failed, relative to two irreversible
-/// points. The upgrade proceeds: reversible setup → drain admitted requests →
-/// extract (point of no return) → exec.
-/// - `BeforeExtract`: a reversible setup step failed (handoff file / request drain)
-///   before anything daemon-global was mutated — the daemon keeps serving.
-/// - `AfterExtract`: a failure past the point of no return — native
-///   children/controls were forgotten and their fds marked to survive exec, but
-///   exec did not happen — fail-stop so process death reclaims the fds (never
-///   resume serving with forgotten controls).
 enum UpgradeAbort {
+    /// Setup or preflight failed with the original Native owners still in place.
     BeforeExtract(ServerError),
+    /// The Native owner confirmed restoration of all parked entries.
+    Restored(ServerError),
+    /// Transfer was committed or restoration could not be confirmed. Fail-stop.
     AfterExtract(ServerError),
+}
+
+enum UpgradeOutcome {
+    Aborted(UpgradeAbort),
+    ColdShutdown,
 }
 
 fn snapshot_stop_operations_for_upgrade(
@@ -1073,17 +1135,13 @@ fn prepare_exec_upgrade(
 /// Settle every extracted Run's unoffered output debt, so the durable barrier
 /// that follows fences every byte READ rather than merely every byte OFFERED.
 ///
-/// Fail-stop on a Run that is no longer registered rather than skipping it. A
-/// Run whose descriptors were just extracted is by construction still
-/// registered and `Retained` — `extract_live_descriptors` validates every entry
-/// as `Watching` and refuses the whole attempt when one is crossing terminal
-/// cleanup. So `None` here is a broken invariant, and skipping it would exec
-/// over exactly the bytes this pass exists to save: the same silent-skip shape
-/// as the defect it fixes.
+/// If a parked Run no longer has a registry entry, its byte coverage cannot
+/// be established and transfer is refused.
 fn offer_outstanding_output_before_barrier(
     manager: &RunManager,
     live: &[LiveDescriptors],
-) -> Result<(), UpgradeAbort> {
+    cancelled: &AtomicBool,
+) -> Result<(), ServerError> {
     for run_id in live.iter().map(|descriptors| descriptors.run_id) {
         let run = manager
             .registry
@@ -1094,16 +1152,14 @@ fn offer_outstanding_output_before_barrier(
                     "it is no longer registered, though extract accepted it as live".to_owned()
                 })
             })
-            .map_err(|reason| {
-                UpgradeAbort::AfterExtract(ServerError::Shutdown {
-                    failures: format!(
-                        "Run {run_id} cannot offer its outstanding output before the handoff \
+            .map_err(|reason| ServerError::Shutdown {
+                failures: format!(
+                    "Run {run_id} cannot offer its outstanding output before the handoff \
                          barrier: {reason}"
-                    ),
-                })
+                ),
             })?;
-        run.offer_outstanding_output_for_handoff()
-            .map_err(|failures| UpgradeAbort::AfterExtract(ServerError::Shutdown { failures }))?;
+        run.offer_outstanding_output_for_handoff(cancelled)
+            .map_err(|failures| ServerError::Shutdown { failures })?;
     }
     Ok(())
 }
@@ -1118,8 +1174,9 @@ async fn drive_exec_upgrade(
     publication: &SocketPublication,
     manager: Arc<RunManager>,
     upgrade_target: Result<PathBuf, String>,
+    sigint: &mut tokio::signal::unix::Signal,
     sigchld: &mut tokio::signal::unix::Signal,
-) -> Result<Option<Result<(), UpgradeAbort>>, ServerError> {
+) -> Result<UpgradeOutcome, ServerError> {
     let listener = Arc::clone(&publication.listener);
     let listener_identity = publication.guard.identity;
     let upgrade_manager = Arc::clone(&manager);
@@ -1141,6 +1198,7 @@ async fn drive_exec_upgrade(
     let mut service_tick = tokio::time::interval(SOCKET_PUBLICATION_INTERVAL);
     service_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut publication_repair_requested = false;
+    let mut cold_shutdown_requested = false;
     // Full history preflight happens before request draining. Keep the same
     // listener serving new clients; the existing request gate owns the later
     // quiescence boundary. Storage waits remain user-cancellable throughout.
@@ -1166,20 +1224,21 @@ async fn drive_exec_upgrade(
                     // to the outer publication owner; never replace this fd.
                 }
             },
-            result = &mut upgrade => return result.map(Some).map_err(|error|
-                ServerError::Shutdown { failures: error.to_string() }),
-            signal = tokio::signal::ctrl_c() => {
-                signal.map_err(|source| ServerError::io(&socket_path, source))?;
-                cancellation.cancel();
-                if let Some(durable) = &manager.persistence { durable.cancel_storage_waits(); }
-                let _ = upgrade.await;
-                let _fence = match prepare_cold_shutdown(&manager, sigchld).await {
-                    Ok(fence) => fence,
-                    Err(failures) => return Ok(Some(Err(UpgradeAbort::BeforeExtract(ServerError::Shutdown { failures })))),
+            result = &mut upgrade => {
+                let result = result.map_err(|error| ServerError::Shutdown { failures: error.to_string() })?;
+                let abort = match result {
+                    Ok(()) => unreachable!("successful exec replaces the process image"),
+                    Err(abort) => abort,
                 };
-                manager.shutdown_owned_controls(TMUX_SHUTDOWN_TIMEOUT)?;
-                manager.qualification_stats.finish();
-                return Ok(None);
+                if cold_shutdown_requested && !matches!(abort, UpgradeAbort::AfterExtract(_)) {
+                    return Ok(UpgradeOutcome::ColdShutdown);
+                }
+                return Ok(UpgradeOutcome::Aborted(abort));
+            },
+            _ = sigint.recv(), if !cold_shutdown_requested => {
+                cold_shutdown_requested = true;
+                cancellation.cancel();
+                if let Some(durable) = &manager.persistence { durable.cancel_upgrade_audit(); }
             }
             accepted = listener.accept() => {
                 match accepted {
@@ -1283,8 +1342,7 @@ fn perform_exec_upgrade(
         .map_err(|failures| UpgradeAbort::BeforeExtract(ServerError::Shutdown { failures }))?;
 
     // Fence new request mutations and wait until every already-admitted request
-    // has written its response. The fence is RAII-reversible until extraction,
-    // so timeout or owner preflight failure restores complete service.
+    // has written its response. Keep the fence reversible until transfer commits.
     let mut request_fence = manager
         .upgrade_requests
         .begin_drain(UPGRADE_QUIESCE_TIMEOUT)
@@ -1332,45 +1390,52 @@ fn perform_exec_upgrade(
     let prepared_by_owner = Arc::clone(&prepared);
     let publication_path = socket_path.to_path_buf();
     let owner_cancellation = Arc::clone(cancellation);
-    // Snapshot, validate, and serialize under the same native owner turn that
-    // extracts descriptors. Any preflight error returns before forgetting a
-    // child or closing a reader, so the request fence restores service.
-    // Persist the derived continuation while ownership transfer is reversible.
-    // The owner preflight below still owns the point of no return.
+    // Persist the derived continuation before parking. The owner validates the
+    // live descriptors and serializes the manifest in the turn that parks them.
     for run in manager.registry.pin_native_for_checkpoint() {
-        run.prepare_terminal_checkpoint_for_upgrade()
+        run.prepare_terminal_checkpoint_for_upgrade(&cancellation.cancelled)
             .map_err(|failures| UpgradeAbort::BeforeExtract(ServerError::Shutdown { failures }))?;
     }
     #[cfg(test)]
-    if let Some(directory) = std::env::var_os("CTXMUX_TEST_UPGRADE_LATE_TAIL") {
+    let late_append = if let Some(directory) = std::env::var_os("CTXMUX_TEST_UPGRADE_LATE_TAIL") {
         let directory = PathBuf::from(directory);
-        let run = manager
+        let runs: Vec<_> = manager
             .registry
             .pin_native_for_checkpoint()
-            .pop()
-            .expect("one private tail Run");
-        let before = run.info().latest_output_bytes;
-        manager
-            .persistence
-            .as_ref()
-            .unwrap()
-            .force_append_storage_full();
+            .into_iter()
+            .map(|run| {
+                let before = run.info().latest_output_bytes;
+                (run, before)
+            })
+            .collect();
+        assert!(!runs.is_empty());
+        // Hold the real writer at the first late append so all original
+        // readers can park before the physical fault is observed.
+        let append = durable.pause_next_append();
+        durable.force_append_storage_full();
         fs::write(directory.join("release-tail"), b"release").unwrap();
-        while run.info().latest_output_bytes < before + b"post-checkpoint-tail\r\n".len() as u64 {
-            cancellation.check().map_err(|failures| {
-                UpgradeAbort::BeforeExtract(ServerError::Shutdown { failures })
-            })?;
-            thread::sleep(Duration::from_millis(1));
+        for (run, before) in runs {
+            while run.info().latest_output_bytes < before + b"post-checkpoint-tail\r\n".len() as u64
+            {
+                cancellation.check().map_err(|failures| {
+                    UpgradeAbort::BeforeExtract(ServerError::Shutdown { failures })
+                })?;
+                thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(run.info().durable_output_bytes, Some(before));
         }
-        assert!(run.info().durable_output_bytes.unwrap() < run.info().latest_output_bytes);
-    }
+        Some(append)
+    } else {
+        None
+    };
+    let durable_for_owner = durable.clone();
     let live = manager
         .native_runs
-        .extract_for_handoff_after_preflight(Box::new(move |live| {
+        .park_for_handoff(Box::new(move |live| {
             owner_cancellation.check()?;
             ensure_socket_identity(&publication_path, listener_identity)
                 .map_err(|error| error.to_string())?;
-            if durable.is_failed() || durable.is_capacity_blocked() {
+            if durable_for_owner.is_failed() || durable_for_owner.is_capacity_blocked() {
                 return Err(
                     "durable state requires recovery; live ownership was preserved".to_owned(),
                 );
@@ -1423,29 +1488,40 @@ fn perform_exec_upgrade(
             Ok(())
         }))
         .map_err(|failures| UpgradeAbort::BeforeExtract(ServerError::Shutdown { failures }))?;
-    request_fence.commit();
     #[cfg(test)]
     if let Some(marker) = std::env::var_os("CTXMUX_TEST_UPGRADE_EXTRACTED") {
         fs::write(marker, b"extracted").expect("publish subprocess upgrade barrier");
     }
 
-    // Durable-commit barrier AFTER extract (corrected order): extract closes
-    // each run's pty reader (via `entry.output = None`) and relinquishes its
-    // child/control, so after extract the owner enqueues no further Appends.
-    // Draining the FIFO barrier here fences every byte ever read before we exec,
-    // guaranteeing the persisted cursor covers all of them. A barrier *before*
-    // extract would race the still-running reader and could leave a replay gap.
-    //
-    // The barrier fences what was OFFERED, which is only the same thing as what
-    // was READ once every outstanding byte has been offered. Ordinary admission
-    // may drop or skip an append under queue pressure and let the next push
-    // re-offer those bytes — and extract just removed every next push. So each
-    // Run settles its debt first, blocking; then the barrier's guarantee is the
-    // one this comment claims.
-    offer_outstanding_output_before_barrier(manager, &live)?;
-    manager
-        .persistence_barrier()
-        .map_err(UpgradeAbort::AfterExtract)?;
+    #[cfg(test)]
+    if let Some((reached, release)) = late_append {
+        reached.recv_timeout(Duration::from_secs(5)).unwrap();
+        release.send(()).unwrap();
+    }
+
+    let restore =
+        |handoff: native_runtime::NativeHandoff, fence: &mut UpgradeRequestFence, error| {
+            match handoff.finish(HandoffDecision::Restore) {
+                Ok(_) => UpgradeAbort::Restored(error),
+                Err(failures) => {
+                    fence.commit();
+                    UpgradeAbort::AfterExtract(ServerError::Shutdown { failures })
+                }
+            }
+        };
+
+    // With the original readers parked, the final offers and FIFO barrier
+    // together prove every byte read before transfer is durable.
+    if let Err(error) =
+        offer_outstanding_output_before_barrier(manager, &live.descriptors, &cancellation.cancelled)
+            .and_then(|()| {
+                durable
+                    .upgrade_barrier(&cancellation.cancelled)
+                    .map_err(ServerError::from)
+            })
+    {
+        return Err(restore(live, &mut request_fence, error));
+    }
 
     #[cfg(test)]
     if let Some(marker) = std::env::var_os("CTXMUX_TEST_UPGRADE_BEFORE_EXEC") {
@@ -1456,9 +1532,23 @@ fn perform_exec_upgrade(
         }
     }
 
+    // Choose between cancellation and irreversible transfer under the same
+    // gate, including descriptor inheritance and exec.
+    let gate = mutex_lock(&cancellation.exec_gate);
+    if let Err(failures) = cancellation.check() {
+        return Err(restore(
+            live,
+            &mut request_fence,
+            ServerError::Shutdown { failures },
+        ));
+    }
+    request_fence.commit();
+    live.finish(HandoffDecision::Commit)
+        .map_err(|failures| UpgradeAbort::AfterExtract(ServerError::Shutdown { failures }))?;
+
     let (handoff_file, manifest) = mutex_lock(&prepared)
         .take()
-        .expect("successful extraction completed manifest preflight");
+        .expect("successful parking completed manifest preflight");
     let read_fd = handoff_file.as_raw_fd();
 
     // Clear CLOEXEC LAST, immediately before execve, on exactly the fds that
@@ -1486,14 +1576,6 @@ fn perform_exec_upgrade(
         .arg(read_fd.to_string())
         .arg("--resource-limits")
         .arg(serde_json::to_string(&resources).expect("resource policy serializes"));
-    // Linearize the last cancel/exec decision. A completed storage barrier
-    // must not override cancellation already accepted by the signal handler.
-    let gate = mutex_lock(&cancellation.exec_gate);
-    if cancellation.cancelled.load(Ordering::Acquire) {
-        return Err(UpgradeAbort::AfterExtract(ServerError::Shutdown {
-            failures: "exec-in-place upgrade cancelled".to_owned(),
-        }));
-    }
     let exec_error = command.exec(); // only returns on failure
     drop(gate);
     // Keep the manifest file alive until here so the fd is not closed before exec.
@@ -3550,13 +3632,6 @@ impl RunManager {
             ErrorCode::UnsupportedCapability,
             "tmux pane import is not persisted; use a memory-only ctxmux daemon",
         ))
-    }
-
-    fn persistence_barrier(&self) -> Result<(), ServerError> {
-        match &self.persistence {
-            Some(persistence) => persistence.barrier().map_err(ServerError::from),
-            None => Ok(()),
-        }
     }
 
     fn advance_shutdown_creations(
@@ -6059,9 +6134,9 @@ impl Run {
         }
     }
 
-    fn native_owner_draining(&self) {
+    fn set_native_handoff_draining(&self, draining: bool) {
         if let Some(service) = &self.native_service {
-            service.draining();
+            service.set_handoff_draining(draining);
         }
     }
 
@@ -6443,22 +6518,11 @@ impl Run {
         self.lock_owner(&self.output).mark_source_gap()
     }
 
-    /// Offer every byte this Run has read but never handed to persistence, so a
-    /// following durable barrier actually fences the whole log.
-    ///
-    /// Called once per Run on the exec-in-place path, between extract (which
-    /// stops the pty readers) and the barrier. Ordinary output admission is
-    /// allowed to drop or skip an append because the offered watermark stays put
-    /// and the NEXT push re-offers the same bytes; extract removes that next
-    /// push, so without this the barrier fences an offered watermark that lags
-    /// the log and the upgrade exec's over the difference. Those bytes are then
-    /// unrecoverable: they are out of the pty kernel buffer already, and the
-    /// incoming image resumes from the persisted cursor.
-    ///
-    /// Safe to call when nothing is outstanding, which is the common case: the
-    /// render is empty, `append_blocking` is never reached, and the barrier
-    /// behaves exactly as before.
-    fn prepare_terminal_checkpoint_for_upgrade(&self) -> Result<(), String> {
+    /// Save the derived continuation while the original owner can still refuse upgrade.
+    fn prepare_terminal_checkpoint_for_upgrade(
+        &self,
+        cancelled: &AtomicBool,
+    ) -> Result<(), String> {
         let Some(persistence) = self.lock_owner(&self.persistence).active().cloned() else {
             return Ok(());
         };
@@ -6477,16 +6541,17 @@ impl Run {
             };
             (output.replay(persistence.next_replay_start()), saved)
         };
-        if !replay.chunks.is_empty() && !persistence.append_blocking(self.id, replay) {
+        if !replay.chunks.is_empty() && !persistence.append_for_upgrade(self.id, replay, cancelled)
+        {
             return Err(format!(
                 "Run {} could not commit original output before its terminal checkpoint",
                 self.id
             ));
         }
-        persistence.save_terminal_checkpoint_for_handoff(self.id, saved)
+        persistence.save_terminal_checkpoint_for_handoff(self.id, saved, cancelled)
     }
 
-    fn offer_outstanding_output_for_handoff(&self) -> Result<(), String> {
+    fn offer_outstanding_output_for_handoff(&self, cancelled: &AtomicBool) -> Result<(), String> {
         let Some(persistence) = self.lock_owner(&self.persistence).active().cloned() else {
             return Ok(());
         };
@@ -6502,7 +6567,7 @@ impl Run {
                 }
                 output.offer_replay(outstanding)
             };
-            if !persistence.append_blocking(self.id, replay) {
+            if !persistence.append_for_upgrade(self.id, replay, cancelled) {
                 return Err(format!(
                     "Run {} could not offer output before handoff",
                     self.id
@@ -6779,6 +6844,13 @@ impl Run {
 
     fn is_running(&self) -> bool {
         mutex_lock(&self.state).is_running()
+    }
+
+    fn cold_shutdown_ready(&self) -> bool {
+        self.terminal_visibility_ready()
+            && self.child_reaped()
+            && (self.persistence_mode == PersistenceMode::MemoryOnly
+                || self.durable_terminal_confirmed())
     }
 
     fn durable_terminal_confirmed(&self) -> bool {
@@ -11641,8 +11713,8 @@ mod tests {
             .block_on(async {
                 let (persistence, recovered) =
                     super::Persistence::open(directory.join("state")).unwrap();
+                super::initialize_diagnostics(super::ResourceLimits::default()).unwrap();
                 if std::env::var_os("CTXMUX_TEST_UPGRADE_PREFLIGHT_HOLD").is_some() {
-                    super::initialize_diagnostics(super::ResourceLimits::default()).unwrap();
                     let (reached, release) = persistence.pause_next_upgrade_preflight();
                     let control = directory.clone();
                     std::thread::spawn(move || {
@@ -11655,6 +11727,40 @@ mod tests {
                     });
                 }
                 let manager = Arc::new(RunManager::persistent(persistence, recovered));
+                if std::env::var_os("CTXMUX_TEST_UPGRADE_RELEASABLE_STORAGE").is_some() {
+                    let manager = Arc::clone(&manager);
+                    let directory = directory.clone();
+                    tokio::spawn(async move {
+                        while !directory.join("release-storage").exists() {
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                        let mut committed = BTreeMap::new();
+                        for run in manager.registry.pin_native_for_checkpoint() {
+                            let durable =
+                                run.lock_owner(&run.persistence).active().unwrap().clone();
+                            let page = durable
+                                .read_replay_page(run.id, 0, durable.durable_head())
+                                .await
+                                .unwrap();
+                            committed.insert(run.id, replay_bytes(&page.chunks));
+                        }
+                        fs::write(
+                            directory.join("committed-before-release.tmp"),
+                            serde_json::to_vec(&committed).unwrap(),
+                        )
+                        .unwrap();
+                        fs::rename(
+                            directory.join("committed-before-release.tmp"),
+                            directory.join("committed-before-release.json"),
+                        )
+                        .unwrap();
+                        manager
+                            .persistence
+                            .as_ref()
+                            .unwrap()
+                            .release_forced_append_storage_full();
+                    });
+                }
                 let socket = directory.join("sock");
                 let listener = tokio::net::UnixListener::bind(&socket).unwrap();
                 super::serve_with_manager(
@@ -12109,6 +12215,7 @@ mod tests {
         })
         .await
         .unwrap();
+        let identity = client.runtime_info().await.unwrap();
         let run = start_preflight_pty_fixture(&client, &fixture_exited).await;
         let original_pid = run.pid.unwrap();
         let pid = rustix::process::Pid::from_raw(i32::try_from(child.0.id()).unwrap()).unwrap();
@@ -12156,43 +12263,235 @@ mod tests {
         .expect(
             "Ctrl-C cancels the audit, exits without exec, and closes the original PTY fixture",
         );
+        assert!(!process_exists(original_pid));
+        expect_cold_upgrade_exit(temp.path(), &identity, &run, b"preflight-child-ready\r\n").await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one signal fixture observes original live and durable bytes, recovery, shutdown and cold reopen"
+    )]
     async fn real_sighup_storage_wait_remains_ctrl_c_cancellable_after_extract() {
-        signal_upgrade_cancellation(false).await;
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn real_ctrl_c_after_durable_upgrade_barrier_prevents_exec() {
-        signal_upgrade_cancellation(true).await;
-    }
-
-    fn upgrade_cancellation_spec(after_barrier: bool, directory: &std::path::Path) -> RunSpec {
-        if after_barrier {
-            long_running_spec()
-        } else {
-            RunSpec {
-                program: "/bin/sh".to_owned(),
-                args: vec![
-                    "-c".to_owned(),
-                    concat!(
-                        "IFS= read -r line; printf '%s\\n' \"$line\"; ",
-                        "while [ ! -e \"$1/release-tail\" ]; do sleep 0.01; done; ",
-                        "printf 'post-checkpoint-tail\\n'; exec /bin/cat"
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path();
+        let launch = |hold_storage: bool, log: &str| {
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            if hold_storage {
+                command
+                    .env("CTXMUX_TEST_UPGRADE_RELEASABLE_STORAGE", "1")
+                    .env("CTXMUX_TEST_UPGRADE_EXTRACTED", directory.join("extracted"))
+                    .env("CTXMUX_TEST_UPGRADE_LATE_TAIL", directory)
+                    .env(
+                        "CTXMUX_TEST_UPGRADE_RETRY_MARKER",
+                        directory.join("actual-storage-retry"),
                     )
-                    .to_owned(),
-                    "ctxmux-upgrade-tail".to_owned(),
-                    directory.to_string_lossy().into_owned(),
-                ],
-                ..long_running_spec()
+                    .env(
+                        "CTXMUX_TEST_UPGRADE_TARGET",
+                        ctxmux_test_support::fixture_executable(),
+                    )
+                    .env(
+                        "CTXMUX_FIXTURE_HANDOFF_SCHEMA",
+                        super::handoff::HANDOFF_SCHEMA,
+                    );
             }
+            UpgradeTestChild(
+                command
+                    .args([
+                        "--exact",
+                        "tests::upgrade_storage_pressure_subprocess",
+                        "--nocapture",
+                    ])
+                    .env("CTXMUX_TEST_UPGRADE_PRESSURE_DIR", directory)
+                    .stdout(Stdio::null())
+                    .stderr(fs::File::create(directory.join(log)).unwrap())
+                    .spawn()
+                    .unwrap(),
+            )
+        };
+        let mut daemon = launch(true, "pressure.log");
+        let client = Client::new(directory.join("sock"));
+        let original = wait_for_pressure_runtime(&client).await;
+        let mut runs = Vec::new();
+        for prefix in ["pressure", "neighbor-ok"] {
+            let run = client
+                .start(RunSpec {
+                    program: "/bin/sh".to_owned(),
+                    args: vec![
+                        "-c".to_owned(),
+                        concat!(
+                            "stty -echo || exit 1; printf '%s\\n' \"$2\"; ",
+                            "while [ ! -e \"$1/release-tail\" ]; do sleep 0.01; done; ",
+                            "printf 'post-checkpoint-tail\\n'; exec /bin/cat"
+                        )
+                        .to_owned(),
+                        "ctxmux-upgrade-pressure-pair".to_owned(),
+                        directory.to_string_lossy().into_owned(),
+                        prefix.to_owned(),
+                    ],
+                    ..long_running_spec()
+                })
+                .await
+                .unwrap();
+            let bytes = format!("{prefix}\r\n").into_bytes();
+            expect_original_raw(&client, &run, &bytes).await;
+            wait_for_pressure_commit(&client, &run, bytes.len()).await;
+            runs.push((run, bytes));
         }
+        assert_ne!(runs[0].0.pid, runs[1].0.pid);
+        daemon.signal(rustix::process::Signal::HUP);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !directory.join("extracted").exists()
+                || !directory.join("actual-storage-retry").exists()
+            {
+                assert!(daemon.0.try_wait().unwrap().is_none());
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|error| {
+            panic!(
+                "upgrade did not park under storage pressure: {error}; {}",
+                fs::read_to_string(directory.join("pressure.log")).unwrap()
+            );
+        });
+        daemon.signal(rustix::process::Signal::INT);
+        let cancellation_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        tokio::time::timeout_at(cancellation_deadline, async {
+            while !fs::read_to_string(directory.join("pressure.log"))
+                .unwrap()
+                .contains("cold shutdown refused")
+            {
+                assert!(daemon.0.try_wait().unwrap().is_none());
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("SIGINT settles as a truthful refusal within the original five seconds");
+        tokio::time::sleep_until(cancellation_deadline).await;
+        assert!(
+            daemon.0.try_wait().unwrap().is_none(),
+            "storage refusal preserves the original process at the frozen exit deadline"
+        );
+        let reconnected = Client::new(directory.join("sock"));
+        let still_serving = wait_for_pressure_runtime(&reconnected).await;
+        assert_eq!(still_serving.runtime_id, original.runtime_id);
+        assert_eq!(
+            still_serving.daemon_instance_id,
+            original.daemon_instance_id
+        );
+        let committed = runs
+            .iter()
+            .map(|(run, bytes)| (run.id, bytes.clone()))
+            .collect::<BTreeMap<_, _>>();
+        for ((run, bytes), probe) in runs.iter_mut().zip(["owner-input", "neighbor-input"]) {
+            let state = reconnected.status(run.id).await.unwrap();
+            assert_eq!(state.pid, run.pid);
+            assert_eq!(state.state, RunState::Running);
+            assert_eq!(
+                state.native_service.unwrap().owner,
+                ctxmux_protocol::NativeOwnerStatus::Serving {}
+            );
+            assert!(process_exists(run.pid.unwrap()));
+            assert_eq!(state.durable_output_bytes, Some(bytes.len() as u64));
+            bytes.extend_from_slice(b"post-checkpoint-tail\r\n");
+            expect_original_raw(&reconnected, run, bytes).await;
+            let request = format!("{probe}\n");
+            let result = reconnected
+                .input(run.id, request.as_bytes().to_vec())
+                .await
+                .unwrap();
+            assert_eq!(result.run.pid, run.pid);
+            assert_eq!(
+                result.receipt.range.end_byte - result.receipt.range.start_byte,
+                request.len() as u64
+            );
+            bytes.extend_from_slice(format!("{probe}\r\n").as_bytes());
+            expect_original_raw(&reconnected, run, bytes).await;
+        }
+        fs::write(directory.join("release-storage"), b"release").unwrap();
+        for (run, bytes) in &runs {
+            wait_for_pressure_commit(&reconnected, run, bytes.len()).await;
+        }
+        assert_eq!(
+            serde_json::from_slice::<BTreeMap<RunId, Vec<u8>>>(
+                &fs::read(directory.join("committed-before-release.json")).unwrap()
+            )
+            .unwrap(),
+            committed,
+            "the original durable reader returns the exact committed prefix for each Run under pressure"
+        );
+        daemon.signal(rustix::process::Signal::INT);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), daemon.wait_for_exit())
+                .await
+                .expect("same owner can cold-shut down after real settlement")
+                .success()
+        );
+        for (run, _) in &runs {
+            assert!(!process_exists(run.pid.unwrap()));
+        }
+
+        let mut reopened = launch(false, "reopened.log");
+        let cold_identity = wait_for_pressure_runtime(&client).await;
+        assert_eq!(cold_identity.runtime_id, original.runtime_id);
+        assert_ne!(
+            cold_identity.daemon_instance_id,
+            original.daemon_instance_id
+        );
+        for (run, bytes) in &runs {
+            let recovered = client.status(run.id).await.unwrap();
+            assert_eq!(recovered.id, run.id);
+            assert!(matches!(recovered.state, RunState::Exited { .. }));
+            assert_eq!(recovered.durable_output_bytes, Some(bytes.len() as u64));
+            expect_original_raw(&client, &recovered, bytes).await;
+        }
+        reopened.signal(rustix::process::Signal::INT);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), reopened.wait_for_exit())
+                .await
+                .unwrap()
+                .success()
+        );
+    }
+
+    async fn wait_for_pressure_runtime(client: &Client) -> ctxmux_protocol::RuntimeIdentity {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(identity) = client.runtime_info().await {
+                    return identity;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the daemon serves a real Hello")
+    }
+
+    async fn wait_for_pressure_commit(client: &Client, original: &RunInfo, bytes: usize) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let status = client.status(original.id).await.unwrap();
+                assert_eq!(status.pid, original.pid);
+                assert_eq!(status.state, RunState::Running);
+                if status.durable_output_bytes == Some(bytes as u64) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the original storage owner commits the exact output head");
     }
 
     struct UpgradeTestChild(std::process::Child);
 
     impl UpgradeTestChild {
+        fn signal(&self, signal: rustix::process::Signal) {
+            let pid = rustix::process::Pid::from_raw(i32::try_from(self.0.id()).unwrap()).unwrap();
+            rustix::process::kill_process(pid, signal).unwrap();
+        }
+
         async fn wait_for_exit(&mut self) -> std::process::ExitStatus {
             loop {
                 if let Some(status) = self.0.try_wait().unwrap() {
@@ -12210,27 +12509,15 @@ mod tests {
         }
     }
 
-    #[allow(
-        clippy::too_many_lines,
-        reason = "one signal fixture keeps the extract barrier, actual storage retry, cancellation and retained child proof together"
-    )]
-    async fn signal_upgrade_cancellation(after_barrier: bool) {
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn real_ctrl_c_after_durable_upgrade_barrier_prevents_exec() {
         let temp = tempfile::tempdir().unwrap();
         let marker = temp.path().join("extracted");
         let before_exec = temp.path().join("before-exec");
         let target = ctxmux_test_support::fixture_executable();
         let log = fs::File::create(temp.path().join("daemon.log")).unwrap();
         let mut command = Command::new(std::env::current_exe().unwrap());
-        if after_barrier {
-            command.env("CTXMUX_TEST_UPGRADE_BEFORE_EXEC", &before_exec);
-        } else {
-            command
-                .env("CTXMUX_TEST_UPGRADE_LATE_TAIL", temp.path())
-                .env(
-                    "CTXMUX_TEST_UPGRADE_RETRY_MARKER",
-                    temp.path().join("actual-storage-retry"),
-                );
-        }
+        command.env("CTXMUX_TEST_UPGRADE_BEFORE_EXEC", &before_exec);
         let mut child = UpgradeTestChild(
             command
                 .args([
@@ -12258,20 +12545,15 @@ mod tests {
         })
         .await
         .unwrap();
-        let spec = upgrade_cancellation_spec(after_barrier, temp.path());
-        let run = client.start(spec).await.unwrap();
+        let original = client.runtime_info().await.unwrap();
+        let run = client.start(long_running_spec()).await.unwrap();
         client.input(run.id, b"pressure\n".to_vec()).await.unwrap();
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while client.status(run.id).await.unwrap().latest_output_bytes == 0 {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
+        let expected = b"pressure\r\npressure\r\n";
+        expect_original_raw(&client, &run, expected).await;
         let pid = rustix::process::Pid::from_raw(i32::try_from(child.0.id()).unwrap()).unwrap();
         rustix::process::kill_process(pid, rustix::process::Signal::HUP).unwrap();
         tokio::time::timeout(Duration::from_secs(5), async {
-            while !(if after_barrier { &before_exec } else { &marker }).exists() {
+            while !before_exec.exists() {
                 assert!(child.0.try_wait().unwrap().is_none());
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -12283,24 +12565,8 @@ mod tests {
                 fs::read_to_string(temp.path().join("daemon.log")).unwrap()
             )
         });
-        assert!(
-            child.0.try_wait().unwrap().is_none(),
-            "durable barrier really waits under pressure"
-        );
-        if !after_barrier {
-            tokio::time::timeout(Duration::from_secs(5), async {
-                while !temp.path().join("actual-storage-retry").exists() {
-                    assert!(child.0.try_wait().unwrap().is_none());
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            })
-            .await
-            .expect("the extracted output must reach the actual failing append owner");
-            assert!(
-                temp.path().join("actual-storage-retry").exists(),
-                "actual accepted output reached the failing storage owner"
-            );
-        }
+        assert!(marker.exists(), "the original Native owners were parked");
+        assert!(child.0.try_wait().unwrap().is_none());
         rustix::process::kill_process(pid, rustix::process::Signal::INT).unwrap();
         let status = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
@@ -12311,12 +12577,78 @@ mod tests {
             }
         })
         .await
-        .expect("Ctrl-C cancels a real post-extract storage wait");
+        .expect("Ctrl-C prevents exec after the durable barrier and cold-shuts down");
         assert!(
             status.success(),
             "{}",
             fs::read_to_string(temp.path().join("daemon.log")).unwrap()
         );
+        assert!(!process_exists(run.pid.unwrap()));
+
+        expect_cold_upgrade_exit(temp.path(), &original, &run, expected).await;
+    }
+
+    async fn expect_cold_upgrade_exit(
+        directory: &std::path::Path,
+        original: &ctxmux_protocol::RuntimeIdentity,
+        run: &RunInfo,
+        expected: &[u8],
+    ) {
+        let (persistence, recovered) = super::Persistence::open(directory.join("state")).unwrap();
+        let reopened =
+            InProcessServer::start(Arc::new(RunManager::persistent(persistence, recovered)));
+        let identity = reopened.client.runtime_info().await.unwrap();
+        assert_eq!(identity.runtime_id, original.runtime_id);
+        assert_ne!(identity.daemon_instance_id, original.daemon_instance_id);
+        let saved = reopened.client.status(run.id).await.unwrap();
+        assert!(matches!(saved.state, RunState::Exited { .. }));
+        assert_eq!(saved.durable_output_bytes, Some(expected.len() as u64));
+        expect_original_raw(&reopened.client, &saved, expected).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cold_shutdown_refuses_a_previous_unconfirmed_native_terminal() {
+        let directory = tempfile::tempdir().unwrap();
+        let (persistence, recovered) =
+            super::Persistence::open(directory.path().join("state")).unwrap();
+        let server = InProcessServer::start(Arc::new(RunManager::persistent(
+            persistence.clone(),
+            recovered,
+        )));
+        let first = server.client.start(long_running_spec()).await.unwrap();
+        let neighbor = server.client.start(long_running_spec()).await.unwrap();
+        // Simulate a stopped writer that left no shared pressure/failure latch.
+        // Stop the real first child and let its original finalizer discover
+        // that it cannot commit the terminal state.
+        persistence.cancel_storage_waits();
+        server.client.stop_once(first.id).await.unwrap();
+        let original = server.manager.get(first.id).unwrap();
+        assert!(original.terminal_visibility_ready());
+        assert!(original.durable_terminal.get().is_some_and(Result::is_err));
+        assert!(persistence.check_cold_shutdown().is_ok());
+        assert!(!process_exists(first.pid.unwrap()));
+
+        let mut exits =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::child()).unwrap();
+        let refusal = super::prepare_cold_shutdown(&server.manager, &mut exits)
+            .await
+            .err()
+            .expect("the original unconfirmed terminal still refuses shutdown");
+        assert!(refusal.contains(&first.id.to_string()) && refusal.contains("durable terminal"));
+        let result = server
+            .client
+            .input(neighbor.id, b"still-serving\n".to_vec())
+            .await
+            .unwrap();
+        assert_eq!(result.run.pid, neighbor.pid);
+        assert!(process_exists(neighbor.pid.unwrap()));
+        expect_original_raw(
+            &server.client,
+            &neighbor,
+            b"still-serving\r\nstill-serving\r\n",
+        )
+        .await;
+        server.client.stop_once(neighbor.id).await.unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -13304,7 +13636,7 @@ mod tests {
                 .manager
                 .pin(run.id)
                 .unwrap()
-                .prepare_terminal_checkpoint_for_upgrade()
+                .prepare_terminal_checkpoint_for_upgrade(&std::sync::atomic::AtomicBool::new(false))
                 .unwrap();
         }
         let gap = server

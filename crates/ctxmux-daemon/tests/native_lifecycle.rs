@@ -1273,6 +1273,73 @@ async fn stable_process_resources(pid: u32) -> (usize, usize) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cold_shutdown_paces_stops_across_the_cleanup_pool() {
+    let daemon = TestDaemon::start_persistent_with_resources(r#"{"cleanup_workers":8}"#).await;
+    let directory = Arc::clone(&daemon.directory);
+    let socket = daemon.client.socket_path().to_owned();
+    let keep_running = directory.path().join("keep-running");
+    std::fs::write(&keep_running, b"run").unwrap();
+    let mut runs = Vec::new();
+    // The ninth Run must start its Stop clock when a cleanup worker can take
+    // it. All original children hold their worker for the TERM grace period.
+    for index in 0..9 {
+        let mut spec = interactive_shell();
+        spec.program = "python3".to_owned();
+        let script = r"
+import os, signal, sys, time
+for signum in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+    signal.signal(signum, signal.SIG_IGN)
+os.write(1, sys.argv[2].encode())
+while os.path.exists(sys.argv[1]):
+    time.sleep(0.025)
+";
+        let expected = format!("cleanup-run-{index}");
+        spec.args = vec![
+            "-c".to_owned(),
+            script.to_owned(),
+            keep_running.to_string_lossy().into_owned(),
+            expected.clone(),
+        ];
+        let run = daemon.client.start(spec).await.unwrap();
+        let (mut reader, snapshot) = daemon.client.attach(run.id, 0).await.unwrap();
+        let mut received = replay_bytes(&snapshot.replay.chunks);
+        let mut cursor = snapshot.replay.latest_output_bytes;
+        wait_for_output(&mut reader, &mut received, &mut cursor, expected.as_bytes()).await;
+        assert_eq!(received, expected.as_bytes());
+        runs.push((run, received));
+    }
+    let mut daemon = daemon;
+    daemon.wait_for_interrupt_shutdown().unwrap();
+    assert!(daemon.child.wait().unwrap().success());
+    for (run, _) in &runs {
+        let pid = rustix::process::Pid::from_raw(i32::try_from(run.pid.unwrap()).unwrap()).unwrap();
+        assert_eq!(
+            rustix::process::test_kill_process(pid),
+            Err(rustix::io::Errno::SRCH)
+        );
+    }
+
+    let child = Command::new(env!("CARGO_BIN_EXE_ctxmuxd"))
+        .arg("--socket")
+        .arg(&socket)
+        .arg("--state-dir")
+        .arg(directory.path().join("state"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .unwrap();
+    let reopened = TestDaemon::from_spawned(child, directory, socket).await;
+    for (run, bytes) in runs {
+        let (_, snapshot) = reopened.client.attach(run.id, 0).await.unwrap();
+        assert_eq!(snapshot.run.pid, run.pid);
+        assert!(matches!(snapshot.run.state, RunState::Exited { .. }));
+        assert_eq!(snapshot.run.durable_output_bytes, Some(bytes.len() as u64));
+        assert_eq!(replay_bytes(&snapshot.replay.chunks), bytes);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn capability_requirements_reject_before_a_real_memory_only_run_is_created() {
     let daemon = TestDaemon::start().await;
     assert!(

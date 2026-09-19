@@ -69,8 +69,16 @@ export CTXMUX_SOCKET=target/ctxmux.sock
 target/debug/ctxmux runtime
 ```
 
-A cold restart or crash does not adopt live PTY control; a previously running
-Run is reported as interrupted. In persistent mode, an intentional `SIGHUP`
+On explicit `SIGINT`, the daemon drains admitted mutations and stops its
+published Native Runs. Persistent Runs keep their confirmed exit state and
+output across a cold start. If the daemon cannot confirm Stop or durable
+settlement, it keeps serving. Use `ctxmux storage <run-id>` to inspect storage
+pressure and the committed offset, then send another `SIGINT` after settlement.
+During an upgrade, `SIGINT` requests the same cold shutdown if cancellation
+wins the final transfer decision.
+
+After an unexpected daemon exit, a previously running Run recovers as
+interrupted. In persistent mode, an intentional `SIGHUP`
 instead performs an exec-in-place upgrade: the daemon PID, listener, child PID,
 PTY control, ordered output cursor, and recoverable-Input retry truth continue
 in the incoming image. Existing attachment connections close and reconnect

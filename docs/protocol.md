@@ -1162,10 +1162,14 @@ output cursors.
 An explicit `SIGINT` cold shutdown drains admitted mutations and stops the
 published Native Runs through their POSIX session owners before exiting. The
 original terminal output and exit facts remain readable after cold start.
-Unconfirmed Native Stop keeps the daemon serving so the caller can inspect the
-original Run. A process outside the Run's owned POSIX session is outside this
-guarantee. Unexpected daemon death and a recovered `daemon_restart` interruption
-do not attest that an old process group exited.
+Before signalling live children, the daemon checks writer pressure and waits
+for previously accepted appends to settle within the request drain budget.
+Even when all Raw output is committed, the shared writer must still confirm
+each terminal transaction. If Stop or durable settlement is unconfirmed, the
+daemon keeps serving so the caller can inspect the original Runs. After
+settlement, a fresh `SIGINT` requests shutdown again. This guarantee applies to
+the Run's owned POSIX session. Unexpected daemon death and a recovered
+`daemon_restart` interruption leave old process-group exit unconfirmed.
 The serving daemon retains its executable route at startup, before a later
 replacement can make Linux report its running image as deleted. A verified
 absolute, relative or PATH symlink launch route selects the replacement at
@@ -1194,19 +1198,20 @@ only that upgrade is refused, without relaxing storage bounds. If the original
 socket publication is lost or cannot be verified, the upgrade yields to the
 same [publication owner](architecture.md#socket-publication-and-identity):
 only the upgrade and its audit are cancelled, and publication repair waits for
-the worker's actual extraction outcome. Healthy durable service is not shut
-down. A historical
+the worker's actual ownership outcome. A historical
 integrity failure or external store change refuses this upgrade with the original live owners intact,
 as specified by the [planned exec contract](architecture.md#planned-exec-in-place-upgrade).
-Incoming recovery still validates the complete store; this preflight does not
-promise rollback from a new failure after extraction. Requests
+Incoming recovery still validates the complete store after transfer. Requests
 already admitted retain their permit through owner completion and response
 write, while later attachment commands receive an explicit retryable
 `backend_unavailable` result with `not_applied`. Drain timeout, handoff-file
-setup failure, or all-owner preflight failure restores normal admission. After
-extraction, ownership has been relinquished to the pending exec and a handoff
-or ownership error is fail-stop; recoverable publication conditions are described
-below. The schema-v20 handoff manifest carries the complete established
+setup failure, or all-owner preflight failure restores normal admission. The
+outgoing Native owner parks the original readers and child handles through the
+durable barrier. An upgrade wait that is cancelled or refused restores those
+entries and retains accepted output with its original writer. A SIGINT that
+wins the final gate requests cold shutdown through the restored owners.
+Unconfirmed restoration or a failure after transfer commits is fail-stop.
+The schema-v20 handoff manifest carries the complete established
 resource policy, live owners, last acknowledged resize revisions and retained
 terminal Input receipts. A missing or invalid terminal seed leaves the
 acknowledged revision intact for reattachment and subsequent resizes. The
@@ -1215,9 +1220,8 @@ preflighted before extraction. Input payload and complete diagnostics use the
 original aggregate control owner; there are no handoff-only transfer quotas.
 An encoded-file budget refusal preserves original Runs and exact applied/unknown
 receipts in the serving image. Known persistence failure rejects upgrade before
-target probing or extraction. Durable waits remain Ctrl-C cancellable; cancellation
-and exec serialize through one final gate. Protocol generation 22 has no upgrade
-wire operation.
+target probing or parking. Cancellation and exec serialize through one final
+gate. Upgrade is requested by signal on this protocol generation.
 
 The manifest requires the current listener descriptor paired with the original
 bound pathname device/inode. The outgoing image validates that pair before

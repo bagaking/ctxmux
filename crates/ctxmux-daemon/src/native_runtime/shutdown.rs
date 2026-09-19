@@ -252,7 +252,7 @@ fn fence_late_command(command: OwnerCommand, reason: NativeServiceFailure) {
         OwnerCommand::HandoffReady { respond, .. } => {
             drop(respond);
         }
-        OwnerCommand::ExtractForHandoff { respond, .. } => {
+        OwnerCommand::ParkForHandoff { respond, .. } => {
             let _ = respond.send(Err(
                 "native owner stopped before handoff extraction".to_owned()
             ));

@@ -1642,20 +1642,27 @@ impl PersistentRun {
         &self,
         id: RunId,
         saved: Option<StoredCheckpoint>,
+        cancelled: &AtomicBool,
     ) -> Result<(), String> {
         let (tx, rx) = mpsc::sync_channel(0);
         self.persistence
-            .inner
-            .sender
-            .send(Command::TerminalCheckpoint {
-                id,
-                saved,
-                durable_head: Arc::clone(&self.durable_head),
-                reply: Some(tx),
-            })
-            .map_err(|_| "terminal persistence actor stopped".to_owned())?;
-        rx.recv()
-            .map_err(|_| "terminal checkpoint receipt lost".to_owned())?
+            .send_with_check(
+                Command::TerminalCheckpoint {
+                    id,
+                    saved,
+                    durable_head: Arc::clone(&self.durable_head),
+                    reply: Some(tx),
+                },
+                || check_upgrade_cancelled(cancelled),
+            )
+            .map_err(|error| error.to_string())?;
+        await_writer_reply(&rx, || {
+            check_upgrade_cancelled(cancelled)?;
+            self.persistence
+                .check_cold_shutdown()
+                .map_err(PersistenceError::Mutation)
+        })
+        .map_err(|error| error.to_string())?
     }
 
     #[cfg(test)]
@@ -1905,26 +1912,15 @@ impl PersistentRun {
         self.persistence.inner.queue_depth.load(Ordering::Acquire) < PERSISTENCE_QUEUE_CAPACITY
     }
 
-    /// Enqueue one final catch-up append, BLOCKING until the queue accepts it.
-    ///
-    /// The mirror image of [`Self::append`], for the one caller that has no
-    /// next push to fall back on. `append` may drop, and `record_output` may
-    /// skip the render outright, because the offered watermark stays put and
-    /// *the next push re-offers the same bytes*. Exec-in-place is where that
-    /// invariant runs out: extract stops each pty reader, so the push that was
-    /// going to carry the debt never happens, and the barrier that follows
-    /// fences only what was OFFERED — a skipped render is not outstanding work
-    /// as far as the barrier can see, so it exec's over the top of it and those
-    /// bytes are gone from both the queue and the kernel buffer.
-    ///
-    /// Blocking is affordable here precisely where dropping is not: this runs
-    /// once per upgrade on the SIGHUP path, past the point of no return, with
-    /// every reader already stopped. There is no pty left to starve — the whole
-    /// reason `append` must never block — and the actor is draining a queue that
-    /// nothing is adding to any more, so the wait is bounded by the depth
-    /// already enqueued.
-    #[must_use = "a failed final offer means the barrier cannot fence these bytes"]
-    pub(crate) fn append_blocking(&self, id: RunId, replay: OutputReplay) -> bool {
+    /// Offer the original unqueued bytes while their reader is parked. Keep the
+    /// offered watermark and the actor's queue credit tied to actual admission.
+    #[must_use = "an unaccepted final offer cannot be fenced by the barrier"]
+    pub(crate) fn append_for_upgrade(
+        &self,
+        id: RunId,
+        replay: OutputReplay,
+        cancelled: &AtomicBool,
+    ) -> bool {
         if mutex_lock(&self.persistence.inner.failure).is_some() {
             return false;
         }
@@ -1935,13 +1931,14 @@ impl PersistentRun {
             .fetch_add(1, Ordering::AcqRel);
         let accepted = self
             .persistence
-            .inner
-            .sender
-            .send(Command::Append {
-                id,
-                replay,
-                durable_head: Arc::clone(&self.durable_head),
-            })
+            .send_with_check(
+                Command::Append {
+                    id,
+                    replay,
+                    durable_head: Arc::clone(&self.durable_head),
+                },
+                || check_upgrade_cancelled(cancelled),
+            )
             .is_ok();
         if accepted {
             self.offered_head
@@ -1954,6 +1951,11 @@ impl PersistentRun {
             self.request_output_wake();
         }
         accepted
+    }
+
+    #[cfg(test)]
+    fn append_blocking(&self, id: RunId, replay: OutputReplay) -> bool {
+        self.append_for_upgrade(id, replay, &AtomicBool::new(false))
     }
 
     #[cfg(test)]
@@ -2006,6 +2008,19 @@ impl Persistence {
             .store(true, Ordering::Release);
     }
 
+    #[cfg(test)]
+    pub(crate) fn release_forced_append_storage_full(&self) {
+        self.inner
+            .test_hooks
+            .force_append_storage_full
+            .store(false, Ordering::Release);
+        let observed = self.effective_storage_policy().durable_replay_bytes;
+        // Model changed filesystem funding, including replacement scratch.
+        // The original writer must still commit the debt through its own retry.
+        self.set_filesystem_available_for_test(Some(observed * 3 + 64 * 1024 * 1024));
+    }
+
+    #[cfg(test)]
     pub(crate) fn cancel_storage_waits(&self) {
         self.inner.shutdown.store(true, Ordering::Release);
         self.cancel_upgrade_audit();
@@ -2114,35 +2129,64 @@ impl Persistence {
         result.recv().map_err(|_| PersistenceError::ActorStopped)?
     }
 
-    /// Drive a synchronous durable-commit barrier: block until every Append
-    /// enqueued before this call has been committed. FIFO ordering guarantees
-    /// that when the reply returns, the persisted cursor covers all prior
-    /// appends. Surfaces a persistence failure (an append that failed to commit)
-    /// so the caller can fail-stop instead of exec-ing into a replay gap.
-    pub(crate) fn barrier(&self) -> Result<(), PersistenceError> {
-        let (reply_tx, reply_rx) = mpsc::sync_channel(0);
-        // Deliberately NOT on the lifecycle lane. A barrier's entire meaning is
-        // its FIFO position: it returns when every append enqueued before it has
-        // committed. Overtaking those appends would make it return early and
-        // tell `exec`-in-place that a replay is durable when it is not — the
-        // replay gap this call exists to prevent. The lifecycle lane is for
-        // commands that carry their own bytes; a barrier carries none and is
-        // pure ordering.
-        if self
-            .inner
-            .sender
-            .send(Command::Barrier { reply: reply_tx })
-            .is_err()
-        {
-            return Err(PersistenceError::ActorStopped);
-        }
-        reply_rx
-            .recv()
-            .map_err(|_| PersistenceError::ActorStopped)??;
+    /// Wait for the FIFO position after the parked readers' final Append.
+    /// Cancellation abandons only the upgrade's own wait. Work already
+    /// admitted stays with the original writer.
+    pub(crate) fn upgrade_barrier(&self, cancelled: &AtomicBool) -> Result<(), PersistenceError> {
+        self.writer_barrier(|| check_upgrade_cancelled(cancelled))
+    }
+
+    /// An accepted append can be inside its first retry before pressure is
+    /// published. Resolve that FIFO position before stopping a live child.
+    pub(crate) fn drain_for_shutdown(&self, deadline: Instant) -> Result<(), String> {
+        self.writer_barrier(|| {
+            if Instant::now() >= deadline {
+                return Err(PersistenceError::Mutation(
+                    "writer did not settle during shutdown drain".to_owned(),
+                ));
+            }
+            self.check_cold_shutdown()
+                .map_err(PersistenceError::Mutation)
+        })
+        .map_err(|error| error.to_string())
+    }
+
+    fn writer_barrier(
+        &self,
+        check_wait: impl Fn() -> Result<(), PersistenceError>,
+    ) -> Result<(), PersistenceError> {
+        let (reply, result) = mpsc::sync_channel(0);
+        self.send_with_check(Command::Barrier { reply }, &check_wait)?;
+        await_writer_reply(&result, check_wait)??;
         if let Some(message) = mutex_lock(&self.inner.failure).clone() {
             return Err(PersistenceError::Mutation(message));
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn barrier(&self) -> Result<(), PersistenceError> {
+        self.upgrade_barrier(&AtomicBool::new(false))
+    }
+
+    fn send_with_check(
+        &self,
+        mut command: Command,
+        check_wait: impl Fn() -> Result<(), PersistenceError>,
+    ) -> Result<(), PersistenceError> {
+        loop {
+            check_wait()?;
+            match self.inner.sender.try_send(command) {
+                Ok(()) => return Ok(()),
+                Err(mpsc::TrySendError::Disconnected(_)) => {
+                    return Err(PersistenceError::ActorStopped);
+                }
+                Err(mpsc::TrySendError::Full(returned)) => {
+                    command = returned;
+                    thread::sleep(STORAGE_RETRY_INTERVAL);
+                }
+            }
+        }
     }
 
     #[cfg(test)]
@@ -2841,6 +2885,18 @@ impl Persistence {
 
     pub(crate) fn is_capacity_blocked(&self) -> bool {
         self.inner.capacity_blocked.load(Ordering::Acquire)
+    }
+
+    /// A cold stop needs the original writer to record terminal facts, even
+    /// when all Raw output is committed. Pressure stays visible during retries.
+    pub(crate) fn check_cold_shutdown(&self) -> Result<(), String> {
+        if let Some(failure) = mutex_lock(&self.inner.failure).as_ref() {
+            return Err(format!("durable state requires recovery: {failure}"));
+        }
+        if self.inner.capacity_pressure.load(Ordering::Acquire) || self.is_capacity_blocked() {
+            return Err("durable storage has unsettled work".to_owned());
+        }
+        Ok(())
     }
 
     #[cfg(test)]
@@ -4687,6 +4743,30 @@ fn next_wal_checkpoint_backoff(current: Duration) -> Duration {
         .checked_mul(2)
         .unwrap_or(WAL_CHECKPOINT_MAX_BACKOFF)
         .min(WAL_CHECKPOINT_MAX_BACKOFF)
+}
+
+fn await_writer_reply<T>(
+    result: &mpsc::Receiver<T>,
+    mut check_wait: impl FnMut() -> Result<(), PersistenceError>,
+) -> Result<T, PersistenceError> {
+    loop {
+        match result.recv_timeout(STORAGE_RETRY_INTERVAL) {
+            Ok(value) => return Ok(value),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(PersistenceError::ActorStopped);
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => check_wait()?,
+        }
+    }
+}
+
+fn check_upgrade_cancelled(cancelled: &AtomicBool) -> Result<(), PersistenceError> {
+    if cancelled.load(Ordering::Acquire) {
+        return Err(PersistenceError::Mutation(
+            "exec-in-place upgrade cancelled while waiting for persistence".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 fn wait_for_optional_shutdown(shutdown: Option<&AtomicBool>, duration: Duration) -> bool {

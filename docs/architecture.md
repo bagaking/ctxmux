@@ -367,18 +367,20 @@ output owner.
    command, cursor, and bounded operation-ledger snapshot must be complete. Any
    failure here drops the fence and restores full service before ownership is
    relinquished.
-4. Extraction is the point of no return. The old native owner stops its reader,
-   relinquishes exactly one child/control owner per Run, flushes the durable
-   output barrier, writes the schema-v20 manifest, clears close-on-exec only on
-   the manifest, listener, state lock, and PTY masters, then calls `execve`.
+4. The Native owner parks the original entries and pauses their readers while
+   the upgrade offers outstanding output and waits for the durable barrier. A
+   refused barrier or cancelled wait restores those same entries. The final
+   cancel/exec gate commits transfer. The outgoing daemon then relinquishes the
+   original handles, clears close-on-exec on the schema-v20 manifest, listener,
+   state lock and PTY masters, and calls `execve`.
 5. The incoming image reuses the Runtime ID, daemon instance, listener and state
    lock, reconciles only non-handed-off running rows, re-adopts the live masters
    and child wait authority, and restores each input cursor, complete settled
    Input ledger, and settled recoverable Stop records. It rebuilds build identity
    and the advertised capability record from the incoming image and active
    persistence mode. Existing attachment transports end; clients reconnect from
-   their own output cursor. Handoff/ownership failure after extraction is fail-stop,
-   never a partial return to service; recoverable endpoint publication follows the
+   their own output cursor. Unconfirmed restoration or failure after transfer
+   commits is fail-stop. Recoverable endpoint publication follows the
    [publication owner contract](#socket-publication-and-identity).
 
 For a native terminal whose checkpoint tail has left the hot replay cache, the
@@ -729,8 +731,9 @@ The important guarantees are behavioral, not implied by lock types.
   process-tree policy.
 - Planned upgrade uses a separate reversible request fence rather than shutdown
   admission. A permit covers dispatch, the owned mutation result, and the final
-  response write. Drain timeout or all-owner preflight failure reopens service;
-  after extraction, the gate is sealed and any failure is daemon fail-stop.
+  response write. Drain timeout or all-owner preflight failure reopens service.
+  When the Native owners are parked, the request gate stays sealed until their
+  original owner confirms restoration or commits transfer for exec.
 - Malformed or oversized transport frames can close the connection before a structured protocol error is sent. Explicit error categories cover validly decoded requests and lifecycle failures.
 - Native Stop owns one `portable-pty`-created POSIX session. It terminates and
   revalidates every visible local, same-user, non-elevated member while the
@@ -741,9 +744,15 @@ The important guarantees are behavioral, not implied by lock types.
   still permits exit and PID reuse in that syscall gap, so this practical
   contract has a documented residual wrong-process TOCTOU rather than a
   zero-risk incarnation guarantee. Descendants that create another session are
-  outside this declared ownership boundary. Daemon `Ctrl-C` still stops the
-  listener and drops in-memory ownership; native shutdown policy remains
-  separate work.
+  outside this declared ownership boundary.
+- An explicit daemon `SIGINT` drains admitted requests and checks the writer's
+  FIFO barrier within the same eight-second drain budget. An append inside
+  its first storage retry must settle or report pressure before any Stop.
+  The same Native session owners schedule Stop at the
+  configured cleanup worker width and waits separately for terminal
+  publication and durable receipts. Published writer pressure or unsettled
+  terminal facts cause shutdown refusal. During an upgrade, a winning
+  cancellation restores the parked owners before taking this same path.
 
 ## Backend and Integration remain independent
 
@@ -837,9 +846,8 @@ The CLI/SDK accepts twenty-eight advanced resource fields. Handoff preserves
 Input/Stop state under the original aggregate control owner, without separate
 transfer quotas for payload or diagnostics. Its encoded-file allowance still
 protects staging/read memory and is preflighted before ownership extraction.
-The private manifest is v10 because the current listener's pathname device/inode
-identity is required alongside its descriptor; that resource-policy change did
-not alter the public protocol. Terminal
+The private schema-v20 manifest carries the current listener's pathname
+device/inode identity alongside its descriptor. Terminal
 allocation/history/restore and some derived allowances remain unfinished
 resource work. The [source-level defense and configuration audit](reviews/runtime-defense-and-configuration-audit.md)
 records the dispositions and existing execution owners. This accepted direction

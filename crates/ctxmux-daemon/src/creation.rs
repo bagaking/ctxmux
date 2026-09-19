@@ -3069,6 +3069,20 @@ impl RunRegistry {
             .collect()
     }
 
+    /// Retain each Native owner with live work or an unsettled terminal receipt.
+    pub(crate) fn pin_native_for_shutdown(&self) -> Vec<Arc<Run>> {
+        read_lock(&self.state)
+            .runs
+            .values()
+            .filter(|entry| {
+                entry.residency == RegistryResidency::Retained
+                    && matches!(&entry.run.incarnation_control, Some(RunControl::Native(_)))
+                    && !entry.run.cold_shutdown_ready()
+            })
+            .map(|entry| Arc::clone(&entry.run))
+            .collect()
+    }
+
     /// Copy operator-visible native wait-authority failures without taking a
     /// child owner or attempting cleanup.
     pub(crate) fn native_wait_failures(&self) -> Vec<(RunId, String)> {

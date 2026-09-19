@@ -274,7 +274,7 @@ enum OwnerState {
 
 /// Live descriptors of one native Run, paired for exec-in-place handoff: the
 /// pty master fd number and the child pid that a post-exec daemon re-adopts.
-/// Produced by [`NativeRunOwner::extract_for_handoff`] on the shipped SIGHUP
+/// Produced by [`NativeRunOwner::park_for_handoff`] on the SIGHUP
 /// exec-in-place path and consumed by `perform_exec_upgrade` to build the
 /// handoff manifest.
 #[derive(Debug, Clone)]
@@ -286,6 +286,29 @@ pub(crate) struct LiveDescriptors {
     pub input_state: HandoffInputState,
 }
 
+/// A parked Native owner retains its original handles until transfer is committed.
+#[derive(Debug)]
+pub(crate) struct NativeHandoff {
+    pub descriptors: Vec<LiveDescriptors>,
+    decision: mpsc::Sender<HandoffDecision>,
+    settled: mpsc::Receiver<()>,
+}
+
+#[derive(Debug)]
+pub(crate) enum HandoffDecision {
+    Restore,
+    Commit,
+}
+
+impl NativeHandoff {
+    pub(crate) fn finish(self, decision: HandoffDecision) -> Result<Vec<LiveDescriptors>, String> {
+        let stopped = || "Native owner stopped before handoff settlement".to_owned();
+        self.decision.send(decision).map_err(|_| stopped())?;
+        self.settled.recv().map_err(|_| stopped())?;
+        Ok(self.descriptors)
+    }
+}
+
 type HandoffPreflight = Box<dyn FnOnce(&[LiveDescriptors]) -> Result<(), String> + Send>;
 
 enum OwnerCommand {
@@ -294,9 +317,9 @@ enum OwnerCommand {
         run_id: RunId,
         respond: mpsc::Sender<bool>,
     },
-    ExtractForHandoff {
+    ParkForHandoff {
         preflight: HandoffPreflight,
-        respond: mpsc::Sender<Result<Vec<LiveDescriptors>, String>>,
+        respond: mpsc::Sender<Result<NativeHandoff, String>>,
     },
     Shutdown,
     #[cfg(test)]
@@ -587,20 +610,16 @@ impl NativeRunOwner {
         })
     }
 
-    /// Return the live pty master fd and child pid for every watched native
-    /// Run, relinquishing the owner's reap/close authority for each so the
-    /// child survives (unreaped) and its master fd stays open past a future
-    /// exec-in-place. Called on the shipped SIGHUP exec-in-place path from
-    /// `perform_exec_upgrade`, past the point of no return.
     #[cfg(test)]
     pub(crate) fn extract_for_handoff(&self) -> Result<Vec<LiveDescriptors>, String> {
-        self.extract_for_handoff_after_preflight(Box::new(|_| Ok(())))
+        self.park_for_handoff(Box::new(|_| Ok(())))?
+            .finish(HandoffDecision::Commit)
     }
 
-    pub(crate) fn extract_for_handoff_after_preflight(
+    pub(crate) fn park_for_handoff(
         &self,
         preflight: HandoffPreflight,
-    ) -> Result<Vec<LiveDescriptors>, String> {
+    ) -> Result<NativeHandoff, String> {
         self.ensure_running()?;
         let commands = {
             let state = mutex_lock(&self.inner.state);
@@ -612,7 +631,7 @@ impl NativeRunOwner {
         let (tx, rx) = mpsc::channel();
         self.inner.wake.wake();
         if commands
-            .send(OwnerCommand::ExtractForHandoff {
+            .send(OwnerCommand::ParkForHandoff {
                 preflight,
                 respond: tx,
             })
@@ -1247,8 +1266,8 @@ fn drain_commands(
                     .is_none_or(|entry| matches!(entry.lifecycle, Lifecycle::Watching(_)));
                 let _ = respond.send(ready);
             }
-            Ok(OwnerCommand::ExtractForHandoff { preflight, respond }) => {
-                let _ = respond.send(extract_live_descriptors(entries, preflight));
+            Ok(OwnerCommand::ParkForHandoff { preflight, respond }) => {
+                settle_handoff(entries, preflight, &respond);
             }
             Ok(OwnerCommand::Shutdown) | Err(mpsc::TryRecvError::Disconnected) => return true,
             #[cfg(test)]
@@ -1271,20 +1290,49 @@ fn drain_commands(
     }
 }
 
-/// Collect the live pty master fd + child pid for every watched Run and
-/// relinquish the owner's reap/close authority so both survive a future exec.
-/// Mirrors `retain_unwaited_child`'s authority discipline (`mem::forget` the
-/// control), but handoff is not a failure: no `wait_failure.record` and no
-/// `mark_wait_authority_lost` — just forget child and control so each lives on.
-fn extract_live_descriptors(
+/// Pause polling while the upgrade fences accepted output. On restore, resume
+/// with the same entries, including every reader, control and child handle.
+fn settle_handoff(
     entries: &mut [NativeEntry],
     preflight: HandoffPreflight,
-) -> Result<Vec<LiveDescriptors>, String> {
+    respond: &mpsc::Sender<Result<NativeHandoff, String>>,
+) {
+    let descriptors = match handoff_descriptors(entries).and_then(|descriptors| {
+        preflight(&descriptors)?;
+        Ok(descriptors)
+    }) {
+        Ok(descriptors) => descriptors,
+        Err(error) => {
+            let _ = respond.send(Err(error));
+            return;
+        }
+    };
+    for run in entries.iter().filter_map(|entry| entry.run.upgrade()) {
+        run.set_native_handoff_draining(true);
+    }
+    let (decision, receive) = mpsc::channel();
+    let (complete, settled) = mpsc::channel();
+    let handoff = NativeHandoff {
+        descriptors,
+        decision,
+        settled,
+    };
+    if respond.send(Ok(handoff)).is_ok() && matches!(receive.recv(), Ok(HandoffDecision::Commit)) {
+        relinquish_handoff(entries);
+    } else {
+        for run in entries.iter().filter_map(|entry| entry.run.upgrade()) {
+            run.set_native_handoff_draining(false);
+        }
+    }
+    let _ = complete.send(());
+}
+
+fn handoff_descriptors(entries: &[NativeEntry]) -> Result<Vec<LiveDescriptors>, String> {
     // Validate every entry before relinquishing the first owner. A terminal
     // publication or cleanup already in flight is allowed to finish in the old
     // image; this SIGHUP attempt aborts and can be retried. Silently skipping it
     // would reconcile a still-owned child as historical in the incoming image.
-    let descriptors = entries
+    entries
         .iter()
         .map(|entry| {
             let Lifecycle::Watching(watching) = &entry.lifecycle else {
@@ -1315,13 +1363,12 @@ fn extract_live_descriptors(
                 input_state,
             })
         })
-        .collect::<Result<Vec<_>, String>>()?;
+        .collect()
+}
 
-    preflight(&descriptors)?;
+/// Relinquish reap and close authority so the incoming image can adopt it.
+fn relinquish_handoff(entries: &mut [NativeEntry]) {
     for entry in entries {
-        if let Some(run) = entry.run.upgrade() {
-            run.native_owner_draining();
-        }
         let Lifecycle::Watching(watching) =
             std::mem::replace(&mut entry.lifecycle, Lifecycle::Done)
         else {
@@ -1333,19 +1380,11 @@ fn extract_live_descriptors(
         // the pty master box is never dropped and the master fd stays open.
         std::mem::forget(watching.child);
         std::mem::forget(watching.control);
-        // Stop the owner from reading this master after extract. `entry.output`
-        // holds a CLOEXEC *dup* of the master (created at spawn via
-        // `duplicate_cloexec`), so dropping it closes ONLY the reader-side dup —
-        // the master handed off in the manifest stays open via the forgotten
-        // control Arc above. With the reader gone and lifecycle now `Done`, the
-        // owner-loop retain predicate drops this entry, so no further `Append`
-        // can be enqueued for it. The durable barrier taken after extract then
-        // covers every byte ever read (f04), and unread kernel-buffer bytes
-        // remain for the incoming image to read starting at the persisted
-        // cursor.
+        // The durable barrier already settled every byte read before parking.
+        // Close the CLOEXEC reader dup. The master above retains unread bytes
+        // for the incoming image to read from the persisted cursor.
         entry.output = None;
     }
-    Ok(descriptors)
 }
 
 #[allow(
@@ -5413,7 +5452,7 @@ mod tests {
         let calls = Arc::clone(&preflight_calls);
         let (extract_tx, extract_rx) = mpsc::channel();
         commands
-            .send(super::OwnerCommand::ExtractForHandoff {
+            .send(super::OwnerCommand::ParkForHandoff {
                 preflight: Box::new(move |_| {
                     calls.fetch_add(1, Ordering::AcqRel);
                     Ok(())
