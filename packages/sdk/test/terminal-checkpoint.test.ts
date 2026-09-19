@@ -15,6 +15,30 @@ import {
   type AttachedHeader,
 } from "../src/index.ts";
 
+import { validateServerFrame } from "../src/validation.ts";
+
+test("live terminal query offsets are decoded beside exact original bytes", () => {
+  const bytes = Buffer.from("n\x1b[c");
+  const wire = (terminal_query_end_bytes: number[]) => ({
+    type: "event",
+    event: {
+      type: "output",
+      chunk: { start_byte: 10, end_byte: 14, data: bytes.toString("base64") },
+      terminal_query_end_bytes,
+    },
+  });
+  const frame = validateServerFrame(wire([11, 14]));
+  assert.ok(frame.type === "event" && frame.event.type === "output");
+  assert.deepEqual(Buffer.from(frame.event.chunk.data), bytes);
+  assert.deepEqual(frame.event.terminal_query_end_bytes, [11, 14]);
+  for (const invalid of [[10], [12], [15], [14, 11], [11, 11]]) {
+    assert.throws(
+      () => validateServerFrame(wire(invalid)),
+      CtxmuxInvalidFrameError,
+    );
+  }
+});
+
 const ID = "018f47f2-9df7-7f5f-8f2d-d3353f114ae8";
 const OTHER = "018f47f2-9df7-7f5f-8f2d-d3353f114ae9";
 const seed = Buffer.from("\x1bcterminal seed");
