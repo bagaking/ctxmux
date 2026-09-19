@@ -644,11 +644,13 @@ The important guarantees are behavioral, not implied by lock types.
   exit status until that group accepts it. A closed publication mailbox is
   replaced within the configured worker budget. While worker creation is
   under host pressure, the owner keeps serving the other Runs and schedules
-  its next admission attempt. On shutdown it settles pending publications
-  whose PTY output was already drained. During shutdown, an unread cleanup
-  result retains the original child authority when the child has not been
-  proved reaped. Unavailable owner state remains observable on the original
-  Run.
+  its next admission attempt. On shutdown the original finalizer settles a
+  known exit when the original PTY reader has closed. This includes the exact
+  exit of an admitted cleanup worker whose completion is still pending when
+  the owner fences itself. If the reader still owns unread
+  output, shutdown keeps that authority. A cleanup result that cannot prove
+  reap keeps the original child authority. Unavailable owner state remains
+  observable on the original Run.
 - Input, resize, and stop from multiple clients are accepted concurrently and
   serialize only at their owned resources. The current-incarnation native
   facade fences live authority as `Open -> Stopping -> Closed`; durable

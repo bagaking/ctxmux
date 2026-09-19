@@ -234,6 +234,14 @@ struct OwnerDiagnostics {
     finalizer_fault: Mutex<Option<(RunId, tests::finalization::Fault)>>,
     #[cfg(test)]
     worker_postlude: Mutex<Option<tests::WorkerPostlude>>,
+    #[cfg(all(test, target_os = "linux"))]
+    terminal_before_queue: Mutex<Option<tests::shutdown_terminal_facts::FenceHold>>,
+    #[cfg(all(test, target_os = "linux"))]
+    terminal_before_completion_send: Mutex<Option<tests::shutdown_terminal_facts::FenceHold>>,
+    #[cfg(all(test, target_os = "linux"))]
+    terminal_fence_snapshot: Mutex<Option<tests::shutdown_terminal_facts::FenceObserver>>,
+    #[cfg(all(test, target_os = "linux"))]
+    after_shutdown_handoff: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
     poll_error: Mutex<Option<Errno>>,
     #[cfg(test)]
@@ -1021,6 +1029,27 @@ fn owner_main(
             let interval = Duration::from_millis(resources.stop_admission_timeout_ms) / 2;
             let mut next_probe = Instant::now() + interval;
             let deadline = readiness.deadline;
+            #[cfg(all(test, target_os = "linux"))]
+            if readiness.next_entry < readiness.entries.len() {
+                let hold = mutex_lock(&diagnostics.terminal_before_queue).take_if(|hold| {
+                    entries.iter().any(|entry| {
+                        entry.run_id == hold.run_id
+                            && entry.terminal.is_some()
+                            && entry.output.is_none()
+                    })
+                });
+                if let Some(hold) = hold {
+                    let terminal = entries
+                        .iter()
+                        .find(|entry| entry.run_id == hold.run_id)
+                        .unwrap()
+                        .terminal
+                        .as_ref()
+                        .unwrap();
+                    assert!(!queued.iter().any(|job| job.run_id() == hold.run_id));
+                    let _ = hold.wait(terminal.state.clone(), Some(next_probe));
+                }
+            }
             if let Err(reason) = read_ready_outputs(
                 &mut entries,
                 &mut readiness,
@@ -1094,6 +1123,10 @@ fn owner_main(
         }
     }));
     let reason = result.unwrap_or(NativeServiceFailure::OwnerUnwound);
+    #[cfg(all(test, target_os = "linux"))]
+    if let Some(observer) = mutex_lock(&diagnostics.terminal_fence_snapshot).take() {
+        observer.capture(&entries, &queued);
+    }
     #[cfg(test)]
     if let Some(capture) = mutex_lock(&diagnostics.before_completion).take() {
         capture();
@@ -1109,8 +1142,13 @@ fn owner_main(
     for entry in &mut entries {
         complete_stopped_entry(entry, reason);
     }
-    // Keep shutdown lifecycle facts intact. Workers may finish admitted work,
-    // and unread results retain original child authority when discarded.
+    // The original cleanup result must outlive the PTY owner, independently
+    // of any producer still holding a command sender.
+    workers.finish_on_owner_stop(preserve_shutdown_authority(&mut entries, &mut queued));
+    #[cfg(all(test, target_os = "linux"))]
+    if let Some(after_handoff) = mutex_lock(&diagnostics.after_shutdown_handoff).take() {
+        after_handoff();
+    }
     drop(workers);
     // Accepted registrations retain authority even if their producer sent only
     // after completion. Fence each arrival before waiting for another command.
@@ -1119,7 +1157,7 @@ fn owner_main(
             OwnerCommand::Register(registration) => {
                 let mut entry = registration.into_entry();
                 complete_stopped_entry(&mut entry, reason);
-                entries.push(entry);
+                preserve_unfinished_entry(entry);
             }
             OwnerCommand::HandoffReady { respond, .. } => {
                 drop(respond);
@@ -1140,7 +1178,6 @@ fn owner_main(
             }
         }
     }
-    preserve_shutdown_authority(&mut entries, &mut queued);
     owner_finished.store(true, Ordering::Release);
 }
 
@@ -1514,6 +1551,11 @@ fn dispatch_worker_jobs(
             postlude: mutex_lock(&diagnostics.worker_postlude).take_if(|postlude| {
                 postlude.run_id == run_id && matches!(kind, WorkerKind::Finalize)
             }),
+            #[cfg(all(test, target_os = "linux"))]
+            terminal_before_completion_send: mutex_lock(
+                &diagnostics.terminal_before_completion_send,
+            )
+            .take_if(|hold| hold.run_id == run_id && matches!(kind, WorkerKind::Cleanup)),
         };
         #[cfg(test)]
         let submitted = {
@@ -2202,11 +2244,12 @@ fn read_admitted_output(
     false
 }
 
-fn preserve_shutdown_authority(entries: &mut Vec<NativeEntry>, queued: &mut VecDeque<WorkerJob>) {
-    // Owner completion is not evidence of waitid failure or child exit. Keep
-    // the actual holders (including unread PTY bytes) alive until process exit;
-    // publishing unavailable above is the only completion claim we can make.
-    // This retained cost is real and is not silently reclaimed as a reaped Run.
+fn preserve_shutdown_authority(
+    entries: &mut Vec<NativeEntry>,
+    queued: &mut VecDeque<WorkerJob>,
+) -> Vec<(RunId, Arc<Run>)> {
+    // Fence loss alone proves neither reap nor end of output. Keep actual
+    // unreaped-child and unread-reader holders alive until process exit.
     for job in queued.drain(..) {
         match job {
             WorkerJob::Cleanup(job) => job.watching.preserve_on_owner_stop(),
@@ -2218,39 +2261,58 @@ fn preserve_shutdown_authority(entries: &mut Vec<NativeEntry>, queued: &mut VecD
             }
         }
     }
+    let mut drained_cleanups = Vec::new();
     for mut entry in entries.drain(..) {
-        if entry.output.is_none()
-            && entry.terminal.is_none()
-            && matches!(entry.lifecycle, Lifecycle::Finalizing)
-        {
-            // Cleanup already reaped the child and drained the reader before
-            // Finalizing. The detached worker owns only terminal publication;
-            // release this actual entry before announcing physical retirement.
-            let run = entry.run.clone();
-            drop(entry);
-            if let Some(run) = run.upgrade() {
-                run.native_entry_retired();
+        if entry.output.is_none() {
+            let terminal = entry.terminal.take();
+            if terminal.is_some() || matches!(entry.lifecycle, Lifecycle::Finalizing) {
+                let run = entry.run.clone();
+                drop(entry);
+                if let Some(run) = run.upgrade() {
+                    if let Some(terminal) = terminal {
+                        FinalizeJob {
+                            run: Arc::clone(&run),
+                            state: terminal.state,
+                        }
+                        .publish();
+                    }
+                    run.native_entry_retired();
+                }
+                continue;
             }
-            continue;
+            if matches!(entry.lifecycle, Lifecycle::Cleaning) {
+                // The admitted worker retains the actual child. Only its
+                // terminal completion can prove reap. Keep the original Run
+                // alive across Registry drop until that outcome settles.
+                if let Some(run) = entry.run.upgrade() {
+                    drained_cleanups.push((entry.run_id, run));
+                }
+                continue;
+            }
         }
-        let lifecycle = std::mem::replace(&mut entry.lifecycle, Lifecycle::Done);
-        match lifecycle {
-            Lifecycle::Watching(watching) => {
-                watching
-                    .control
-                    .retain_owner_stopped_child(watching.child.into_child());
-            }
-            Lifecycle::WaitingCleanup(waiting) => {
-                waiting
-                    .watching
-                    .control
-                    .retain_owner_stopped_child(waiting.watching.child.into_child());
-            }
-            Lifecycle::AuthorityLost(control) => std::mem::forget(control),
-            _ => {}
-        }
-        std::mem::forget(entry);
+        preserve_unfinished_entry(entry);
     }
+    drained_cleanups
+}
+
+fn preserve_unfinished_entry(mut entry: NativeEntry) {
+    let lifecycle = std::mem::replace(&mut entry.lifecycle, Lifecycle::Done);
+    match lifecycle {
+        Lifecycle::Watching(watching) => {
+            watching
+                .control
+                .retain_owner_stopped_child(watching.child.into_child());
+        }
+        Lifecycle::WaitingCleanup(waiting) => {
+            waiting
+                .watching
+                .control
+                .retain_owner_stopped_child(waiting.watching.child.into_child());
+        }
+        Lifecycle::AuthorityLost(control) => std::mem::forget(control),
+        _ => {}
+    }
+    std::mem::forget(entry);
 }
 
 #[cfg(test)]
@@ -2279,6 +2341,8 @@ mod tests {
     pub(super) mod finalization;
     mod output_deferral;
     mod retirement;
+    #[cfg(target_os = "linux")]
+    pub(super) mod shutdown_terminal_facts;
     pub(super) use retirement::{RetirementHold, hold_retirement};
 
     fn finished_owner_with_open_receiver() -> (NativeRunOwner, mpsc::Receiver<super::OwnerCommand>)
@@ -4882,7 +4946,7 @@ mod tests {
             let reason = ctxmux_protocol::NativeServiceFailure::OwnerStopped;
             super::complete_stopped_entry(&mut entries[0], reason);
             let (_guard, mut subscription) = run.subscribe();
-            super::preserve_shutdown_authority(&mut entries, &mut queued);
+            assert!(super::preserve_shutdown_authority(&mut entries, &mut queued).is_empty());
             assert!(run.terminal_visibility_ready());
             let mut exits = Vec::new();
             while let Ok(event) = subscription.receiver.try_recv() {
@@ -4892,6 +4956,60 @@ mod tests {
             }
             assert_eq!(exits, [run.info().state]);
         });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn shutdown_retains_reader_with_unread_original_terminal_bytes() {
+        let owner = NativeRunOwner::default();
+        let commands = borrow_owner_commands(&owner);
+        let (run, registration) = capture_registration(&owner, &commands, || {
+            spawn_actual_run(
+                &owner,
+                "printf 'original-tail'",
+                NativeWaitFailure::default(),
+                crate::PersistenceMode::PersistentCapable,
+            )
+        });
+        drop(commands);
+        let mut entries = vec![registration.into_entry()];
+        let (wake, _) = super::OwnerWake::pair().unwrap();
+        let admission =
+            super::CleanupAdmission::new(crate::ResourceLimits::DEFAULT.cleanup_workers, wake);
+        reap_original_child(
+            &mut entries,
+            &admission,
+            Instant::now() + Duration::from_secs(5),
+        );
+        assert!(run.child_reaped());
+        assert!(entries[0].terminal.is_some());
+        let mut original_reader = entries[0]
+            .output
+            .as_ref()
+            .unwrap()
+            .reader
+            .try_clone()
+            .unwrap();
+        let (_guard, mut events) = run.subscribe();
+        super::complete_stopped_entry(
+            &mut entries[0],
+            ctxmux_protocol::NativeServiceFailure::OwnerStopped,
+        );
+        assert!(
+            super::preserve_shutdown_authority(&mut entries, &mut super::VecDeque::new())
+                .is_empty()
+        );
+        assert!(run.info().state.is_running());
+        assert!(!run.native_control().unwrap().entry_retired());
+        while let Ok(event) = events.receiver.try_recv() {
+            assert!(!matches!(
+                event.event().as_deref(),
+                Some(crate::RunEvent::Exited { .. })
+            ));
+        }
+        let mut actual = [0; b"original-tail".len()];
+        original_reader.read_exact(&mut actual).unwrap();
+        assert_eq!(&actual, b"original-tail");
     }
 
     #[cfg(target_os = "linux")]

@@ -13,7 +13,7 @@ pub(in crate::native_runtime) enum Fault {
     DisconnectLane,
 }
 
-async fn start_shell(client: &Client) -> RunInfo {
+pub(super) async fn start_shell(client: &Client) -> RunInfo {
     let run = client
         .start(RunSpec {
             program: "/bin/sh".into(),
@@ -37,7 +37,7 @@ IFS= read -r rest"#
     run
 }
 
-async fn input(client: &Client, run: &RunInfo, bytes: &[u8]) {
+pub(super) async fn input(client: &Client, run: &RunInfo, bytes: &[u8]) {
     let receipt = client.input(run.id, bytes.to_vec()).await.unwrap();
     assert_eq!(receipt.run.pid, run.pid);
     let range = receipt.receipt.range;
