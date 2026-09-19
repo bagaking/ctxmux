@@ -2,9 +2,13 @@ use std::{collections::BTreeMap, io, path::PathBuf, time::Duration};
 
 use ctxmux_client::{Client, ClientError, RuntimeCapabilityRequirements};
 use ctxmux_protocol::{
-    ClientFrame, ClientHello, CommandDisposition, DaemonInstanceId, MAX_RUNTIME_CAPABILITY_VERSION,
-    PROTOCOL_VERSION, RuntimeBuildId, RuntimeId, RuntimeIdPersistence, RuntimeIdentity,
-    ServerFrame, decode_frame, encode_frame,
+    ClientFrame, ClientHello, CommandDisposition, ControlReceipt, DaemonInstanceId, ForkFidelity,
+    ForkPlan, MAX_RUNTIME_CAPABILITY_VERSION, NATIVE_TERMINAL_REPLY_VERSION, NativeInputPhase,
+    NativeInputStatus, NativeOutputStatus, NativeOwnerStatus, NativeServiceSnapshot,
+    PROTOCOL_VERSION, RUNTIME_CAPABILITY_NATIVE_TERMINAL_REPLIES, Request, Response, RunBackend,
+    RunCapabilities, RunId, RunInfo, RunLineage, RunSignal, RunSpec, RunState, RuntimeBuildId,
+    RuntimeId, RuntimeIdPersistence, RuntimeIdentity, ServerFrame, TerminalReplyProfile,
+    TerminalSize, decode_frame, encode_frame,
 };
 use futures_util::{SinkExt, StreamExt};
 use tempfile::TempDir;
@@ -177,6 +181,184 @@ async fn configured_ping_and_runtime_info_remain_raw_identity_inspection() {
     assert_no_business_frame(identity_directory, identity_peer).await;
 }
 
+fn spec(terminal_replies: Option<TerminalReplyProfile>) -> RunSpec {
+    RunSpec {
+        program: "fixture".into(),
+        args: Vec::new(),
+        cwd: None,
+        env: BTreeMap::new(),
+        initial_size: TerminalSize::default(),
+        declared_inputs: Vec::new(),
+        terminal_replies,
+    }
+}
+
+fn run() -> RunInfo {
+    let current_size = Some(TerminalSize::default());
+    RunInfo {
+        id: RunId::new(),
+        spec: Some(spec(None)),
+        lineage: None,
+        backend: RunBackend::Native,
+        capabilities: RunCapabilities::NATIVE,
+        pid: Some(42),
+        state: RunState::Running,
+        native_service: Some(NativeServiceSnapshot {
+            revision: 0,
+            owner: NativeOwnerStatus::Serving {},
+            output: NativeOutputStatus::Serving {},
+            input: NativeInputStatus {
+                phase: NativeInputPhase::Open {},
+                unsettled_commands: 0,
+                unsettled_request_bytes: 0,
+                write_blocked: false,
+                completed_input_bytes: Some(0),
+                current_size,
+                active_confirmed_bytes: 0,
+            },
+            terminal_fault: None,
+        }),
+        latest_output_bytes: 0,
+        durable_output_bytes: None,
+        first_available_byte: 0,
+        attachments: 0,
+        applied_input_bytes: Some(0),
+        current_size,
+    }
+}
+
+#[tokio::test]
+async fn selecting_a_terminal_reply_owner_requires_the_dispatch_hello() {
+    for fork in [false, true] {
+        let spec = spec(Some(TerminalReplyProfile::NativeDsrDa));
+        let (directory, socket, peer) = mock_runtime(runtime_identity());
+        let client = Client::new(socket);
+        let result = if fork {
+            client.fork(RunId::new(), ForkPlan::LevelB { spec }).await
+        } else {
+            client.start(spec).await
+        };
+        assert_unsupported(
+            result.unwrap_err(),
+            RUNTIME_CAPABILITY_NATIVE_TERMINAL_REPLIES,
+            NATIVE_TERMINAL_REPLY_VERSION,
+            None,
+            Some(CommandDisposition::NotApplied),
+        );
+        assert_no_business_frame(directory, peer).await;
+    }
+}
+
+#[tokio::test]
+async fn creation_requires_exact_terminal_reply_ownership_and_fork_fidelity() {
+    let mut runtime = runtime_identity();
+    runtime.capabilities.insert(
+        RUNTIME_CAPABILITY_NATIVE_TERMINAL_REPLIES.into(),
+        NATIVE_TERMINAL_REPLY_VERSION + 1,
+    );
+    let submitted = spec(Some(TerminalReplyProfile::XtermSixelIdentity));
+    let mut child = run();
+    for matches in [false, true] {
+        if matches {
+            child.spec = Some(submitted.clone());
+        }
+        let (_directory, socket, peer) = mock_reply(
+            runtime.clone(),
+            Some(Response::Started { run: child.clone() }),
+        );
+        let result = Client::new(socket).start(submitted.clone()).await;
+        if matches {
+            assert_eq!(result.unwrap(), child);
+        } else {
+            assert!(matches!(
+                result,
+                Err(ClientError::ProtocolContractViolation(_))
+            ));
+        }
+        assert!(matches!(
+            peer.await.unwrap(),
+            Some(ClientFrame::Request {
+                request: Request::Start { spec, .. },
+            }) if spec == submitted
+        ));
+    }
+    let parent = RunId::new();
+    child.lineage = Some(RunLineage {
+        parent,
+        fidelity: ForkFidelity::LevelA,
+    });
+    let (_directory, socket, peer) = mock_reply(runtime, Some(Response::Forked { run: child }));
+    let result = Client::new(socket)
+        .fork(parent, ForkPlan::LevelB { spec: submitted })
+        .await;
+    assert!(matches!(
+        result,
+        Err(ClientError::ProtocolContractViolation(_))
+    ));
+    assert!(matches!(
+        peer.await.unwrap(),
+        Some(ClientFrame::Request {
+            request: Request::Fork {
+                plan: ForkPlan::LevelB { .. },
+                ..
+            }
+        })
+    ));
+}
+
+#[tokio::test]
+async fn matching_response_kinds_cannot_substitute_another_run() {
+    let other = run();
+    let id = RunId::new();
+    let (_directory, socket, peer) = mock_reply(
+        runtime_identity(),
+        Some(Response::Status { run: other.clone() }),
+    );
+    let result = Client::new(socket).status(id).await;
+    assert!(matches!(
+        result,
+        Err(ClientError::ProtocolContractViolation(_))
+    ));
+    assert_eq!(
+        peer.await.unwrap(),
+        Some(ClientFrame::Request {
+            request: Request::Status { id }
+        })
+    );
+
+    let size = TerminalSize::default();
+    let signal = RunSignal::Interrupt;
+    for (request, receipt) in [
+        (
+            Request::Resize { id, size },
+            ControlReceipt::Resize { applied_size: size },
+        ),
+        (
+            Request::Signal { id, signal },
+            ControlReceipt::Signal { signal },
+        ),
+    ] {
+        let (_directory, socket, peer) = mock_reply(
+            runtime_identity(),
+            Some(Response::ControlAccepted {
+                run: other.clone(),
+                receipt,
+            }),
+        );
+        let client = Client::new(socket);
+        let error = match request {
+            Request::Resize { .. } => client.resize(id, size).await.unwrap_err(),
+            Request::Signal { .. } => client.interrupt(id).await.unwrap_err(),
+            _ => unreachable!(),
+        };
+        assert_eq!(
+            error.control_disposition(),
+            Some(CommandDisposition::Unknown)
+        );
+        assert_eq!(peer.await.unwrap(), Some(ClientFrame::Request { request }));
+    }
+}
+
 fn required_client(socket: &PathBuf, capability: &str, version: u64) -> Client {
     let requirements: RuntimeCapabilityRequirements =
         BTreeMap::from([(capability.to_owned(), version)]);
@@ -199,6 +381,13 @@ fn runtime_identity() -> RuntimeIdentity {
 }
 
 fn mock_runtime(runtime: RuntimeIdentity) -> (TempDir, PathBuf, JoinHandle<Option<ClientFrame>>) {
+    mock_reply(runtime, None)
+}
+
+fn mock_reply(
+    runtime: RuntimeIdentity,
+    response: Option<Response>,
+) -> (TempDir, PathBuf, JoinHandle<Option<ClientFrame>>) {
     let directory = tempfile::tempdir().expect("create mock Runtime directory");
     let socket = directory.path().join("ctxmux.sock");
     let listener = UnixListener::bind(&socket).expect("bind mock Runtime socket");
@@ -227,7 +416,14 @@ fn mock_runtime(runtime: RuntimeIdentity) -> (TempDir, PathBuf, JoinHandle<Optio
             .expect("client settles the admitted connection")
         {
             None => None,
-            Some(Ok(frame)) => Some(decode_frame(&frame).expect("decode business frame")),
+            Some(Ok(frame)) => {
+                if let Some(response) = response {
+                    wire.send(encode_frame(&ServerFrame::Response { response }).unwrap())
+                        .await
+                        .unwrap();
+                }
+                Some(decode_frame(&frame).expect("decode business frame"))
+            }
             Some(Err(LinesCodecError::Io(error)))
                 if matches!(
                     error.kind(),
