@@ -124,11 +124,12 @@ retention probe sizes do not change production budgets.
 
 ## Storage and recovery
 
-SQLite format arithmetic has a separate source: this store uses 4096-byte pages,
+SQLite format arithmetic has a separate source: schema 12 uses 512-byte SQLite pages,
 a 32-byte WAL header and 24-byte frame headers. The total WAL allowance is twice
 the configured page-charge/checkpoint window. SQLite's WAL index uses 32 KiB
 blocks, 4062 frame slots in its first block and 4096 thereafter. SHM funding is
-derived from the permitted WAL frame count rather than an unrelated 4 MiB cap.
+derived from the permitted WAL frame count. Raw replay layout follows its
+separate 4 KiB file block alignment.
 Explicit state-file quotas fund the database, WAL, SHM, three replay windows
 (source, replacement, retained payload) and one 1 MiB append work unit. Without
 operator disk quotas, the owner derives effective history allowance from actual

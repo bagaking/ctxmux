@@ -369,7 +369,7 @@ output owner.
    relinquished.
 4. Extraction is the point of no return. The old native owner stops its reader,
    relinquishes exactly one child/control owner per Run, flushes the durable
-   output barrier, writes the schema-v18 manifest, clears close-on-exec only on
+   output barrier, writes the schema-v19 manifest, clears close-on-exec only on
    the manifest, listener, state lock, and PTY masters, then calls `execve`.
 5. The incoming image reuses the Runtime ID, daemon instance, listener and state
    lock, reconciles only non-handed-off running rows, re-adopts the live masters
@@ -884,7 +884,7 @@ the audit reader registers. The serving loop waits for the worker's actual
 before/after-extraction result before the original publication owner may repair
 the endpoint. It never replaces an already prepared listener or uses runtime
 shutdown to cancel an optional upgrade; accepted streams and durable service
-remain owned by the original Runtime. The required schema-v18
+remain owned by the original Runtime. The required schema-v19
 manifest carries both the descriptor and original pathname device/inode. An
 incoming image cannot adopt guard authority from a foreign pathname, even if
 that listener belongs to the same PID. A missing name is republished while the
@@ -929,7 +929,7 @@ history Gap nor invalidates an intact live terminal model that has consumed
 every ordered PTY byte. Actual
 source discontinuity still discards that model; a missing model is not rebuilt
 from a later screen or guessed state. Startup performs journal
-recovery and exact schema/application validation against the schema-11 format
+recovery and exact schema/application validation against the schema-12 format
 envelope, then uses bounded, restartable page-admitted transactions to
 reconcile old running rows, preserve valid retained history under the configured policy, and finally
 finish serving-epoch publication. Only after operational revalidation can the daemon
