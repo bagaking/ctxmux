@@ -65,16 +65,6 @@ pub fn version_output() -> String {
     handoff::version_output()
 }
 
-/// How this binary declares its handoff schema in `--version` output.
-///
-/// Re-exported for `ctxmuxd --version`, which is the one place the string has to
-/// leave the crate: an upgrade target that cannot state what it accepts cannot
-/// be verified before the exec that would kill every live Run.
-#[must_use]
-pub fn handoff_version_token() -> String {
-    handoff::version_token()
-}
-
 use ctxmux_protocol::{
     AppliedInputRange, AttachedSnapshot, AttachmentView, ClientFrame, CommandDisposition,
     ControlFailure, CreateOperationKey, DaemonInstanceId, ErrorCode, ForkFidelity, ForkPlan,

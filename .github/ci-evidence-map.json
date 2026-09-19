@@ -911,7 +911,8 @@
         "real daemon, process, PTY, replay, stop, and fork behavior cross the public boundary, including exact Interrupt, Stop, and natural-exit races with no process survivor or post-Stop signal effect",
         "recoverable Stop joins or replays one same-incarnation complete-session result across response loss, attachment replacement, and planned exec while conflicts and cold replacement fail before mutation",
         "memory-only and persistent RuntimeIdentity lifecycles expose exact persistence, target, and capability facts, while unsupported client requirements create no Run",
-        "abandoned Start and Fork responses converge on exact Run and PID sets while atomic process markers prove one execution per retained key"
+        "abandoned Start and Fork responses converge on exact Run and PID sets while atomic process markers prove one execution per retained key",
+        "unsuccessful or pipe-stalled exec target probes retain two original live PTYs and their attached clients"
       ],
       "selection_ref": "scripts/check.sh",
       "selection_anchor": "cargo test --workspace --all-targets",
@@ -2540,7 +2541,7 @@
       {
         "id": "source-bound-native-format-handoff",
         "path": "crates/ctxmux-daemon/tests/support/source_bound_native_handoff.rs",
-        "reason": "These two live PTY handoff tests require separately rebuilt historical and selected Native images. They retain their explicit ignored selectors in native_lifecycle. Its ordinary lifecycle, publication and handoff tests remain required CI evidence."
+        "reason": "The v9, v18/v22 refusal and v20 adoption tests require separately rebuilt historical and selected Native images. They retain their explicit ignored selectors in native_lifecycle. Its ordinary lifecycle, publication and handoff tests remain required CI evidence."
       },
       {
         "id": "source-bound-completed-native-owner",

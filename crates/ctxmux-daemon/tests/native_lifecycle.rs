@@ -844,6 +844,19 @@ fn assert_native_service_progress(service: &ctxmux_protocol::NativeServiceSnapsh
     );
 }
 
+const CAPTURE_TERMINAL_REPLY_INPUT: &str = r"
+import os, pathlib, sys, tty
+tty.setraw(0)
+os.write(1, sys.argv[2].encode())
+received = bytearray()
+while character := os.read(0, 1):
+    received.extend(character)
+    if character == b'!':
+        break
+pathlib.Path(sys.argv[1]).write_bytes(received)
+os.write(1, b'DONE')
+";
+
 #[tokio::test]
 async fn native_terminal_reply_identity_fences_live_queries_and_preserves_manual_input() {
     use ctxmux_protocol::{TerminalReplyOutcome, TerminalReplyProfile};
@@ -870,19 +883,7 @@ async fn native_terminal_reply_identity_fences_live_queries_and_preserves_manual
                 program: "/usr/bin/python3".into(),
                 args: vec![
                     "-c".into(),
-                    r"
-import os, pathlib, sys, tty
-tty.setraw(0)
-os.write(1, sys.argv[2].encode())
-received = bytearray()
-while character := os.read(0, 1):
-    received.extend(character)
-    if character == b'!':
-        break
-pathlib.Path(sys.argv[1]).write_bytes(received)
-os.write(1, b'DONE')
-"
-                    .into(),
+                    CAPTURE_TERMINAL_REPLY_INPUT.into(),
                     transcript.to_string_lossy().into_owned(),
                     std::str::from_utf8(queries).unwrap().into(),
                 ],
@@ -5555,6 +5556,25 @@ async fn socket_publication_parent_loss_preserves_two_live_runs() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn socket_publication_exec_uses_current_listener_and_restores_missing_parent() {
     qualify_socket_publication(true, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_version_probes_leave_both_original_attachments_serving() {
+    let current = HandoffImage::inspect(env!("CARGO_BIN_EXE_ctxmuxd"));
+    for (script, reason) in [
+        ("exit 7", "--version failed with exit status: 7"),
+        (
+            "sleep 30 & exit 0",
+            "helper exceeded its execution deadline",
+        ),
+    ] {
+        qualify_handoff(
+            &current,
+            &current,
+            HandoffExpectation::ProbeFailed { script, reason },
+        )
+        .await;
+    }
 }
 
 include!("support/source_bound_native_handoff.rs");

@@ -94,10 +94,6 @@ impl Contract {
     }
 }
 
-pub fn version_token() -> String {
-    format!("handoff {ORIGINAL_SCHEMA}")
-}
-
 pub fn version_output() -> String {
     let contract = Contract::current();
     format!(

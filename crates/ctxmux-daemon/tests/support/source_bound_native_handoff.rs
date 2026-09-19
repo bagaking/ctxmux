@@ -1,106 +1,403 @@
+// The legacy header declares the generation-25 reader. Only the second line
+// describes the actual writer in a directional image. Check independently of
+// the production parser so an accidental token reuse cannot bless itself.
+struct HandoffImage {
+    path: PathBuf,
+    protocol: u16,
+    writes: String,
+    token: String,
+}
+
+impl HandoffImage {
+    fn inspect(path: impl Into<PathBuf>) -> Self {
+        let path = path.into();
+        let output = Command::new(&path).arg("--version").output().unwrap();
+        assert!(output.status.success());
+        let text = String::from_utf8(output.stdout).unwrap();
+        let mut lines = text.lines();
+        let (_, suffix) = lines.next().unwrap().split_once(" (protocol ").unwrap();
+        let (protocol, token) = suffix
+            .strip_suffix(')')
+            .unwrap()
+            .split_once(", handoff ")
+            .unwrap();
+        let protocol = protocol.parse::<u16>().unwrap();
+        let writes = if let Some(record) = lines.next() {
+            let record: Value = serde_json::from_str(record).unwrap();
+            assert_eq!(record["schema"], "ctxmux.handoff-contract.v1");
+            assert_eq!(record["protocol"], protocol);
+            assert_eq!(record["stateSchema"], 12);
+            assert!(lines.next().is_none());
+            record["writes"].as_str().unwrap().to_owned()
+        } else {
+            assert!(protocol <= 25, "directional declaration required");
+            token.to_owned()
+        };
+        if protocol == PROTOCOL_VERSION {
+            assert_eq!(text.trim_end(), ctxmux_daemon::version_output());
+        }
+        Self {
+            path,
+            protocol,
+            writes,
+            token: token.to_owned(),
+        }
+    }
+}
+
+fn bound_handoff_images() -> (HandoffImage, HandoffImage) {
+    let baseline =
+        HandoffImage::inspect(std::env::var_os("CTXMUX_PRIOR_STATE_FORMAT_DAEMON").unwrap());
+    let selected =
+        HandoffImage::inspect(std::env::var_os("CTXMUX_SELECTED_STATE_FORMAT_DAEMON").unwrap());
+    assert_eq!(selected.protocol, PROTOCOL_VERSION);
+    (baseline, selected)
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "source-bound gate supplies the actually rebuilt original v9 Native binary"]
 async fn socket_publication_original_v9_refuses_selected_format_before_extract_with_two_live_runs()
 {
-    let baseline =
-        std::env::var_os("CTXMUX_PUBLICATION_V9_NATIVE").expect("gate supplies original v9 Native");
-    let selected = ctxmux_test_support::fixture_executable();
-    let token = ctxmux_daemon::handoff_version_token();
-    let schema = token.strip_prefix("handoff ").unwrap();
-    qualify_incompatible_target(
-        Path::new(&baseline),
-        selected,
-        "ctxmux.daemon-handoff.v9",
-        schema,
-    )
-    .await;
+    let baseline = HandoffImage::inspect(std::env::var_os("CTXMUX_PUBLICATION_V9_NATIVE").unwrap());
+    assert_eq!(
+        (baseline.protocol, baseline.writes.as_str()),
+        (22, "ctxmux.daemon-handoff.v9")
+    );
+    let selected = HandoffImage::inspect(env!("CARGO_BIN_EXE_ctxmuxd"));
+    qualify_handoff(&baseline, &selected, HandoffExpectation::Refused).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "source-bound gate supplies the actual previous persistent format binary"]
+#[ignore = "source-bound gate supplies an incompatible persistent format or a colliding v22 image"]
 async fn each_format_refuses_the_other_live_image_before_extract() {
-    let baseline = std::env::var_os("CTXMUX_PRIOR_STATE_FORMAT_DAEMON")
-        .expect("gate supplies the previous state-format daemon");
-    let baseline = Path::new(&baseline);
-    let selected = std::env::var_os("CTXMUX_SELECTED_STATE_FORMAT_DAEMON")
-        .expect("gate supplies the selected state-format daemon");
-    let selected = Path::new(&selected);
-    let token = ctxmux_daemon::handoff_version_token();
-    let schema = token.strip_prefix("handoff ").unwrap();
-    let previous = "ctxmux.daemon-handoff.v18";
-    qualify_incompatible_target(baseline, selected, previous, schema).await;
-    qualify_incompatible_target(selected, baseline, schema, previous).await;
+    let (baseline, selected) = bound_handoff_images();
+    assert!(matches!(
+        (baseline.protocol, baseline.writes.as_str()),
+        (25, "ctxmux.daemon-handoff.v18") | (31, "ctxmux.daemon-handoff.v22")
+    ));
+    qualify_handoff(&baseline, &selected, HandoffExpectation::Refused).await;
+    qualify_handoff(&selected, &baseline, HandoffExpectation::Refused).await;
 }
 
-async fn qualify_incompatible_target(
-    source: &Path,
-    target: &Path,
-    written_schema: &str,
-    accepted_schema: &str,
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "source-bound gate supplies the actual generation-25 schema-12 v20 image"]
+async fn original_v20_upgrades_but_reverse_exec_is_refused() {
+    let (baseline, selected) = bound_handoff_images();
+    assert_eq!(
+        (baseline.protocol, baseline.writes.as_str()),
+        (25, "ctxmux.daemon-handoff.v20")
+    );
+    qualify_handoff(&selected, &baseline, HandoffExpectation::Refused).await;
+    qualify_handoff(&baseline, &selected, HandoffExpectation::Adopted).await;
+}
+
+enum HandoffExpectation {
+    Refused,
+    Adopted,
+    ProbeFailed {
+        script: &'static str,
+        reason: &'static str,
+    },
+}
+
+type HandoffWire = Framed<UnixStream, LinesCodec>;
+
+// Exercise the shared subset of the original wire with that image's exact
+// Hello. The current SDK deliberately cannot open an older generation.
+async fn handoff_hello(
+    daemon: &TestDaemon,
+    protocol: u16,
+) -> (HandoffWire, ctxmux_protocol::RuntimeIdentity) {
+    let stream = timeout(scaled(Duration::from_secs(5)), async {
+        loop {
+            match UnixStream::connect(daemon.client.socket_path()).await {
+                Ok(stream) => return stream,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                    ) =>
+                {
+                    sleep(Duration::from_millis(20)).await;
+                }
+                Err(error) => panic!("connect to source image: {error}"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let mut wire = Framed::new(stream, LinesCodec::new_with_max_length(MAX_FRAME_BYTES));
+    wire.send(
+        encode_frame(&ClientFrame::Hello {
+            hello: ClientHello { protocol },
+        })
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    let ServerFrame::Hello { runtime } =
+        receive_server_frame(&mut wire, "checking source Hello").await
+    else {
+        panic!("expected protocol {protocol} Hello");
+    };
+    assert_eq!(runtime.protocol_generation, protocol);
+    (wire, runtime)
+}
+
+async fn handoff_request(
+    daemon: &TestDaemon,
+    runtime: &ctxmux_protocol::RuntimeIdentity,
+    request: Request,
+) -> (HandoffWire, ServerFrame) {
+    let (mut wire, observed) = handoff_hello(daemon, runtime.protocol_generation).await;
+    assert_eq!(observed, *runtime);
+    wire.send(encode_frame(&ClientFrame::Request { request }).unwrap())
+        .await
+        .unwrap();
+    let response = receive_server_frame(&mut wire, "reading source response").await;
+    (wire, response)
+}
+
+async fn handoff_output(
+    wire: &mut HandoffWire,
+    cursor: &mut u64,
+    needle: &[u8],
+    require_input: bool,
 ) {
-    let _permit = daemon_spawn_permit().await;
+    let mut acknowledged = !require_input;
+    let mut bytes = Vec::new();
+    while !acknowledged || !bytes.windows(needle.len()).any(|part| part == needle) {
+        match receive_server_frame(wire, "checking original PTY output").await {
+            ServerFrame::Event {
+                event: RunEvent::Output { chunk, .. },
+            } => {
+                assert_eq!(chunk.start_byte, *cursor);
+                *cursor = chunk.end_byte;
+                bytes.extend(chunk.data);
+            }
+            ServerFrame::Event {
+                event: RunEvent::ServiceChanged { .. },
+            } => {}
+            ServerFrame::CommandResult {
+                command_id,
+                outcome:
+                    ControlOutcome::Accepted {
+                        receipt: ctxmux_protocol::ControlReceipt::Input { range },
+                    },
+            } => {
+                assert_eq!(command_id.get(), 1);
+                assert!(!acknowledged);
+                assert_eq!(range.start_byte, 0);
+                assert_eq!(range.end_byte, HANDOFF_INPUT.len() as u64);
+                acknowledged = true;
+            }
+            frame => panic!("original PTY continuity failed: {frame:?}"),
+        }
+    }
+}
+
+const HANDOFF_INPUT: &[u8] = b"schema-retains-owner\n";
+
+async fn handoff_attach(
+    daemon: &TestDaemon,
+    runtime: &ctxmux_protocol::RuntimeIdentity,
+    id: RunId,
+    after_byte: u64,
+) -> HandoffWire {
+    let (wire, attached) = handoff_request(
+        daemon,
+        runtime,
+        Request::Attach {
+            id,
+            view: ctxmux_protocol::AttachmentView::Raw,
+            after_byte,
+        },
+    )
+    .await;
+    assert!(matches!(attached, ServerFrame::Attached { snapshot } if snapshot.run.id == id));
+    wire
+}
+
+async fn handoff_outcome(
+    daemon: &TestDaemon,
+    source: &HandoffImage,
+    target: &HandoffImage,
+    original: ctxmux_protocol::RuntimeIdentity,
+    expected: &HandoffExpectation,
+) -> ctxmux_protocol::RuntimeIdentity {
+    if matches!(expected, HandoffExpectation::Adopted) {
+        assert!(daemon.wait_resume_signal(10).await.contains(" 2 run(s)"));
+        let (_, runtime) = handoff_hello(daemon, target.protocol).await;
+        assert_eq!(runtime.runtime_id, original.runtime_id);
+        assert_eq!(runtime.daemon_instance_id, original.daemon_instance_id);
+        runtime
+    } else {
+        let refusal = daemon
+            .wait_stderr_line(
+                "exec target rejected before any live Run was risked",
+                5,
+                "the original daemon must refuse the incompatible image before extraction",
+            )
+            .await;
+        if let HandoffExpectation::ProbeFailed { reason, .. } = expected {
+            assert!(refusal.contains(reason), "{refusal}");
+        } else {
+            assert!(
+                refusal.contains(&format!("this image writes {}", source.writes)),
+                "{refusal}"
+            );
+            if source.protocol == PROTOCOL_VERSION {
+                let reason = if target.protocol <= 25 {
+                    "declares no directional handoff contract".to_owned()
+                } else {
+                    format!("protocol {} writes {}", target.protocol, target.writes)
+                };
+                assert!(refusal.contains(&reason), "{refusal}");
+            } else {
+                assert!(
+                    refusal.contains(&format!("accepts handoff schema {}", target.token)),
+                    "{refusal}"
+                );
+            }
+        }
+        original
+    }
+}
+
+async fn check_handoff_run(
+    daemon: &TestDaemon,
+    runtime: &ctxmux_protocol::RuntimeIdentity,
+    run: ctxmux_protocol::RunInfo,
+    mut wire: HandoffWire,
+    mut cursor: u64,
+    adopted: bool,
+) {
+    use ctxmux_protocol::{ControlReceipt, Response};
+
+    let (_, status) = handoff_request(daemon, runtime, Request::Status { id: run.id }).await;
+    assert!(
+        matches!(status, ServerFrame::Response { response: Response::Status { run: current } }
+        if current.id == run.id && current.pid == run.pid && current.state.is_running())
+    );
+    assert!(process_exists(run.pid.unwrap()));
+    if adopted {
+        wire = handoff_attach(daemon, runtime, run.id, cursor).await;
+    }
+    wire.send(
+        encode_frame(&ClientFrame::Input {
+            command_id: AttachmentCommandId::new(1).unwrap(),
+            data: HANDOFF_INPUT.to_vec(),
+        })
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    handoff_output(&mut wire, &mut cursor, b"OUT:schema-retains-owner", true).await;
+    let (_, stopped) = handoff_request(
+        daemon,
+        runtime,
+        Request::Stop {
+            operation: RecoverableStop {
+                daemon_instance: runtime.daemon_instance_id,
+                operation_key: StopOperationKey::new(format!("schema-stop-{}", run.id)).unwrap(),
+                id: run.id,
+            },
+        },
+    )
+    .await;
+    assert!(matches!(
+        stopped,
+        ServerFrame::Response {
+            response: Response::ControlAccepted {
+                receipt: ControlReceipt::Stop { .. },
+                ..
+            }
+        }
+    ));
+}
+
+async fn qualify_handoff(
+    source: &HandoffImage,
+    target: &HandoffImage,
+    expected: HandoffExpectation,
+) {
+    use ctxmux_protocol::Response;
+    let permit = daemon_spawn_permit().await;
     let directory = Arc::new(tempfile::tempdir().unwrap());
     let route = directory.path().join("native-route");
-    copy_fixture_image(source, &route);
+    copy_fixture_image(&source.path, &route);
     let socket = directory.path().join("ctxmux.sock");
-    let mut child = Command::new(&route)
+    let mut command = Command::new(&route);
+    let next = if let HandoffExpectation::ProbeFailed { script, .. } = expected {
+        let fixture = directory.path().join("probe.sh");
+        std::fs::write(&fixture, format!(
+            "[ \"$1\" = --version ] || exit 99\nprintf '%s\\n' \"$CTXMUX_FIXTURE_VERSION\"\n{script}\n"
+        )).unwrap();
+        command
+            .env("CTXMUX_FIXTURE_TMUX_SCRIPT", fixture)
+            .env("CTXMUX_FIXTURE_VERSION", ctxmux_daemon::version_output());
+        ctxmux_test_support::fixture_executable()
+    } else {
+        target.path.as_path()
+    };
+    let mut child = command
         .arg("--socket")
         .arg(&socket)
         .arg("--state-dir")
         .arg(directory.path().join("state"))
-        .env(
-            "CTXMUX_FIXTURE_NATIVE_TARGET",
-            env!("CARGO_BIN_EXE_ctxmuxd"),
-        )
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
     let stderr = TestDaemon::drain_stderr(&mut child);
-    let mut daemon =
-        TestDaemon::from_spawned_with_stderr(child, Arc::clone(&directory), socket, Some(stderr))
-            .await;
-    let original_runtime = daemon.client.runtime_info().await.unwrap();
+    let mut daemon = TestDaemon {
+        child,
+        directory: Arc::clone(&directory),
+        client: Client::new(socket),
+        stderr_lines: Some(stderr),
+    };
+    let (_, original) = handoff_hello(&daemon, source.protocol).await;
+    drop(permit);
     let original_pid = daemon.child.id();
     let mut runs = Vec::new();
-    let mut views = Vec::new();
-    for _ in 0..2 {
-        let run = daemon.client.start(interactive_shell()).await.unwrap();
-        let (mut view, snapshot) = daemon.client.attach(run.id, 0).await.unwrap();
-        let mut bytes = replay_bytes(&snapshot.replay.chunks);
-        let mut cursor = snapshot.replay.latest_output_bytes;
-        wait_for_output(&mut view, &mut bytes, &mut cursor, b"READY").await;
-        views.push((view, bytes, cursor));
-        runs.push(run);
-    }
-    let replacement = directory.path().join("next-image");
-    copy_fixture_image(target, &replacement);
-    std::fs::rename(replacement, &route).unwrap();
-    daemon.sighup();
-    let refusal = daemon
-        .wait_stderr_line(
-            "exec target rejected before any live Run was risked",
-            5,
-            "the original daemon must refuse the incompatible image before extraction",
+    for index in 0..2 {
+        let (_, started) = handoff_request(
+            &daemon,
+            &original,
+            Request::Start {
+                operation_key: CreateOperationKey::new(format!("schema-run-{index}")).unwrap(),
+                spec: interactive_shell(),
+            },
         )
         .await;
-    assert!(refusal.contains(&format!("writes {written_schema}")));
-    assert!(refusal.contains(&format!("accepts handoff schema {accepted_schema}")));
+        let ServerFrame::Response {
+            response: Response::Started { run },
+        } = started
+        else {
+            panic!("start: {started:?}")
+        };
+        let mut wire = handoff_attach(&daemon, &original, run.id, 0).await;
+        let mut cursor = 0;
+        handoff_output(&mut wire, &mut cursor, b"READY", false).await;
+        runs.push((run, wire, cursor));
+    }
+    let replacement = directory.path().join("next-image");
+    copy_fixture_image(next, &replacement);
+    std::fs::rename(replacement, &route).unwrap();
+    daemon.sighup();
+    let runtime = handoff_outcome(&daemon, source, target, original, &expected).await;
     assert_eq!(daemon.child.id(), original_pid);
     assert!(daemon.child.try_wait().unwrap().is_none());
-    assert_eq!(
-        daemon.client.runtime_info().await.unwrap(),
-        original_runtime
-    );
-    for (index, run) in runs.iter().enumerate() {
-        assert_eq!(daemon.client.status(run.id).await.unwrap().pid, run.pid);
-        assert!(process_exists(run.pid.unwrap()));
-        let (view, bytes, cursor) = &mut views[index];
-        view.input(b"schema-refusal-retains-owner\n".to_vec())
-            .await
-            .unwrap();
-        wait_for_output(view, bytes, cursor, b"OUT:schema-refusal-retains-owner").await;
-        stop_run(&daemon.client, run.id).await;
+    for (run, wire, cursor) in runs {
+        check_handoff_run(
+            &daemon,
+            &runtime,
+            run,
+            wire,
+            cursor,
+            matches!(expected, HandoffExpectation::Adopted),
+        )
+        .await;
     }
 }
