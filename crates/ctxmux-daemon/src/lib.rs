@@ -11142,23 +11142,80 @@ mod tests {
         })
         .await
         .expect("original durable Append, Create, ReadReplay and Finalize survive cancellation");
-        rustix::process::kill_process(daemon_pid, rustix::process::Signal::INT).unwrap();
+        let status = tokio::time::timeout(Duration::from_secs(5), async {
+            for (run, _) in &runs {
+                // Stop owns reaping a published Native Run. Daemon exit alone
+                // only closes its own PTY and listener.
+                let stop = fresh_stop(&client, run.id).await;
+                client.stop(stop).await.expect("stop the original live Run");
+                assert!(!process_exists(run.pid.unwrap()));
+            }
+            rustix::process::kill_process(daemon_pid, rustix::process::Signal::INT).unwrap();
+            child.wait_for_exit().await
+        })
+        .await
+        .expect("reap the original Runs and stop the original publication owner");
+        assert!(
+            status.success(),
+            "{status}: {}",
+            fs::read_to_string(&log_path).unwrap()
+        );
+    }
+
+    async fn start_preflight_pty_fixture(
+        client: &Client,
+        fixture_exited: &std::path::Path,
+    ) -> RunInfo {
+        // This PTY fixture records its own exit when the daemon drops the master.
+        // Its exit and the operating system's later orphan reap are separate facts.
+        let run = client
+            .start(RunSpec {
+                program: "/bin/sh".to_owned(),
+                args: vec![
+                    "-c".to_owned(),
+                    concat!(
+                        "trap 'printf \"%s\\n\" \"$$\" > \"$1\"' 0; ",
+                        "trap 'exit 0' HUP TERM; ",
+                        "printf 'preflight-child-ready\\n'; IFS= read -r unused || :"
+                    )
+                    .to_owned(),
+                    "ctxmux-preflight-child".to_owned(),
+                    fixture_exited.to_string_lossy().into_owned(),
+                ],
+                ..long_running_spec()
+            })
+            .await
+            .unwrap();
+        let original_pid = run.pid.unwrap();
         tokio::time::timeout(Duration::from_secs(5), async {
-            while child.0.try_wait().unwrap().is_none() {
+            loop {
+                let status = client.status(run.id).await.unwrap();
+                assert_eq!(status.pid, Some(original_pid));
+                assert_eq!(status.state, RunState::Running);
+                if status.latest_output_bytes > 0
+                    && status.durable_output_bytes == Some(status.latest_output_bytes)
+                {
+                    let (_, saved) = client.attach(run.id, 0).await.unwrap();
+                    assert!(
+                        replay_bytes(&saved.replay.chunks).starts_with(b"preflight-child-ready")
+                    );
+                    break;
+                }
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
         .await
-        .unwrap();
-        for (run, _) in runs {
-            assert!(!process_exists(run.pid.unwrap()));
-        }
+        .expect("the original PTY is ready and its history is durable");
+        run
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn upgrade_history_snapshot_is_ctrl_c_cancellable_before_extract() {
         let temp = tempfile::tempdir().unwrap();
         let log_path = temp.path().join("daemon.log");
+        let extracted = temp.path().join("extracted");
+        let released = temp.path().join("preflight-release");
+        let fixture_exited = temp.path().join("fixture-exited");
         let mut child = UpgradeTestChild(
             Command::new(std::env::current_exe().unwrap())
                 .args([
@@ -11168,6 +11225,7 @@ mod tests {
                 ])
                 .env("CTXMUX_TEST_UPGRADE_PRESSURE_DIR", temp.path())
                 .env("CTXMUX_TEST_UPGRADE_PREFLIGHT_HOLD", "1")
+                .env("CTXMUX_TEST_UPGRADE_EXTRACTED", &extracted)
                 .env(
                     "CTXMUX_TEST_UPGRADE_TARGET",
                     ctxmux_test_support::fixture_executable(),
@@ -11189,7 +11247,8 @@ mod tests {
         })
         .await
         .unwrap();
-        let run = client.start(long_running_spec()).await.unwrap();
+        let run = start_preflight_pty_fixture(&client, &fixture_exited).await;
+        let original_pid = run.pid.unwrap();
         let pid = rustix::process::Pid::from_raw(i32::try_from(child.0.id()).unwrap()).unwrap();
         rustix::process::kill_process(pid, rustix::process::Signal::HUP).unwrap();
         tokio::time::timeout(Duration::from_secs(5), async {
@@ -11199,15 +11258,42 @@ mod tests {
         })
         .await
         .unwrap();
+        let status = client.status(run.id).await.unwrap();
+        assert_eq!(status.pid, Some(original_pid));
+        assert_eq!(status.state, RunState::Running);
+        assert!(process_exists(original_pid));
+        assert!(!fixture_exited.exists());
+
         rustix::process::kill_process(pid, rustix::process::Signal::INT).unwrap();
         tokio::time::timeout(Duration::from_secs(5), async {
-            while child.0.try_wait().unwrap().is_none() {
+            let status = child.wait_for_exit().await;
+            assert!(
+                status.success(),
+                "{status}: {}",
+                fs::read_to_string(&log_path).unwrap()
+            );
+            assert!(
+                !released.exists(),
+                "the held history audit was never released by the fixture"
+            );
+            assert!(
+                !extracted.exists(),
+                "Ctrl-C prevented the original descriptor extraction"
+            );
+            let original_pid = original_pid.to_string();
+            loop {
+                if fs::read_to_string(&fixture_exited)
+                    .is_ok_and(|receipt| receipt.trim_end() == original_pid)
+                {
+                    break;
+                }
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
         .await
-        .expect("Ctrl-C releases the read transaction without a test-barrier release");
-        assert!(!process_exists(run.pid.unwrap()));
+        .expect(
+            "Ctrl-C cancels the audit, exits without exec, and closes the original PTY fixture",
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -11243,6 +11329,17 @@ mod tests {
     }
 
     struct UpgradeTestChild(std::process::Child);
+
+    impl UpgradeTestChild {
+        async fn wait_for_exit(&mut self) -> std::process::ExitStatus {
+            loop {
+                if let Some(status) = self.0.try_wait().unwrap() {
+                    return status;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+    }
 
     impl Drop for UpgradeTestChild {
         fn drop(&mut self) {
