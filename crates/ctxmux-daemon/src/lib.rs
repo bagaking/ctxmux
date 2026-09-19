@@ -2827,7 +2827,13 @@ impl RunManager {
             CreationRequest::Fork {
                 parent,
                 plan: ForkPlan::LevelA,
-            } => (Some(self.public_info(*parent).await?), None),
+            } => {
+                let info = match self.registry.pin(*parent)? {
+                    Some(run) => run.info(),
+                    None => self.public_info(*parent).await?,
+                };
+                (Some(info), None)
+            }
             CreationRequest::Fork {
                 parent,
                 plan: ForkPlan::LevelB { .. },
