@@ -20,7 +20,7 @@ use std::{
     },
     path::{Path, PathBuf},
     sync::{
-        Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock, TryLockError,
+        Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock, TryLockError, Weak,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc,
     },
@@ -1938,6 +1938,11 @@ enum PendingPersistence {
         flight: CreationFlight,
     },
     Creation(Box<PendingPersistentCreation>),
+    PublishingCreation {
+        id: RunId,
+        run: Weak<Run>,
+        worker: thread::JoinHandle<()>,
+    },
     /// No live persistence owner can settle this original publication. Retain
     /// its exact resources without scheduling recovery or replaying effects.
     Fenced {
@@ -1949,6 +1954,12 @@ enum PendingPersistence {
         removal: PersistentRemoval,
         completion: std::sync::mpsc::Receiver<bool>,
     },
+}
+
+struct ShutdownCreation {
+    run: Weak<Run>,
+    cleanup_pending: bool,
+    terminal_pending: bool,
 }
 
 struct PendingPersistentCreation {
@@ -2795,7 +2806,10 @@ impl RunManager {
     /// child can wait for its original Finalize, so it must use the original
     /// creation flight off the listener thread.
     fn advance_pending_persistence(self: &Arc<Self>) {
-        let mut pending = mutex_lock(&self.pending_persistence);
+        self.advance_pending_persistence_locked(&mut mutex_lock(&self.pending_persistence));
+    }
+
+    fn advance_pending_persistence_locked(self: &Arc<Self>, pending: &mut Vec<PendingPersistence>) {
         let mut index = 0;
         while index < pending.len() {
             match &pending[index] {
@@ -2831,30 +2845,42 @@ impl RunManager {
                 PendingPersistence::Creation(original)
                     if original.receipt.disposition() == StartDisposition::Committed =>
                 {
+                    let id = original.pending.run().id;
+                    let run = Arc::downgrade(original.pending.run());
                     let recovery = Arc::new(Mutex::new(Some(pending.swap_remove(index))));
                     let worker_recovery = Arc::clone(&recovery);
                     let manager = Arc::clone(self);
-                    if let Err(error) = thread::Builder::new()
+                    match thread::Builder::new()
                         .name("ctxmux-publish".to_owned())
                         .spawn(move || {
                             let original = mutex_lock(&worker_recovery)
                                 .take()
                                 .expect("one original publication continuation");
                             manager.publish_recovered_creation(original);
-                        })
-                    {
-                        pending.push(
-                            mutex_lock(&recovery)
-                                .take()
-                                .expect("unstarted worker retained its original owner"),
-                        );
-                        let _ = crate::diagnostics::record(format_args!(
-                            "ctxmuxd could not resume original durable publication: {error}"
-                        ));
-                        // A host thread failure must not become a busy retry
-                        // loop in this one publication-observation turn.
-                        break;
+                        }) {
+                        Ok(worker) => {
+                            pending.push(PendingPersistence::PublishingCreation {
+                                id,
+                                run,
+                                worker,
+                            });
+                        }
+                        Err(error) => {
+                            pending.push(
+                                mutex_lock(&recovery)
+                                    .take()
+                                    .expect("unstarted worker retained its original owner"),
+                            );
+                            let _ = crate::diagnostics::record(format_args!(
+                                "ctxmuxd could not resume original durable publication: {error}"
+                            ));
+                            // Avoid retrying the same host failure in this turn.
+                            break;
+                        }
                     }
+                }
+                PendingPersistence::PublishingCreation { worker, .. } if worker.is_finished() => {
+                    pending.swap_remove(index);
                 }
                 _ => index += 1,
             }
@@ -3351,22 +3377,148 @@ impl RunManager {
         }
     }
 
-    fn await_pending_persistence(self: &Arc<Self>, deadline: Instant) -> bool {
+    fn advance_shutdown_creations(
+        self: &Arc<Self>,
+        originals: &mut BTreeMap<RunId, ShutdownCreation>,
+    ) {
+        let mut pending = mutex_lock(&self.pending_persistence);
+        for original in pending.iter() {
+            let (id, run, cleanup_pending, terminal_pending) = match original {
+                PendingPersistence::Creation(original) => {
+                    let run = original.pending.run();
+                    (run.id, Arc::downgrade(run), true, true)
+                }
+                PendingPersistence::PublishingCreation { id, run, worker }
+                    if !worker.is_finished() && !originals.contains_key(id) =>
+                {
+                    // Registry publication precedes activation and worker exit.
+                    // Grant cleanup authority only while the original is still
+                    // private at this first observation. A public child already
+                    // reaped may still owe its original terminal commit.
+                    let Some(published) = self.registry.try_is_published(*id) else {
+                        continue;
+                    };
+                    let reaped = if published {
+                        let Some(original) = run.upgrade() else {
+                            continue;
+                        };
+                        let Some(reaped) = original
+                            .native_control()
+                            .ok()
+                            .and_then(NativeControlOwner::try_is_reaped)
+                        else {
+                            continue;
+                        };
+                        reaped
+                    } else {
+                        false
+                    };
+                    (*id, Weak::clone(run), !published, !published || reaped)
+                }
+                PendingPersistence::Admission {
+                    pending: Some(pending),
+                    ..
+                }
+                | PendingPersistence::Fenced {
+                    pending: Some(pending),
+                    ..
+                } => (pending.run().id, Arc::downgrade(pending.run()), true, false),
+                _ => continue,
+            };
+            originals.entry(id).or_insert(ShutdownCreation {
+                run,
+                cleanup_pending,
+                terminal_pending,
+            });
+        }
+        // No admitted original can move from pending through a completed
+        // worker past this observation. Cleanup requests take their own
+        // control turn after this lock is released.
+        self.advance_pending_persistence_locked(&mut pending);
+    }
+
+    fn advance_shutdown_terminals(
+        originals: &mut BTreeMap<RunId, ShutdownCreation>,
+        failures: &mut Vec<String>,
+    ) {
+        for (&id, original) in &mut *originals {
+            let Some(run) = original.run.upgrade() else {
+                // A published original can leave only after exact durable
+                // removal proves its terminal row.
+                original.cleanup_pending = false;
+                original.terminal_pending = false;
+                continue;
+            };
+            if original.cleanup_pending {
+                let cleanup = match run.native_control() {
+                    Ok(control) => control.try_cleanup_unpublished(),
+                    Err(error) => Some(Err(error.message)),
+                };
+                if let Some(result) = cleanup {
+                    original.cleanup_pending = false;
+                    if let Err(error) = result {
+                        failures.push(format!("unpublished Run {id} cleanup: {error}"));
+                    }
+                }
+            }
+            if original.terminal_pending
+                && let Some(receipt) = run.durable_terminal.get()
+                && run.terminal_visibility_ready()
+                && run
+                    .native_control()
+                    .is_ok_and(|control| control.closed_quiescence_result().is_ok())
+            {
+                if let Err(error) = receipt {
+                    failures.push(format!("Run {id} durable terminal: {error}"));
+                }
+                original.terminal_pending = false;
+            }
+        }
+    }
+
+    fn await_pending_persistence(
+        self: &Arc<Self>,
+        deadline: Instant,
+        mut originals: BTreeMap<RunId, ShutdownCreation>,
+        failures: &mut Vec<String>,
+    ) {
         loop {
-            self.advance_pending_persistence();
+            self.advance_shutdown_creations(&mut originals);
+            Self::advance_shutdown_terminals(&mut originals, failures);
             let flights_drained = self
                 .creation_flights
                 .wait_until(deadline.min(Instant::now() + CHILD_CONTROL_POLL));
-            if flights_drained && mutex_lock(&self.pending_persistence).is_empty() {
-                return true;
+            let publications_drained =
+                flights_drained && mutex_lock(&self.pending_persistence).is_empty();
+            let awaiting_originals = originals
+                .values()
+                .any(|original| original.cleanup_pending || original.terminal_pending);
+            if publications_drained && !awaiting_originals {
+                return;
             }
-            if Instant::now() >= deadline {
-                return false;
+            let now = Instant::now();
+            if now >= deadline {
+                if !publications_drained {
+                    failures.push(
+                        "timed out waiting for original Run creation or durable mutation to settle"
+                            .to_owned(),
+                    );
+                }
+                for (id, original) in originals {
+                    if original.terminal_pending {
+                        failures.push(format!(
+                            "Run {id}: timed out waiting for original Native cleanup and durable terminal"
+                        ));
+                    } else if original.cleanup_pending {
+                        failures.push(format!(
+                            "Run {id}: original Native cleanup admission is busy"
+                        ));
+                    }
+                }
+                return;
             }
             if flights_drained {
-                thread::sleep(
-                    CHILD_CONTROL_POLL.min(deadline.saturating_duration_since(Instant::now())),
-                );
+                thread::sleep(CHILD_CONTROL_POLL.min(deadline.saturating_duration_since(now)));
             }
         }
     }
@@ -3381,25 +3533,9 @@ impl RunManager {
         self.tmux_shutting_down.store(true, Ordering::Release);
 
         let mut failures = Vec::new();
-        // The original unpublished child remains owned even after the client
-        // got an unknown reply. Shutdown requests its cleanup without dropping
-        // the durable witness, original output, or publication reservation.
-        for original in mutex_lock(&self.pending_persistence).iter() {
-            let pending = match original {
-                PendingPersistence::Creation(original) => Some(&original.pending),
-                PendingPersistence::Admission { pending, .. }
-                | PendingPersistence::Fenced { pending, .. } => pending.as_ref(),
-                PendingPersistence::Removal { .. } => None,
-            };
-            if let Some(pending) = pending
-                && let Err(error) = pending.run().request_unpublished_cleanup()
-            {
-                failures.push(format!(
-                    "unpublished Run {} cleanup: {error}",
-                    pending.run().id
-                ));
-            }
-        }
+        let mut originals = BTreeMap::new();
+        self.advance_shutdown_creations(&mut originals);
+        Self::advance_shutdown_terminals(&mut originals, &mut failures);
         let operation_guard = loop {
             match self.tmux_operation_gate.try_write() {
                 Ok(guard) => break Some(guard),
@@ -3469,12 +3605,7 @@ impl RunManager {
             thread::sleep(CHILD_CONTROL_POLL.min(deadline.saturating_duration_since(now)));
         }
 
-        if !self.await_pending_persistence(deadline) {
-            failures.push(
-                "timed out waiting for original Run creation or durable mutation to settle"
-                    .to_owned(),
-            );
-        }
+        self.await_pending_persistence(deadline, originals, &mut failures);
         failures.extend(
             self.unpublished_cleanups
                 .wait_until(deadline)
@@ -4028,6 +4159,8 @@ struct Run {
     qualification_stats: QualificationStats,
     terminal_publications: TerminalPublicationOwner,
     terminal_ordinal: OnceLock<TerminalOrdinal>,
+    /// The actor's settlement of the original terminal mutation.
+    durable_terminal: OnceLock<Result<(), Box<PersistenceError>>>,
     live_permit: Mutex<Option<creation::LiveResourcePermit>>,
     /// Woken on terminal publication and actual Native entry retirement, so a
     /// Stop cannot report success while its original runtime holders remain.
@@ -4739,6 +4872,7 @@ impl Run {
             qualification_stats: QualificationStats::default(),
             terminal_publications: terminal_publications.clone(),
             terminal_ordinal,
+            durable_terminal: OnceLock::new(),
             live_permit: Mutex::new(None),
             terminal_visible: Notify::new(),
             events: LiveEventOwner::with_budget(retention_budget.event_budget()),
@@ -5070,6 +5204,7 @@ impl Run {
             qualification_stats: config.qualification_stats,
             terminal_publications: config.terminal_publications,
             terminal_ordinal: OnceLock::new(),
+            durable_terminal: OnceLock::new(),
             live_permit: Mutex::new(None),
             terminal_visible: Notify::new(),
             events: LiveEventOwner::with_budget(config.retention_budget.event_budget()),
@@ -5164,6 +5299,7 @@ impl Run {
             qualification_stats: config.qualification_stats.clone(),
             terminal_publications: config.terminal_publications,
             terminal_ordinal: OnceLock::new(),
+            durable_terminal: OnceLock::new(),
             live_permit: Mutex::new(None),
             terminal_visible: Notify::new(),
             events: LiveEventOwner::with_budget(config.retention_budget.event_budget()),
@@ -5346,6 +5482,7 @@ impl Run {
             qualification_stats,
             terminal_publications,
             terminal_ordinal,
+            durable_terminal: OnceLock::new(),
             live_permit: Mutex::new(None),
             terminal_visible: Notify::new(),
             events: LiveEventOwner::with_budget(retention_budget.event_budget()),
@@ -5483,6 +5620,7 @@ impl Run {
             qualification_stats,
             terminal_publications,
             terminal_ordinal,
+            durable_terminal: OnceLock::new(),
             live_permit: Mutex::new(None),
             terminal_visible: Notify::new(),
             events: LiveEventOwner::with_budget(retention_budget.event_budget()),
@@ -6361,12 +6499,7 @@ impl Run {
         };
         if let Some(terminal) = terminal {
             persistence.mark_source_gap(self.lock_owner(&self.output).source_gap_after_byte);
-            persistence.finalize(
-                self.id,
-                self.pid.expect("native Run has a child PID"),
-                replay,
-                terminal.clone(),
-            );
+            self.finalize_durable_terminal(&persistence, replay, terminal.clone());
             self.publish_terminal_state(terminal.clone());
             self.publish_event(RunEvent::Exited { state: terminal });
         } else {
@@ -6410,15 +6543,28 @@ impl Run {
             persistence.mark_source_gap(output.source_gap_after_byte);
             output.durable_replay(persistence.retention_protected_from())
         };
-        persistence.finalize(
-            self.id,
-            self.pid.expect("native Run has a child PID"),
-            replay,
-            terminal.clone(),
-        );
+        self.finalize_durable_terminal(&persistence, replay, terminal.clone());
         let _output = self.lock_owner(&self.output);
         self.publish_terminal_state(terminal.clone());
         self.publish_event(RunEvent::Exited { state: terminal });
+    }
+
+    fn finalize_durable_terminal(
+        &self,
+        persistence: &PersistentRun,
+        replay: OutputReplay,
+        terminal: RunState,
+    ) {
+        self.durable_terminal.get_or_init(|| {
+            persistence
+                .commit_terminal(
+                    self.id,
+                    self.pid.expect("native Run has a child PID"),
+                    replay,
+                    terminal,
+                )
+                .map_err(Box::new)
+        });
     }
 
     fn publish_interrupted(&self, reason: InterruptionReason) {
@@ -9363,6 +9509,7 @@ mod tests {
             qualification_stats: crate::qualification_stats::QualificationStats::default(),
             terminal_publications: TerminalPublicationOwner::default(),
             terminal_ordinal: std::sync::OnceLock::new(),
+            durable_terminal: std::sync::OnceLock::new(),
             live_permit: Mutex::new(None),
             terminal_visible: Notify::new(),
             events: super::LiveEventOwner::new(),
@@ -13627,6 +13774,7 @@ mod tests {
             qualification_stats: crate::qualification_stats::QualificationStats::default(),
             terminal_publications: TerminalPublicationOwner::default(),
             terminal_ordinal: std::sync::OnceLock::new(),
+            durable_terminal: std::sync::OnceLock::new(),
             live_permit: Mutex::new(None),
             terminal_visible: Notify::new(),
             events: super::LiveEventOwner::new(),

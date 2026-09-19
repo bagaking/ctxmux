@@ -2556,6 +2556,16 @@ impl RunRegistry {
         Ok(operations)
     }
 
+    /// Check publication without pinning a Run or waiting behind mutation.
+    pub(crate) fn try_is_published(&self, id: RunId) -> Option<bool> {
+        let state = match self.state.try_read() {
+            Ok(state) => state,
+            Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        };
+        Some(state.runs.contains_key(&id))
+    }
+
     /// Atomically clone a long-lived owner while the Registry still owns it.
     pub(crate) fn pin(&self, id: RunId) -> Result<Option<Arc<Run>>, ProtocolError> {
         let state = read_lock(&self.state);

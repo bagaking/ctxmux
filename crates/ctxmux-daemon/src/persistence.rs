@@ -1918,6 +1918,7 @@ impl PersistentRun {
         accepted
     }
 
+    #[cfg(test)]
     pub(crate) fn finalize(
         &self,
         id: RunId,
@@ -1925,6 +1926,16 @@ impl PersistentRun {
         replay: OutputReplay,
         state: RunState,
     ) {
+        let _ = self.commit_terminal(id, actual_pid, replay, state);
+    }
+
+    pub(crate) fn commit_terminal(
+        &self,
+        id: RunId,
+        actual_pid: u32,
+        replay: OutputReplay,
+        state: RunState,
+    ) -> Result<(), PersistenceError> {
         let (reply_tx, reply_rx) = mpsc::sync_channel(0);
         if !self.persistence.inner.send_lifecycle(Command::Finalize {
             lifecycle_permit: None,
@@ -1940,9 +1951,11 @@ impl PersistentRun {
             metadata_bytes: Arc::clone(&self.metadata_bytes),
             reply: reply_tx,
         }) {
-            return;
+            return Err(PersistenceError::ActorStopped);
         }
-        let _ = reply_rx.recv();
+        reply_rx
+            .recv()
+            .unwrap_or(Err(PersistenceError::ActorStopped))
     }
 }
 

@@ -2090,8 +2090,18 @@ impl NativeControlOwner {
     /// Ask the daemon-wide child owner to clean up a Run rejected before durable
     /// publication. Completion remains a separate cleanup-owned reap receipt.
     pub(crate) fn cleanup_unpublished(&self) -> Result<(), String> {
+        self.cleanup_unpublished_locked(self.inner.lock_state())
+    }
+
+    pub(crate) fn try_cleanup_unpublished(&self) -> Option<Result<(), String>> {
+        self.inner
+            .try_state()
+            .map(|state| self.cleanup_unpublished_locked(state))
+    }
+
+    fn cleanup_unpublished_locked(&self, state: ControlStateGuard<'_>) -> Result<(), String> {
         let rejected = {
-            let mut state = self.inner.lock_state();
+            let mut state = state;
             if self.inner.owner_failure.get().is_some() {
                 return Err("Native owner unavailable before unpublished cleanup".to_owned());
             }
@@ -2363,6 +2373,15 @@ impl NativeControlOwner {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             reap = next;
         }
+    }
+
+    pub(crate) fn try_is_reaped(&self) -> Option<bool> {
+        let reap = match self.inner.reap.try_lock() {
+            Ok(reap) => reap,
+            Err(TryLockError::Poisoned(error)) => error.into_inner(),
+            Err(TryLockError::WouldBlock) => return None,
+        };
+        Some(matches!(*reap, ChildReapState::Reaped))
     }
 
     pub(crate) fn reap_result(&self) -> Result<(), String> {
