@@ -1223,6 +1223,9 @@ later mutations.
 Public native `Backpressured` and `ServiceChanged` expose durable capacity debt,
 merged with existing PTY/memory pressure even for quiet live Runs with their own accepted debt. A small funding
 change alone does not publish `Serving`; original debt must actually settle.
+Waiting for the shared output journal lock postpones the PTY read. The public
+service retains its previous pressure observation during the wait and still
+reports outstanding durable debt.
 Start without funds refuses before physical launch, with the capacity reason.
 Confirmed history retirement is visible through existing floors/truncation/Gap;
 nonfatal pressure is not inserted into the original fatal first-failure latch.
