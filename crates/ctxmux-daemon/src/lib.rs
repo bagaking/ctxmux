@@ -10662,6 +10662,8 @@ mod tests {
         assert_eq!(owner.first_failure, None);
         release.send(()).unwrap();
         persistence.barrier().unwrap();
+        // Keep the original Start unsettled while each public client samples it.
+        persistence.hold_start_outcome_observation_for_test();
         persistence.fail_next_insert_after_commit();
         assert!(server.client.start(long_running_spec()).await.is_err());
         assert!(persistence.is_failed());
@@ -10741,6 +10743,32 @@ mod tests {
         vec![first.id, second.id]
     }
 
+    async fn finish_storage_fault(
+        server: &InProcessServer,
+        persistence: &super::Persistence,
+        ids: &[RunId],
+    ) {
+        persistence.release_start_commit_probe_for_test();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            for &id in ids {
+                loop {
+                    let (_, observation) = server.client.observe_storage(id).await.unwrap();
+                    let owner = observation.persistence.unwrap();
+                    assert!(!owner.actor_stopped);
+                    if owner.first_failure.is_none() && owner.storage_failure.is_none() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
+        })
+        .await
+        .expect("the original storage owner settles after its commit can be observed");
+        for &id in ids {
+            server.manager.get(id).unwrap().stop().await.unwrap();
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn latched_storage_preserves_terminal_and_exposes_owner_metrics() {
         let temp = tempfile::tempdir().unwrap();
@@ -10750,9 +10778,7 @@ mod tests {
             recovered,
         )));
         let ids = exercise_storage_fault(&server, &persistence).await;
-        for id in ids {
-            server.manager.get(id).unwrap().stop().await.unwrap();
-        }
+        finish_storage_fault(&server, &persistence, &ids).await;
     }
 
     #[tokio::test]
@@ -10926,9 +10952,7 @@ mod tests {
                 })
                 .await
                 .unwrap();
-                for id in ids {
-                    server.manager.get(id).unwrap().stop().await.unwrap();
-                }
+                finish_storage_fault(&server, &persistence, &ids).await;
             });
     }
 
