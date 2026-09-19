@@ -1356,14 +1356,14 @@ impl StopOperationCell {
 struct StopOperationRecord {
     key: StopOperationKey,
     cell: Arc<StopOperationCell>,
-    _memory: crate::resources::BytePermit,
+    memory: crate::resources::BytePermit,
 }
 
-fn stop_receipt_charge(key: &StopOperationKey) -> usize {
+fn stop_receipt_charge(key: &StopOperationKey, diagnostic_bytes: usize) -> usize {
     key.as_str().len() * 2
         + std::mem::size_of::<StopOperationRecord>()
         + std::mem::size_of::<StopOperationCell>()
-        + crate::native_control::INPUT_RESULT_DIAGNOSTIC_RESERVE_BYTES
+        + diagnostic_bytes
 }
 
 /// Settled recoverable Stop truth carried only across a same-incarnation
@@ -1398,10 +1398,7 @@ impl HandoffStopOperation {
     /// Restored control ownership includes the complete retained diagnostic.
     /// The per-operation reserve is not a maximum error-message length.
     pub(crate) fn control_memory_bytes(&self) -> u64 {
-        stop_receipt_charge(&self.operation_key).saturating_add(
-            self.diagnostic_bytes()
-                .saturating_sub(crate::native_control::INPUT_RESULT_DIAGNOSTIC_RESERVE_BYTES),
-        ) as u64
+        stop_receipt_charge(&self.operation_key, self.diagnostic_bytes()) as u64
     }
 
     pub(crate) fn diagnostic_bytes(&self) -> usize {
@@ -1566,7 +1563,7 @@ struct RegistryState {
     live_ids: Arc<RwLock<BTreeSet<RunId>>>,
     metadata_capacity: u64,
     retained_metadata_bytes: u64,
-    control_budget: crate::resources::ByteBudget,
+    control_budget: crate::resources::ControlBudgets,
 }
 
 /// The two creation consumers share the exact forward/reverse owner invariant.
@@ -1608,7 +1605,7 @@ impl Default for RegistryState {
             live_ids: Arc::new(RwLock::new(BTreeSet::new())),
             metadata_capacity: ResourceLimits::DEFAULT.metadata_bytes,
             retained_metadata_bytes: 0,
-            control_budget: crate::resources::ByteBudget::new(
+            control_budget: crate::resources::ControlBudgets::new(
                 ResourceLimits::DEFAULT.control_state_bytes,
             ),
         }
@@ -1947,7 +1944,9 @@ impl RunRegistry {
                 record_capacity: resources.retained_runs.unwrap_or(usize::MAX),
                 live_capacity: resources.live_runs.unwrap_or(usize::MAX),
                 metadata_capacity: resources.metadata_bytes,
-                control_budget: crate::resources::ByteBudget::new(resources.control_state_bytes),
+                control_budget: crate::resources::ControlBudgets::new(
+                    resources.control_state_bytes,
+                ),
                 ..RegistryState::default()
             })),
             creation_stripes: std::array::from_fn(|_| Arc::new(AsyncMutex::new(()))),
@@ -1956,7 +1955,7 @@ impl RunRegistry {
             qualification_stats,
         }
     }
-    pub(crate) fn control_budget(&self) -> crate::resources::ByteBudget {
+    pub(crate) fn control_budget(&self) -> crate::resources::ControlBudgets {
         read_lock(&self.state).control_budget.clone()
     }
 
@@ -2099,14 +2098,18 @@ impl RunRegistry {
                 operation_key: key,
                 outcome,
             } = operation;
-            let memory = state.control_budget.reserve(charge).ok_or_else(|| {
-                invalid("handed-off Stop control state exceeds preserved policy".to_owned())
-            })?;
+            let memory = state
+                .control_budget
+                .lifecycle
+                .reserve(charge)
+                .ok_or_else(|| {
+                    invalid("handed-off Stop control state exceeds preserved policy".to_owned())
+                })?;
             let cell = Arc::new(StopOperationCell::from_settled(outcome.into_result()));
             let record = StopOperationRecord {
                 key: key.clone(),
                 cell,
-                _memory: memory,
+                memory,
             };
             if let Some(resident) = state.runs.get_mut(&id) {
                 resident.stop_operation = Some(record);
@@ -2566,11 +2569,15 @@ impl RunRegistry {
 
         let memory = state
             .control_budget
-            .reserve(stop_receipt_charge(&key))
+            .lifecycle
+            .reserve(stop_receipt_charge(
+                &key,
+                crate::native_control::INPUT_RESULT_DIAGNOSTIC_RESERVE_BYTES,
+            ))
             .ok_or_else(|| {
                 control_not_applied(ProtocolError::new(
                     ErrorCode::ControlBackpressure,
-                    "daemon control_state_bytes cannot fund a Stop receipt before its side effect",
+                    "daemon lifecycle control_state_bytes cannot fund a Stop receipt before its side effect",
                 ))
             })?;
         let entry = state
@@ -2584,7 +2591,7 @@ impl RunRegistry {
         entry.stop_operation = Some(StopOperationRecord {
             key: key.clone(),
             cell: Arc::clone(&cell),
-            _memory: memory,
+            memory,
         });
         let run = Arc::clone(&entry.run);
         let previous = state.stop_runs.insert(key.clone(), id);
@@ -2627,7 +2634,7 @@ impl RunRegistry {
             .expect("in-flight Stop operation pins its retained Run");
         let record = entry
             .stop_operation
-            .as_ref()
+            .as_mut()
             .expect("in-flight Stop operation keeps its per-Run record");
         assert_eq!(record.key, key, "Stop settlement retains its exact key");
         assert!(
@@ -2638,6 +2645,16 @@ impl RunRegistry {
             entry.stop_operation = None;
             let mapped = state.stop_runs.remove(&key);
             debug_assert_eq!(mapped, Some(id));
+        } else {
+            // No later retry mutates this settled result. Return unused
+            // diagnostic credit while the Registry still pins the sole record.
+            let diagnostic_bytes = result
+                .as_ref()
+                .err()
+                .map_or(0, |failure| failure.error.message.len());
+            record
+                .memory
+                .settle_stop(stop_receipt_charge(&key, diagnostic_bytes));
         }
         cell.settle(result);
     }

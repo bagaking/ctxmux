@@ -84,6 +84,7 @@ resource_policy! {
     pub database_bytes: Option<u64>,
     pub wal_checkpoint_bytes: u64,
     pub handoff_bytes: u64,
+    /// Independent byte ceiling for each of the input and lifecycle pools.
     pub control_state_bytes: u64,
     pub diagnostic_queue_bytes: u64,
     pub diagnostic_record_bytes: usize,
@@ -363,6 +364,23 @@ impl ResourceLimits {
 /// Shared byte reservations follow actual queue/receipt ownership, including
 /// terminal history. A new operation must fund its payload and bounded failure
 /// receipt before its first side effect; a pressure refusal never changes it.
+/// Input pressure must leave Resize and Stop available, including their
+/// attachment admission nodes. Only two counters are allocated up front.
+#[derive(Clone, Debug)]
+pub(crate) struct ControlBudgets {
+    pub(crate) input: ByteBudget,
+    pub(crate) lifecycle: ByteBudget,
+}
+
+impl ControlBudgets {
+    pub(crate) fn new(limit: u64) -> Self {
+        Self {
+            input: ByteBudget::new(limit),
+            lifecycle: ByteBudget::new(limit),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct ByteBudget(std::sync::Arc<ByteBudgetInner>);
 #[derive(Debug)]
@@ -402,18 +420,59 @@ impl ByteBudget {
         })
     }
 }
+impl BytePermit {
+    pub(crate) fn shrink_to(&mut self, retained: usize) {
+        let refund = self.bytes.saturating_sub(retained as u64);
+        if refund > 0 {
+            self.bytes -= refund;
+            self.budget
+                .0
+                .used
+                .fetch_sub(refund, std::sync::atomic::Ordering::AcqRel);
+        }
+    }
+
+    /// A Stop result already exists when its diagnostic length is known. A
+    /// longer-than-reserved error cannot be rejected or truncated after the
+    /// effect. Count the entire result, including any overage. Further
+    /// admission and handoff still enforce the original limit.
+    pub(crate) fn settle_stop(&mut self, retained: usize) {
+        let extra = (retained as u64).saturating_sub(self.bytes);
+        if extra == 0 {
+            self.shrink_to(retained);
+        } else {
+            self.budget
+                .0
+                .used
+                .fetch_add(extra, std::sync::atomic::Ordering::AcqRel);
+            self.bytes += extra;
+        }
+    }
+}
+
 impl Drop for BytePermit {
     fn drop(&mut self) {
-        self.budget
-            .0
-            .used
-            .fetch_sub(self.bytes, std::sync::atomic::Ordering::AcqRel);
+        self.shrink_to(0);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{ResourceConfig, ResourceLimits};
+
+    #[test]
+    fn a_settled_diagnostic_charges_its_full_length_without_raising_admission() {
+        let budgets = super::ControlBudgets::new(64);
+        let mut record = budgets.lifecycle.reserve(64).unwrap();
+        record.settle_stop(65);
+        assert_eq!(budgets.lifecycle.used(), 65);
+        assert!(budgets.lifecycle.reserve(1).is_none());
+        assert!(budgets.input.reserve(64).is_some());
+        drop(record);
+        assert_eq!(budgets.lifecycle.used(), 0);
+        assert!(budgets.lifecycle.reserve(65).is_none());
+        assert!(budgets.lifecycle.reserve(64).is_some());
+    }
 
     fn parse(json: &str) -> Result<ResourceLimits, String> {
         ResourceConfig::from_json(json)?.resolve()

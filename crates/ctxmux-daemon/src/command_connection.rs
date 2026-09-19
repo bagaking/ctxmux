@@ -28,6 +28,13 @@ pub(super) struct PendingAdmission {
 }
 pub(super) type PendingAdmissions = VecDeque<PendingAdmission>;
 
+#[derive(Clone, Copy)]
+pub(super) enum AdmissionKind {
+    Input,
+    ResizeOrSignal,
+    Stop,
+}
+
 pub(super) fn pending_result<F>(
     command_id: AttachmentCommandId,
     permit: Option<UpgradeRequestPermit>,
@@ -54,7 +61,7 @@ pub(super) fn push_admission<F>(
     run: &Run,
     admissions: &mut PendingAdmissions,
     command_id: AttachmentCommandId,
-    is_stop: bool,
+    kind: AdmissionKind,
     future: F,
 ) -> Result<(), ctxmux_protocol::ControlFailure>
 where
@@ -66,19 +73,22 @@ where
         + std::mem::size_of::<crate::resources::BytePermit>()
         + std::mem::size_of::<PendingAdmission>()
         + std::mem::size_of::<PendingResult>();
-    let memory = run
-        .native_control()
-        .map_err(control_not_applied)?
-        .reserve_control_memory(bytes)
-        .ok_or_else(|| {
-            control_not_applied(ProtocolError::new(
-                ErrorCode::ControlBackpressure,
-                "daemon command admission-memory budget is full",
-            ))
-        })?;
+    let control = run.native_control().map_err(control_not_applied)?;
+    let memory = match kind {
+        AdmissionKind::Input => control.reserve_input_memory(bytes),
+        AdmissionKind::ResizeOrSignal | AdmissionKind::Stop => {
+            control.reserve_lifecycle_memory(bytes)
+        }
+    }
+    .ok_or_else(|| {
+        control_not_applied(ProtocolError::new(
+            ErrorCode::ControlBackpressure,
+            "daemon command admission-memory budget is full",
+        ))
+    })?;
     admissions.push_back(PendingAdmission {
         command_id,
-        is_stop,
+        is_stop: matches!(kind, AdmissionKind::Stop),
         future: async move {
             let admission = future.await;
             AdmissionFinished {
@@ -109,17 +119,23 @@ pub(super) fn queue_input_admission(
             "daemon command waiting-payload budget is full",
         ))
     })?;
-    push_admission(run, admissions, command_id, false, async move {
-        match control.begin_input_async_funded(data, memory).await {
-            Ok(pending) => pending_result(command_id, Some(permit), pending.resolve(), false),
-            Err(failure) => pending_result(
-                command_id,
-                Some(permit),
-                futures_util::future::ready(Err(failure)),
-                false,
-            ),
-        }
-    })
+    push_admission(
+        run,
+        admissions,
+        command_id,
+        AdmissionKind::Input,
+        async move {
+            match control.begin_input_async_funded(data, memory).await {
+                Ok(pending) => pending_result(command_id, Some(permit), pending.resolve(), false),
+                Err(failure) => pending_result(
+                    command_id,
+                    Some(permit),
+                    futures_util::future::ready(Err(failure)),
+                    false,
+                ),
+            }
+        },
+    )
 }
 
 pub(super) fn observe_command_id(

@@ -1,7 +1,7 @@
 //! Replay join and correlated control delivery for one attachment connection.
 use super::command_connection::{
-    PendingAdmissions, PendingResults, observe_command_id, pending_result, push_admission,
-    queue_input_admission, send_command_result,
+    AdmissionKind, AdmissionKind::ResizeOrSignal, PendingAdmissions, PendingResults,
+    observe_command_id, pending_result, push_admission, queue_input_admission, send_command_result,
 };
 
 use std::sync::Arc;
@@ -611,7 +611,7 @@ impl ControlState {
                 ),
             }
         };
-        match push_admission(run, admissions, command_id, true, future) {
+        match push_admission(run, admissions, command_id, AdmissionKind::Stop, future) {
             Ok(()) => {
                 self.pending_stops += 1;
             }
@@ -766,7 +766,7 @@ async fn handle_frame(
         }
         ControlCommand::Resize(size) => {
             let operation_run = Arc::clone(run);
-            push_admission(run, admissions, command_id, false, async move {
+            push_admission(run, admissions, command_id, ResizeOrSignal, async move {
                 let result = operation_run.resize_async(size).await;
                 pending_result(
                     command_id,
@@ -778,7 +778,7 @@ async fn handle_frame(
         }
         ControlCommand::Signal(signal) => {
             let operation_run = Arc::clone(run);
-            push_admission(run, admissions, command_id, false, async move {
+            push_admission(run, admissions, command_id, ResizeOrSignal, async move {
                 match operation_run.begin_signal(signal).await {
                     Ok(pending) => {
                         pending_result(command_id, Some(permit), pending.resolve(), false)
@@ -989,7 +989,7 @@ mod tests {
             });
         });
         held_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        let budget = server.manager.native_input_drains.control_budget();
+        let budget = server.manager.native_input_drains.control_budget().input;
         let baseline = budget.used();
         let mut wire = raw_view(&socket, first.id, deadline).await;
         // First send every original frame, then detach before any can acquire
@@ -1204,11 +1204,15 @@ mod tests {
             });
         });
         held_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        let budget = server.manager.native_input_drains.control_budget();
+        let budget = server
+            .manager
+            .native_input_drains
+            .control_budget()
+            .lifecycle;
         let baseline = budget.used();
         // Regression population crosses the removed 64-alias characterization;
         // it is not a product capacity requirement. All original nodes fund
-        // against the unchanged shared memory policy before admission.
+        // against the lifecycle budget before admission.
         let aliases = 65;
         for index in 1..=aliases {
             let before = budget.used();
@@ -1461,7 +1465,7 @@ mod tests {
             .await
             .unwrap();
         let run = server.manager.get(info.id).unwrap();
-        let budget = server.manager.native_input_drains.control_budget();
+        let budget = server.manager.native_input_drains.control_budget().input;
         let baseline = budget.used();
         for close_peer in [false, true] {
             let super::super::UpgradeRequestAdmission::Execute(permit) =

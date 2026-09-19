@@ -9772,8 +9772,8 @@ mod tests {
         // worker slots. With the funding budget occupied, an eight-byte command
         // must refuse before PTY mutation. The original command is accepted
         // below after the reservation pressure is removed at its causal owner.
-        let shared_control_budget = crate::resources::ByteBudget::new(4096);
-        let budget_hold = shared_control_budget.reserve(4096).unwrap();
+        let shared_control_budget = crate::resources::ControlBudgets::new(4096);
+        let budget_hold = shared_control_budget.input.reserve(4096).unwrap();
         let input_drains = crate::native_control::InputDrainGate::with_stats_resources_and_budget(
             crate::qualification_stats::QualificationStats::default(),
             crate::ResourceLimits::DEFAULT,
@@ -13409,7 +13409,7 @@ mod tests {
 
     async fn expect_unadmitted_socket_eof_refund(server: &InProcessServer, id: RunId) {
         use futures_util::{SinkExt as _, StreamExt as _};
-        let budget = server.manager.native_input_drains.control_budget();
+        let budget = server.manager.native_input_drains.control_budget().input;
         let before = budget.used();
         let socket = tokio::net::UnixStream::connect(server.directory.path().join("ctxmux.sock"))
             .await

@@ -107,7 +107,7 @@ pub(crate) struct InputDrainGate {
 }
 
 struct InputDrainGateInner {
-    control_budget: crate::resources::ByteBudget,
+    control_budget: crate::resources::ControlBudgets,
     resources: crate::ResourceLimits,
     #[cfg(test)]
     state: Mutex<InputDrainGateState>,
@@ -160,14 +160,14 @@ impl InputDrainGate {
         Self::with_stats_resources_and_budget(
             stats,
             resources,
-            crate::resources::ByteBudget::new(resources.control_state_bytes),
+            crate::resources::ControlBudgets::new(resources.control_state_bytes),
         )
     }
 
     pub(crate) fn with_stats_resources_and_budget(
         stats: QualificationStats,
         resources: crate::ResourceLimits,
-        budget: crate::resources::ByteBudget,
+        budget: crate::resources::ControlBudgets,
     ) -> Self {
         #[cfg(not(test))]
         drop(stats);
@@ -189,7 +189,7 @@ impl InputDrainGate {
         }
     }
 
-    pub(crate) fn control_budget(&self) -> crate::resources::ByteBudget {
+    pub(crate) fn control_budget(&self) -> crate::resources::ControlBudgets {
         self.inner.control_budget.clone()
     }
 
@@ -215,7 +215,7 @@ impl InputDrainGate {
         debug_assert!(burst_max_bytes > 0);
         Self {
             inner: Arc::new(InputDrainGateInner {
-                control_budget: crate::resources::ByteBudget::new(
+                control_budget: crate::resources::ControlBudgets::new(
                     crate::ResourceLimits::DEFAULT.control_state_bytes,
                 ),
                 resources: crate::ResourceLimits::DEFAULT,
@@ -619,10 +619,7 @@ impl TerminalReplyTurn<'_> {
             self.lose_coverage(query_end_byte);
             return;
         }
-        let Some(memory) = self
-            .owner
-            .reserve_control_memory(TERMINAL_REPLY_ENTRY_BYTES)
-        else {
+        let Some(memory) = self.owner.reserve_input_memory(TERMINAL_REPLY_ENTRY_BYTES) else {
             self.lose_coverage(query_end_byte);
             return;
         };
@@ -1763,14 +1760,14 @@ impl NativeControlOwner {
             .expect("re-adopted native Input state is validated before construction");
         let diagnostic_memory_bytes = input_state.additional_diagnostic_memory_bytes();
         let adopted_diagnostic_memory = (diagnostic_memory_bytes > 0).then(|| {
-            input_drains.inner.control_budget.reserve(diagnostic_memory_bytes)
+            input_drains.inner.control_budget.input.reserve(diagnostic_memory_bytes)
                 .expect("handed-off aggregate diagnostics were admitted by the preserved control policy")
         });
         let terminal_reply_covers_after = input_state.terminal_replies.covers_after_output_byte;
         let terminal_reply_through = input_state.terminal_replies.through_output_byte;
         let terminal_reply_receipts = input_state
             .terminal_replies
-            .restore(&input_drains.inner.control_budget);
+            .restore(&input_drains.inner.control_budget.input);
         let retained_input_request_bytes = input_state
             .operations
             .iter()
@@ -1794,7 +1791,7 @@ impl NativeControlOwner {
                         key.clone(),
                         InputOperationEntry::Completed {
                             request: InputOperationRequest {
-                                memory: Some(Arc::new(input_drains.inner.control_budget.reserve(input_receipt_charge(&key, &data)).expect("handed-off control state was admitted by the same policy"))),
+                                memory: Some(Arc::new(input_drains.inner.control_budget.input.reserve(input_receipt_charge(&key, &data)).expect("handed-off control state was admitted by the same policy"))),
                                 expected_byte,
                                 cursor_policy,
                                 data: Arc::from(data),
@@ -1815,7 +1812,7 @@ impl NativeControlOwner {
                         key.clone(),
                         InputOperationEntry::Unknown {
                             request: InputOperationRequest {
-                                memory: Some(Arc::new(input_drains.inner.control_budget.reserve(input_receipt_charge(&key, &data)).expect("handed-off control state was admitted by the same policy"))),
+                                memory: Some(Arc::new(input_drains.inner.control_budget.input.reserve(input_receipt_charge(&key, &data)).expect("handed-off control state was admitted by the same policy"))),
                                 expected_byte,
                                 cursor_policy,
                                 data: Arc::from(data),
@@ -1911,34 +1908,45 @@ impl NativeControlOwner {
         if let Some(state) = self.inner.try_state() {
             return self.begin_input_locked(data, state, None);
         }
-        let memory = self
-            .inner
-            .input_drains
-            .inner
-            .control_budget
-            .reserve(data.len() + std::mem::size_of::<InputCommand>())
-            .ok_or_else(|| {
-                not_applied(ProtocolError::new(
-                    ErrorCode::ControlBackpressure,
-                    "daemon input waiting-payload byte budget is full",
-                ))
-            })?;
+        let memory = self.reserve_input_payload(data.len()).ok_or_else(|| {
+            not_applied(ProtocolError::new(
+                ErrorCode::ControlBackpressure,
+                "daemon input waiting-payload byte budget is full",
+            ))
+        })?;
         let state = self.inner.wait_admission_state(false).await?;
         self.begin_input_locked(data, state, Some(memory))
     }
 
-    pub(crate) fn reserve_control_memory(
+    pub(crate) fn reserve_lifecycle_memory(
         &self,
         bytes: usize,
     ) -> Option<crate::resources::BytePermit> {
-        self.inner.input_drains.inner.control_budget.reserve(bytes)
+        self.inner
+            .input_drains
+            .inner
+            .control_budget
+            .lifecycle
+            .reserve(bytes)
+    }
+
+    pub(crate) fn reserve_input_memory(
+        &self,
+        bytes: usize,
+    ) -> Option<crate::resources::BytePermit> {
+        self.inner
+            .input_drains
+            .inner
+            .control_budget
+            .input
+            .reserve(bytes)
     }
 
     pub(crate) fn reserve_input_payload(
         &self,
         bytes: usize,
     ) -> Option<crate::resources::BytePermit> {
-        self.reserve_control_memory(bytes.checked_add(std::mem::size_of::<InputCommand>())?)
+        self.reserve_input_memory(bytes.checked_add(std::mem::size_of::<InputCommand>())?)
     }
 
     pub(crate) async fn begin_input_async_funded(
@@ -2060,6 +2068,7 @@ impl NativeControlOwner {
                     .input_drains
                     .inner
                     .control_budget
+                    .input
                     .reserve(data.len() + std::mem::size_of::<InputCommand>())
             })
             .ok_or_else(|| {
@@ -2173,6 +2182,7 @@ impl NativeControlOwner {
             return self.begin_recoverable_input_locked(key, request, state);
         }
         request.memory = Some(Arc::new(self.inner.input_drains.inner.control_budget
+            .input
             .reserve(input_receipt_charge(&key, &request.data))
             .ok_or_else(|| unknown(ProtocolError::new(
                 ErrorCode::ControlBackpressure,
@@ -2247,6 +2257,7 @@ impl NativeControlOwner {
                         .input_drains
                         .inner
                         .control_budget
+                        .input
                         .reserve(input_receipt_charge(&key, &request.data))
                         .ok_or_else(|| {
                             not_applied(ProtocolError::new(
@@ -3782,7 +3793,7 @@ mod tests {
             crate::qualification_stats::QualificationStats::default(),
             resources,
         );
-        let budget = gate.control_budget();
+        let budget = gate.control_budget().input;
         let runtime = NativeRunOwner::default();
         assert_eq!(HandoffInputState::empty().control_memory_bytes(), 0);
         assert!(input.control_memory_bytes() * 2 <= resources.control_state_bytes);
@@ -3839,7 +3850,7 @@ mod tests {
             crate::qualification_stats::QualificationStats::default(),
             resources,
         );
-        let budget = gate.control_budget();
+        let budget = gate.control_budget().input;
         let runtime = NativeRunOwner::default();
         let owner = NativeControlOwner::closed_with_input_state(
             RunId::new(),
@@ -3966,7 +3977,7 @@ mod tests {
             crate::qualification_stats::QualificationStats::default(),
             resources,
         );
-        let budget = gate.control_budget();
+        let budget = gate.control_budget().input;
         let runtime = NativeRunOwner::default();
         let owner = NativeControlOwner::closed_with_input_state(
             RunId::new(),
