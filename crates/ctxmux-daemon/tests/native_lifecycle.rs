@@ -5250,12 +5250,46 @@ async fn socket_publication_exec_uses_current_listener_and_restores_missing_pare
 #[ignore = "source-bound gate supplies the actually rebuilt original v9 Native binary"]
 async fn socket_publication_original_v9_refuses_selected_format_before_extract_with_two_live_runs()
 {
-    let _permit = daemon_spawn_permit().await;
     let baseline =
         std::env::var_os("CTXMUX_PUBLICATION_V9_NATIVE").expect("gate supplies original v9 Native");
+    let selected = ctxmux_test_support::fixture_executable();
+    let token = ctxmux_daemon::handoff_version_token();
+    let schema = token.strip_prefix("handoff ").unwrap();
+    qualify_incompatible_target(
+        Path::new(&baseline),
+        selected,
+        "ctxmux.daemon-handoff.v9",
+        schema,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "source-bound gate supplies the actual previous persistent format binary"]
+async fn each_format_refuses_the_other_live_image_before_extract() {
+    let baseline = std::env::var_os("CTXMUX_PRIOR_STATE_FORMAT_DAEMON")
+        .expect("gate supplies the previous state-format daemon");
+    let baseline = Path::new(&baseline);
+    let selected = std::env::var_os("CTXMUX_SELECTED_STATE_FORMAT_DAEMON")
+        .expect("gate supplies the selected state-format daemon");
+    let selected = Path::new(&selected);
+    let token = ctxmux_daemon::handoff_version_token();
+    let schema = token.strip_prefix("handoff ").unwrap();
+    let previous = "ctxmux.daemon-handoff.v18";
+    qualify_incompatible_target(baseline, selected, previous, schema).await;
+    qualify_incompatible_target(selected, baseline, schema, previous).await;
+}
+
+async fn qualify_incompatible_target(
+    source: &Path,
+    target: &Path,
+    written_schema: &str,
+    accepted_schema: &str,
+) {
+    let _permit = daemon_spawn_permit().await;
     let directory = Arc::new(tempfile::tempdir().unwrap());
     let route = directory.path().join("native-route");
-    copy_fixture_image(baseline, &route);
+    copy_fixture_image(source, &route);
     let socket = directory.path().join("ctxmux.sock");
     let mut child = Command::new(&route)
         .arg("--socket")
@@ -5289,18 +5323,18 @@ async fn socket_publication_original_v9_refuses_selected_format_before_extract_w
         runs.push(run);
     }
     let replacement = directory.path().join("next-image");
-    copy_fixture_image(ctxmux_test_support::fixture_executable(), &replacement);
+    copy_fixture_image(target, &replacement);
     std::fs::rename(replacement, &route).unwrap();
     daemon.sighup();
     let refusal = daemon
         .wait_stderr_line(
             "exec target rejected before any live Run was risked",
             5,
-            "real original v9 must refuse actual candidate before extraction",
+            "the original daemon must refuse the incompatible image before extraction",
         )
         .await;
-    assert!(refusal.contains("writes ctxmux.daemon-handoff.v9"));
-    assert!(refusal.contains("accepts handoff schema ctxmux.daemon-handoff.v18"));
+    assert!(refusal.contains(&format!("writes {written_schema}")));
+    assert!(refusal.contains(&format!("accepts handoff schema {accepted_schema}")));
     assert_eq!(daemon.child.id(), original_pid);
     assert!(daemon.child.try_wait().unwrap().is_none());
     assert_eq!(
