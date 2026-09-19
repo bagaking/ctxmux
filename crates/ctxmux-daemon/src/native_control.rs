@@ -3743,6 +3743,9 @@ fn mutex_lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 #[cfg(test)]
+mod pressure_tests;
+
+#[cfg(test)]
 mod tests {
     use std::{
         collections::VecDeque,
