@@ -660,6 +660,16 @@ impl Daemon {
     }
 
     async fn start_with_policy(socket: PathBuf, state_dir: &Path, policy: Value) -> Self {
+        Self::start_with_policy_and_patience(socket, state_dir, policy, Duration::from_secs(10))
+            .await
+    }
+
+    async fn start_with_policy_and_patience(
+        socket: PathBuf,
+        state_dir: &Path,
+        policy: Value,
+        patience: Duration,
+    ) -> Self {
         let _permit = daemon_spawn_permit().await;
         let child = Command::new(env!("CARGO_BIN_EXE_ctxmuxd"))
             .arg("--socket")
@@ -674,7 +684,7 @@ impl Daemon {
             .spawn()
             .expect("spawn persistent ctxmuxd");
         let mut daemon = Self { child, socket };
-        daemon.wait_ready().await;
+        daemon.wait_ready_for(patience).await;
         daemon
     }
 
@@ -682,8 +692,8 @@ impl Daemon {
         Client::new(self.socket.clone())
     }
 
-    async fn wait_ready(&mut self) {
-        let deadline = Instant::now() + scaled(Duration::from_secs(10));
+    async fn wait_ready_for(&mut self, patience: Duration) {
+        let deadline = Instant::now() + scaled(patience);
         loop {
             if self.client().ping().await.is_ok() {
                 return;
@@ -872,6 +882,163 @@ async fn persistent_remove_withdraws_key_and_preserves_original_neighbor() {
     let (_view, saved) = observer.attach(neighbor.id, 0).await.unwrap();
     assert_eq!(replay_bytes(&saved.replay.chunks), b"readycontinued");
     assert!(observer.status(replacement.id).await.is_ok());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn durable_history_above_the_previous_cap_is_read_on_demand() {
+    let temp = TempDir::new().unwrap();
+    let state_dir = temp.path().join("state");
+    let socket = temp.path().join("ctxmux.sock");
+    let mut original = Daemon::start(socket.clone(), &state_dir).await;
+    let client = original.client();
+    let runtime = client.runtime_info().await.unwrap();
+    let mut spec = shell_spec("printf 'retained-output'");
+    spec.env
+        .insert("STORED_CONTEXT".to_owned(), "context".repeat(224));
+    let key = CreateOperationKey::new("recorded-original").unwrap();
+    let primary = client
+        .start_with_operation_key(spec.clone(), key.clone())
+        .await
+        .unwrap();
+    wait_terminal(&client, primary.id).await;
+    original.kill_and_wait();
+
+    // Seed the current schema from a real committed Run. The cold records carry
+    // immutable launch metadata and no replay. The original PTY row owns bytes.
+    let mut reader = rusqlite::Connection::open(state_dir.join("state.sqlite3")).unwrap();
+    let transaction = reader.transaction().unwrap();
+    transaction
+        .execute(
+            "WITH RECURSIVE archived(n) AS (
+             VALUES(1) UNION ALL SELECT n + 1 FROM archived WHERE n < 50000
+         )
+         INSERT INTO runs(id, creation_key, spec_json, lineage_json, state_kind, state_json,
+             source_epoch, pid, durable_first_available_byte,
+             replay_truncated, metadata_bytes, created_at_ms, updated_at_ms, terminal_at_ms)
+         SELECT printf('00000000-0000-4000-8000-%012x', n), printf('archived-key-%08d', n),
+             spec_json, lineage_json, state_kind, state_json, source_epoch, NULL, 0, 0,
+             metadata_bytes - length(creation_key) + length(printf('archived-key-%08d', n)),
+             created_at_ms, updated_at_ms, terminal_at_ms
+         FROM archived, runs WHERE id = ?1",
+            [primary.id.to_string()],
+        )
+        .unwrap();
+    transaction
+        .execute(
+            "INSERT INTO replay_owners(id, retained_run_id)
+             SELECT id, id FROM runs WHERE id != ?1",
+            [primary.id.to_string()],
+        )
+        .unwrap();
+    transaction.commit().unwrap();
+    let (rows, bytes): (i64, i64) = reader
+        .query_row(
+            "SELECT count(*), sum(metadata_bytes) FROM runs",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(rows, 50_001);
+    assert!(
+        bytes > 64 * 1024 * 1024,
+        "fixture must cross the previous default"
+    );
+    drop(reader);
+
+    let started_at = Instant::now();
+    let mut daemon = Daemon::start_with_policy_and_patience(
+        socket.clone(),
+        &state_dir,
+        json!({}),
+        Duration::from_secs(45),
+    )
+    .await;
+    let started_in = started_at.elapsed();
+    let client = daemon.client();
+    let first_page_at = Instant::now();
+    let first_page = client.list_page(None, Some(2)).await.unwrap();
+    let first_page_in = first_page_at.elapsed();
+    let first_id: RunId = "00000000-0000-4000-8000-000000000001".parse().unwrap();
+    let last_id: RunId = "00000000-0000-4000-8000-00000000c350".parse().unwrap();
+    assert_eq!(first_page.runs.len(), 2);
+    assert_eq!(first_page.runs[0].id, first_id);
+    assert_eq!(first_page.next_cursor, Some(first_page.runs[1].id));
+    assert_eq!(first_page.runs[0].retained_output_bytes, 0);
+    let last = client.status(last_id).await.unwrap();
+    assert_eq!(last.spec.as_ref(), Some(&spec));
+    assert_eq!(last.latest_output_bytes, 0);
+    let original_info = client.status(primary.id).await.unwrap();
+    assert_eq!(original_info.first_available_byte, 0);
+    assert_eq!(original_info.durable_output_bytes, Some(15));
+    let same = client
+        .start_with_operation_key(spec.clone(), key)
+        .await
+        .unwrap();
+    assert_eq!(same.id, primary.id);
+    assert_eq!(same.spec.as_ref(), Some(&spec));
+    let mut different = spec.clone();
+    different.env.insert("EXTRA".to_owned(), "value".to_owned());
+    let last_key = CreateOperationKey::new("archived-key-00050000").unwrap();
+    assert_archive_error(
+        client
+            .start_with_operation_key(different, last_key)
+            .await
+            .unwrap_err(),
+        ErrorCode::CreationConflict,
+    );
+    let (attachment, saved) = client.attach(primary.id, 0).await.unwrap();
+    assert_eq!(replay_bytes(&saved.replay.chunks), b"retained-output");
+    drop(attachment);
+
+    let fork = client.fork(primary.id, ForkPlan::LevelA).await.unwrap();
+    let fork = wait_terminal(&client, fork.id).await;
+    assert_eq!(fork.spec, Some(spec));
+    assert_eq!(
+        fork.lineage.as_ref().map(|lineage| lineage.parent),
+        Some(primary.id)
+    );
+    let added = client.start(shell_spec("printf 'fresh'")).await.unwrap();
+    assert_eq!(
+        wait_terminal(&client, added.id).await.durable_output_bytes,
+        Some(5)
+    );
+    client.remove(last_id).await.unwrap();
+    assert_archive_error(
+        client.status(last_id).await.unwrap_err(),
+        ErrorCode::RunNotFound,
+    );
+    daemon.kill_and_wait();
+
+    let restarted = Daemon::start_with_policy_and_patience(
+        socket,
+        &state_dir,
+        json!({}),
+        Duration::from_secs(45),
+    )
+    .await;
+    let client = restarted.client();
+    assert_eq!(
+        client.runtime_info().await.unwrap().runtime_id,
+        runtime.runtime_id
+    );
+    let enumerated = client.list().await.unwrap();
+    assert_eq!(enumerated.len() as i64, rows + 1);
+    assert!(enumerated.iter().any(|run| run.id == primary.id));
+    assert!(enumerated.iter().all(|run| run.retained_output_bytes == 0));
+    assert_archive_error(
+        client.status(last_id).await.unwrap_err(),
+        ErrorCode::RunNotFound,
+    );
+    eprintln!(
+        "archive rows={rows}, metadata bytes={bytes}, cold readiness={started_in:?}, first page={first_page_in:?}"
+    );
+}
+
+fn assert_archive_error(error: ClientError, expected: ErrorCode) {
+    assert!(
+        matches!(&error, ClientError::Protocol { code, .. } if *code == expected),
+        "{error:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

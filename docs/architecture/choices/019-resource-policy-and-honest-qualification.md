@@ -32,10 +32,19 @@ See the [behavioral refactor review](../../reviews/runtime-policy-refactor.md).
 Run count is not a durable-format invariant. Production defaults have no fixed
 128, 4096, or 4000 Run ceiling. Live admission funds actual native ownership and
 host descriptors, independently of retained terminal history. The kernel can
-still refuse a PTY. Retained records fund resident metadata; an operator may
-also set `live_runs` or `retained_runs`. A terminal candidate cannot fund a live
-slot until its physical owners have closed. Existing exact-key replacement,
-commit-unknown fences, and fully quiescent candidate rules remain authoritative.
+still refuse a PTY. An operator may set `live_runs` or `retained_runs`. A
+persistent Run keeps its identity and creation key until explicit removal. The
+memory-only Registry uses exact quiescent replacement under its resident
+budget. Commit-unknown fences and physical owner admission remain authoritative.
+
+At startup SQLite verifies the schema, Run metadata and replay coordinates.
+The persistent Registry restores live descriptors, handoff Input and Stop
+receipt owners, and unresolved published output. Other Runs remain in SQLite.
+List reads ordered summary pages by the Run ID index, while Status,
+creation-key observation and retry, Fork, and Remove resolve an exact record.
+Attachment loads the selected raw ranges and an available identity-bound
+terminal checkpoint. Historical payload does not occupy the aggregate hot
+cache on startup.
 
 `ctxmuxd --resource-limits '<JSON>'` overrides `CTXMUX_RESOURCE_LIMITS`; omitted
 fields use the table below. Unknown fields, zero budgets, representation overflow,
@@ -61,8 +70,8 @@ null remain distinct without reparsing the original JSON.
 | Field                               | Default                            | Owner and consequence                                                                                                          |
 | ----------------------------------- | ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
 | `live_runs`                         | null                               | Optional operator live-owner quota; host FD/PTY funding still applies                                                          |
-| `retained_runs`                     | null                               | Optional retained/projected record quota; exact quiescent replacement at pressure                                              |
-| `metadata_bytes`                    | 64 MiB                             | Registry serialized metadata, actual String/Vec capacities, conservatively funded BTreeMap nodes and fixed owner/index costs   |
+| `retained_runs`                     | null                               | Optional retained-record quota; persistent Start refuses a new row at the explicit limit, memory-only may replace a quiescent row                                              |
+| `metadata_bytes`                    | 64 MiB                             | Memory-only Registry metadata budget; persistent specifications and key retirement follow SQLite and real storage funding   |
 | `hot_output_bytes`                  | 1 GiB                              | Aggregate hot replay payload; reclaim offered history and backpressure only unoffered persistent bytes                         |
 | `run_output_bytes`                  | follows hot aggregate              | Optional independent per-Run hot replay quota; omitted quota follows `hot_output_bytes`                                        |
 | `live_event_bytes`                  | 64 MiB                             | Shared broadcast backing and one leased payload across receivers; attach refusal, Gap or observation discontinuity at pressure |

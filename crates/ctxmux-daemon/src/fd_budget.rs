@@ -1,8 +1,8 @@
 //! Host descriptor admission, independent of historical qualification tiers.
 //! Every native live owner keeps three descriptors. Startup reserves fixed
 //! process/attachment/creation headroom, raises toward explicit live policy
-//! or the metadata budget's minimum-owner population, and admits what the OS
-//! actually funds. A generous existing soft limit is never clamped to a tier.
+//! or the OS hard limit, and admits what the OS actually funds. A generous
+//! existing soft limit is never clamped to a tier.
 
 use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
 
@@ -121,26 +121,28 @@ pub(crate) fn apply_fd_budget(resources: crate::ResourceLimits) -> FdBudgetOutco
     let limits = getrlimit(Resource::Nofile);
     let original_soft = limits.current;
     let hard = limits.maximum;
-    let provisioned_runs = resources.live_runs.unwrap_or_else(|| {
-        usize::try_from(resources.metadata_bytes / crate::resident_run_owner_bytes())
-            .unwrap_or(usize::MAX)
-            .max(1)
-    });
     let reserved = FD_BASELINE
         .saturating_add(FD_ATTACHMENT_HEADROOM)
         .saturating_add(resources.creation_workers.saturating_mul(FDS_PER_RUN));
-    let budget = (provisioned_runs as u64)
-        .saturating_mul(FDS_PER_RUN as u64)
-        .saturating_add(reserved as u64);
+    let explicit_fds = resources.live_runs.map(|runs| {
+        (runs as u64)
+            .saturating_mul(FDS_PER_RUN as u64)
+            .saturating_add(reserved as u64)
+    });
 
-    // Desired soft: the budget, but never above the hard ceiling. Requesting a
-    // soft limit above the hard limit only fails; `None` hard is unlimited, so
-    // the budget stands. The hard limit is left untouched — the daemon never
-    // raises the maximum, only the current.
-    let desired = hard.map_or(budget, |hard| budget.min(hard));
+    // A finite OS hard limit funds the default launch population. An explicit
+    // operator limit may request fewer descriptors. With neither, leave the
+    // inherited soft limit alone and use its actual funded capacity.
+    let desired = match (hard, explicit_fds) {
+        (Some(hard), Some(explicit)) => Some(hard.min(explicit)),
+        (hard, explicit) => hard.or(explicit),
+    };
+    let provisioned_runs = resources
+        .live_runs
+        .unwrap_or_else(|| run_ceiling_with_reserved(desired.or(original_soft), reserved));
 
     let mut raised = false;
-    if let Some(soft) = original_soft
+    if let (Some(soft), Some(desired)) = (original_soft, desired)
         && soft < desired
         && setrlimit(
             Resource::Nofile,
@@ -167,7 +169,7 @@ pub(crate) fn apply_fd_budget(resources: crate::ResourceLimits) -> FdBudgetOutco
         raised,
         clamped: run_ceiling < provisioned_runs,
         provisioned_runs,
-        provisioned_fds: budget,
+        provisioned_fds: desired.or(original_soft).unwrap_or(u64::MAX),
         original_soft,
         hard,
     }

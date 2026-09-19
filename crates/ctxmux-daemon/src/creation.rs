@@ -820,6 +820,7 @@ mod tests {
                     stop_operation: None,
                     metadata_bytes: Some(Arc::new(super::AtomicU64::new(256))),
                     metadata_charge: 256,
+                    archive_readers: None,
                     residency: RegistryResidency::Retained,
                 },
             );
@@ -1491,7 +1492,15 @@ pub(crate) enum RecoverableStopAdmission {
 
 impl CreationRequest {
     fn matches_run(&self, run: &Run) -> bool {
-        match (self, run.spec.as_ref(), run.lineage.as_ref()) {
+        self.matches_metadata(run.spec.as_ref(), run.lineage.as_ref())
+    }
+
+    pub(crate) fn matches_metadata(
+        &self,
+        spec: Option<&ctxmux_protocol::RunSpec>,
+        lineage: Option<&ctxmux_protocol::RunLineage>,
+    ) -> bool {
+        match (self, spec, lineage) {
             (Self::Start { spec }, Some(run_spec), None) => spec == run_spec,
             (
                 Self::Fork {
@@ -1591,6 +1600,7 @@ struct RegistryEntry {
     stop_operation: Option<StopOperationRecord>,
     metadata_bytes: Option<Arc<AtomicU64>>,
     metadata_charge: u64,
+    archive_readers: Option<usize>,
     residency: RegistryResidency,
 }
 
@@ -1847,6 +1857,7 @@ pub(crate) struct RunRegistry {
     state: Arc<RwLock<RegistryState>>,
     creation_stripes: [Arc<AsyncMutex<()>>; CREATION_STRIPES],
     creation_hash: RandomState,
+    archive_stripes: [AsyncMutex<()>; CREATION_STRIPES],
     qualification_stats: QualificationStats,
 }
 
@@ -1875,6 +1886,7 @@ impl RunRegistry {
             })),
             creation_stripes: std::array::from_fn(|_| Arc::new(AsyncMutex::new(()))),
             creation_hash: RandomState::new(),
+            archive_stripes: std::array::from_fn(|_| AsyncMutex::new(())),
             qualification_stats,
         }
     }
@@ -1909,6 +1921,7 @@ impl RunRegistry {
                         stop_operation: None,
                         metadata_bytes: Some(metadata_bytes),
                         metadata_charge,
+                        archive_readers: None,
                         residency: RegistryResidency::Retained,
                     },
                 );
@@ -2186,10 +2199,17 @@ impl RunRegistry {
                 ),
             ));
         }
-        let selection = select_publication_candidates(&state, new_metadata_bytes);
-        self.qualification_stats
-            .record_candidate_selection(selection.evaluated);
-        let candidates = selection.result?;
+        let candidates = if request.is_some() {
+            // An admitted persistent identity belongs to SQLite. Starting a
+            // different Run cannot reclaim it for Registry bookkeeping.
+            self.qualification_stats.record_candidate_selection(0);
+            Vec::new()
+        } else {
+            let selection = select_publication_candidates(&state, new_metadata_bytes);
+            self.qualification_stats
+                .record_candidate_selection(selection.evaluated);
+            selection.result?
+        };
         reserve_registry_insertion_capacity(&mut state)?;
         let mut removed = Vec::new();
         removed
@@ -2308,6 +2328,7 @@ impl RunRegistry {
                 stop_operation: None,
                 metadata_bytes: Some(metadata_owner),
                 metadata_charge,
+                archive_readers: None,
                 residency: RegistryResidency::Retained,
             },
         );
@@ -2344,6 +2365,7 @@ impl RunRegistry {
                 stop_operation: None,
                 metadata_bytes: Some(Arc::new(AtomicU64::new(metadata_bytes))),
                 metadata_charge: metadata_bytes,
+                archive_readers: None,
                 residency: RegistryResidency::Retained,
             },
         );
@@ -2573,24 +2595,71 @@ impl RunRegistry {
         Some(state.runs.contains_key(&id))
     }
 
+    pub(crate) async fn lock_archive(&self, id: RunId) -> tokio::sync::MutexGuard<'_, ()> {
+        let stripe = (self.creation_hash.hash_one(id) % CREATION_STRIPES as u64) as usize;
+        self.archive_stripes[stripe].lock().await
+    }
+
+    pub(crate) fn cache_archive(
+        &self,
+        operation_key: CreateOperationKey,
+        run: Arc<Run>,
+        metadata_bytes: Arc<AtomicU64>,
+    ) {
+        let id = run.id;
+        let mut state = write_lock(&self.state);
+        let metadata_charge = metadata_bytes.load(Ordering::Acquire)
+            + super::resident_run_owner_bytes()
+            + run.resident_metadata_bytes();
+        state.retained_metadata_bytes += metadata_charge;
+        let previous = state.creation_runs.insert(operation_key.clone(), id);
+        assert!(
+            previous.is_none(),
+            "archive creation key has no resident owner"
+        );
+        let previous = state.runs.insert(
+            id,
+            RegistryEntry {
+                run,
+                operation_key: Some(operation_key),
+                stop_operation: None,
+                metadata_bytes: Some(metadata_bytes),
+                metadata_charge,
+                archive_readers: Some(0),
+                residency: RegistryResidency::Retained,
+            },
+        );
+        assert!(previous.is_none(), "archive has no resident owner");
+        sync_registry_stats(&self.qualification_stats, &state);
+    }
+
+    pub(crate) fn pin_for_read(
+        &self,
+        id: RunId,
+    ) -> Result<Option<(Arc<Run>, Option<ArchiveReadGuard>)>, ProtocolError> {
+        let mut state = write_lock(&self.state);
+        let Some(entry) = state.runs.get_mut(&id) else {
+            return Ok(None);
+        };
+        let run = pin_entry(id, entry)?;
+        let guard = entry.archive_readers.as_mut().map(|readers| {
+            *readers += 1;
+            ArchiveReadGuard {
+                state: Arc::clone(&self.state),
+                qualification_stats: self.qualification_stats.clone(),
+                id,
+            }
+        });
+        Ok(Some((run, guard)))
+    }
+
     /// Atomically clone a long-lived owner while the Registry still owns it.
     pub(crate) fn pin(&self, id: RunId) -> Result<Option<Arc<Run>>, ProtocolError> {
         let state = read_lock(&self.state);
         let Some(entry) = state.runs.get(&id) else {
             return Ok(None);
         };
-        match entry.residency {
-            RegistryResidency::Retained => Ok(Some(Arc::clone(&entry.run))),
-            RegistryResidency::Collecting(_) | RegistryResidency::Removing => {
-                Err(ProtocolError::new(
-                    ErrorCode::BackendUnavailable,
-                    format!(
-                        "Run {id} is temporarily unavailable while its retained owner is being \
-                         replaced or removed"
-                    ),
-                ))
-            }
-        }
+        pin_entry(id, entry).map(Some)
     }
 
     /// Reclaim one already-terminal, unpinned, quiescent Run entirely in memory.
@@ -2795,6 +2864,7 @@ impl RunRegistry {
                 stop_operation: None,
                 metadata_bytes: None,
                 metadata_charge: 0,
+                archive_readers: None,
                 residency: RegistryResidency::Retained,
             },
         );
@@ -2932,6 +3002,56 @@ fn validate_removable_entry(
     Ok(entry)
 }
 
+fn pin_entry(id: RunId, entry: &RegistryEntry) -> Result<Arc<Run>, ProtocolError> {
+    match entry.residency {
+        RegistryResidency::Retained => Ok(Arc::clone(&entry.run)),
+        RegistryResidency::Collecting(_) | RegistryResidency::Removing => Err(ProtocolError::new(
+            ErrorCode::BackendUnavailable,
+            format!(
+                "Run {id} is temporarily unavailable while its retained owner is being \
+                         replaced or removed"
+            ),
+        )),
+    }
+}
+
+pub(crate) struct ArchiveReadGuard {
+    state: Arc<RwLock<RegistryState>>,
+    qualification_stats: QualificationStats,
+    id: RunId,
+}
+
+impl Drop for ArchiveReadGuard {
+    fn drop(&mut self) {
+        let mut state = write_lock(&self.state);
+        if let Some(readers) = state
+            .runs
+            .get_mut(&self.id)
+            .and_then(|entry| entry.archive_readers.as_mut())
+        {
+            *readers -= 1;
+        }
+        let removed = discard_idle_archive(&mut state, self.id);
+        if removed.is_some() {
+            sync_registry_stats(&self.qualification_stats, &state);
+        }
+        drop(state);
+        drop(removed);
+    }
+}
+
+fn discard_idle_archive(state: &mut RegistryState, id: RunId) -> Option<RegistryEntry> {
+    state
+        .runs
+        .get(&id)
+        .is_some_and(|entry| {
+            entry.archive_readers == Some(0)
+                && entry.residency == RegistryResidency::Retained
+                && Arc::strong_count(&entry.run) == 1
+        })
+        .then(|| remove_registry_entry(state, id))
+}
+
 /// Remove one exact Registry entry and its key mappings, returning the owned
 /// entry so its `Arc<Run>` and detached descriptors drop outside the lock. The
 /// caller must have validated eligibility while holding the same write lock.
@@ -3024,7 +3144,10 @@ impl Drop for PersistentRemoval {
             debug_assert_eq!(entry.residency, RegistryResidency::Removing);
             entry.residency = RegistryResidency::Retained;
         }
+        let removed = discard_idle_archive(&mut state, id);
         sync_registry_stats(&self.qualification_stats, &state);
+        drop(state);
+        drop(removed);
     }
 }
 

@@ -26,6 +26,54 @@ pub(crate) struct StoredCheckpoint {
     pub(crate) resizes: Vec<TerminalResize>,
 }
 
+impl StoredCheckpoint {
+    pub(crate) fn archived_continuation(
+        self,
+        id: RunId,
+        first: u64,
+        head: u64,
+    ) -> Result<(TerminalContinuation, Vec<u8>, u64), Reason> {
+        let checkpoint = self.checkpoint;
+        if checkpoint.through_byte < first {
+            return Err(Reason::TailEvicted);
+        }
+        if checkpoint.run_id != id
+            || checkpoint.through_byte > head
+            || checkpoint.size.rows == 0
+            || checkpoint.size.cols == 0
+            || checkpoint.restore_size.rows == 0
+            || checkpoint.restore_size.cols == 0
+            || checkpoint.resize_after_restore_bytes > checkpoint.restore_bytes
+            || checkpoint.restore_bytes != self.restore.len() as u64
+            || self.restore.len() > MAX_RESTORE_BYTES
+            || self.resizes.len() > MAX_RESIZE_TAIL
+        {
+            return Err(Reason::InvalidCheckpoint);
+        }
+        let mut position = checkpoint.through_byte;
+        let mut revision = checkpoint.resize_revision;
+        for resize in &self.resizes {
+            if !(position..=head).contains(&resize.through_byte)
+                || revision.checked_add(1) != Some(resize.resize_revision)
+                || resize.size.rows == 0
+                || resize.size.cols == 0
+            {
+                return Err(Reason::InvalidCheckpoint);
+            }
+            position = resize.through_byte;
+            revision = resize.resize_revision;
+        }
+        Ok((
+            TerminalContinuation::BasicVt {
+                checkpoint,
+                resizes: self.resizes,
+            },
+            self.restore,
+            revision,
+        ))
+    }
+}
+
 pub(crate) struct TerminalModel {
     parser: vt100::Parser,
     checkpoint: Option<StoredCheckpoint>,

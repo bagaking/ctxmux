@@ -19,8 +19,8 @@ use std::sync::atomic::{AtomicI32, AtomicU8};
 
 use ctxmux_protocol::{
     CreateOperationKey, DaemonInstanceId, InterruptionReason, OutputChunk, OutputReplay,
-    RunBackend, RunCapabilities, RunId, RunInfo, RunLineage, RunSpec, RunState, RuntimeId,
-    StorageFailure, StorageFailureStage, StorageTransactionOutcome,
+    RunBackend, RunBackendKind, RunCapabilities, RunId, RunInfo, RunLineage, RunSpec, RunState,
+    RunSummary, RuntimeId, StorageFailure, StorageFailureStage, StorageTransactionOutcome,
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, config::DbConfig, params};
 use thiserror::Error;
@@ -96,6 +96,7 @@ const PER_RUN_REPLAY_BYTES: u64 = 4 * 1024 * 1024;
 const GLOBAL_REPLAY_BYTES: u64 = 256 * 1024 * 1024;
 #[cfg(test)]
 const TEST_REPLAY_COMPACTION_TRIGGER_BYTES: u64 = 1024;
+#[cfg(test)]
 pub(crate) const METADATA_BYTES: u64 = ResourceLimits::DEFAULT.metadata_bytes;
 use replay_coordinates::MAX_TRANSACTION_PAYLOAD_BYTES;
 /// Give a solitary Append the original short wait for a second arrival.
@@ -156,7 +157,9 @@ impl From<ResourceLimits> for AdmissionLimits {
     fn from(resources: ResourceLimits) -> Self {
         Self {
             run_records: resources.retained_runs.map_or(u64::MAX, |n| n as u64),
-            metadata_bytes: resources.metadata_bytes,
+            // The memory-only Registry has its own resident budget. An
+            // archive's serialized size is governed by actual storage funding.
+            metadata_bytes: u64::MAX,
             resources,
         }
     }
@@ -172,7 +175,7 @@ impl AdmissionLimits {
 
     const OPERATIONAL: Self = Self {
         run_records: u64::MAX,
-        metadata_bytes: METADATA_BYTES,
+        metadata_bytes: u64::MAX,
         resources: ResourceLimits::DEFAULT,
     };
 }
@@ -1494,6 +1497,7 @@ impl Drop for PersistenceInner {
 #[derive(Clone)]
 pub(crate) struct PersistentRun {
     persistence: Persistence,
+    archived: bool,
     durable_head: Arc<AtomicU64>,
     metadata_bytes: Arc<AtomicU64>,
     /// The highest byte this Run has successfully handed to the actor — the
@@ -1588,7 +1592,35 @@ impl PersistentRun {
     }
 
     pub(crate) fn load_terminal_checkpoint(&self, id: RunId) -> Option<StoredCheckpoint> {
+        if self.archived {
+            return None;
+        }
         self.persistence.load_terminal_checkpoint(id)
+    }
+
+    pub(crate) async fn archived_terminal_checkpoint(
+        &self,
+        id: RunId,
+    ) -> Result<Option<(StoredCheckpoint, u64)>, PersistenceError> {
+        if !self.archived {
+            return Ok(None);
+        }
+        let (epoch, first): (String, i64) =
+            self.persistence
+                .read_archive(move |store| {
+                    store.connection.query_row(
+                "SELECT source_epoch, durable_first_available_byte FROM runs WHERE id = ?1",
+                [id.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            ).map_err(|error| PersistenceError::database_at(&store.connection, error))
+                })
+                .await?;
+        let first = nonnegative_u64(first, "checkpoint replay floor")?;
+        let path = terminal_checkpoint_path(&self.persistence.inner.state_dir, id);
+        let saved = tokio::task::spawn_blocking(move || read_terminal_checkpoint(&path, &epoch))
+            .await
+            .map_err(|error| PersistenceError::Mutation(error.to_string()))?;
+        Ok(saved.map(|saved| (saved, first)))
     }
 
     /// Rare derived checkpoint shares the existing ordered actor; raw output is not copied.
@@ -2002,6 +2034,19 @@ impl Persistence {
         self.inner.resources
     }
 
+    pub(crate) fn open_with_run_owners(
+        state_dir: PathBuf,
+        resources: ResourceLimits,
+        hint: Option<HandoffHint>,
+        receipt_owners: HashSet<RunId>,
+    ) -> Result<(Self, Vec<RecoveredRun>), PersistenceError> {
+        resources
+            .validate()
+            .map_err(PersistenceError::ResourcePressure)?;
+        Self::open_with_run_selection(state_dir, &resources.into(), hint, Some(receipt_owners))
+    }
+
+    #[cfg(test)]
     pub(crate) fn open_with_resources(
         state_dir: PathBuf,
         resources: ResourceLimits,
@@ -2014,29 +2059,10 @@ impl Persistence {
     }
 
     fn load_terminal_checkpoint(&self, id: RunId) -> Option<StoredCheckpoint> {
-        use std::io::Read as _;
-        let path = terminal_checkpoint_path(&self.inner.state_dir, id);
-        let file = OpenOptions::new()
-            .read(true)
-            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits().cast_signed())
-            .open(path)
-            .ok()?;
-        let metadata = file.metadata().ok()?;
-        if !metadata.is_file() || metadata.len() > MAX_CHECKPOINT_FILE_BYTES as u64 {
-            return None;
-        }
-        let mut bytes = Vec::new();
-        file.take(MAX_CHECKPOINT_FILE_BYTES as u64 + 1)
-            .read_to_end(&mut bytes)
-            .ok()?;
-        if bytes.len() > MAX_CHECKPOINT_FILE_BYTES {
-            return None;
-        }
-        let saved: PersistedTerminalCheckpoint = serde_json::from_slice(&bytes).ok()?;
-        if saved.epoch != self.inner.epoch {
-            return None;
-        }
-        saved.state
+        read_terminal_checkpoint(
+            &terminal_checkpoint_path(&self.inner.state_dir, id),
+            &self.inner.epoch,
+        )
     }
 
     pub(crate) fn runtime_id(&self) -> RuntimeId {
@@ -2145,6 +2171,15 @@ impl Persistence {
         admission_limits: &AdmissionLimits,
         handoff: Option<HandoffHint>,
     ) -> Result<(Self, Vec<RecoveredRun>), PersistenceError> {
+        Self::open_with_run_selection(state_dir, admission_limits, handoff, None)
+    }
+
+    fn open_with_run_selection(
+        state_dir: PathBuf,
+        admission_limits: &AdmissionLimits,
+        handoff: Option<HandoffHint>,
+        receipt_owners: Option<HashSet<RunId>>,
+    ) -> Result<(Self, Vec<RecoveredRun>), PersistenceError> {
         #[cfg(test)]
         let test_hooks = mutex_lock(&NEXT_OPEN_TEST_HOOKS)
             .take()
@@ -2153,6 +2188,7 @@ impl Persistence {
             state_dir,
             admission_limits,
             handoff,
+            receipt_owners,
             #[cfg(test)]
             test_hooks,
         )
@@ -2166,6 +2202,7 @@ impl Persistence {
         state_dir: PathBuf,
         admission_limits: &AdmissionLimits,
         handoff: Option<HandoffHint>,
+        receipt_owners: Option<HashSet<RunId>>,
         #[cfg(test)] test_hooks: Arc<PersistenceTestHooks>,
     ) -> Result<(Self, Vec<RecoveredRun>), PersistenceError> {
         // The original actor still owns its complete immutable Copy policy.
@@ -2216,6 +2253,7 @@ impl Persistence {
                     &actor_state_dir,
                     &admission_limits,
                     handoff,
+                    receipt_owners,
                     &command_rx,
                     &lifecycle_rx,
                     &actor_queue_depth,
@@ -2307,6 +2345,62 @@ impl Persistence {
             "only one persistence open fixture may be armed"
         );
         *next = Some(hooks);
+    }
+
+    async fn read_archive<T: Send + 'static>(
+        &self,
+        read: impl FnOnce(&StateStore) -> Result<T, PersistenceError> + Send + 'static,
+    ) -> Result<T, PersistenceError> {
+        let (reply, receive) = tokio::sync::oneshot::channel();
+        let mut command = Command::ReadArchive {
+            lifecycle_permit: None,
+            read: Box::new(move |store| {
+                if !reply.is_closed() {
+                    let _ = reply.send(
+                        store
+                            .require_committed_read()
+                            .and_then(|()| {
+                                require_path_identity(
+                                    &store.database_path,
+                                    store.recovery_identity[1],
+                                )
+                            })
+                            .and_then(|()| read(store)),
+                    );
+                }
+            }),
+        };
+        loop {
+            let available = self.inner.lifecycle_space.notified();
+            tokio::pin!(available);
+            available.as_mut().enable();
+            match self.inner.try_send_lifecycle(command) {
+                Ok(()) => break,
+                Err(mpsc::TrySendError::Full(returned)) => command = returned,
+                Err(mpsc::TrySendError::Disconnected(_)) => {
+                    return Err(PersistenceError::ActorStopped);
+                }
+            }
+            available.await;
+        }
+        let _ = self.inner.sender.try_send(Command::LifecycleWake);
+        receive.await.unwrap_or(Err(PersistenceError::ActorStopped))
+    }
+
+    pub(crate) async fn archived_run(
+        &self,
+        key: ArchiveKey,
+    ) -> Result<Option<RecoveredRun>, PersistenceError> {
+        self.read_archive(move |store| store.read_run(key, 0)).await
+    }
+
+    pub(crate) async fn archived_summaries(
+        &self,
+        after: Option<RunId>,
+        limit: usize,
+    ) -> Result<Vec<RunSummary>, PersistenceError> {
+        self.read_archive(move |store| store.read_summaries(after, limit))
+            .await
     }
 
     /// The original actor owns both readback and the keyed mutation. Moving the
@@ -2424,6 +2518,7 @@ impl Persistence {
             Ok(Ok(())) => Ok(StagedPersistentStart {
                 durable: Some(PersistentRun {
                     persistence: self.clone(),
+                    archived: false,
                     durable_head: Arc::new(AtomicU64::new(0)),
                     metadata_bytes: Arc::new(AtomicU64::new(metadata_bytes)),
                     // A fresh Run starts at byte 0 with an empty log, so its
@@ -2801,9 +2896,17 @@ impl Persistence {
         binding
     }
 
+    pub(crate) fn archived_run_binding(&self, recovered: &RecoveredRun) -> PersistentRun {
+        let mut binding =
+            self.recovered_run(recovered.info.latest_output_bytes, recovered.metadata_bytes);
+        binding.archived = true;
+        binding
+    }
+
     pub(crate) fn recovered_run(&self, durable_head: u64, metadata_bytes: u64) -> PersistentRun {
         PersistentRun {
             persistence: self.clone(),
+            archived: false,
             durable_head: Arc::new(AtomicU64::new(durable_head)),
             metadata_bytes: Arc::new(AtomicU64::new(metadata_bytes)),
             // A recovered Run has offered the actor nothing, so its watermark
@@ -2965,7 +3068,16 @@ impl Drop for LifecyclePermit {
     }
 }
 
+pub(crate) enum ArchiveKey {
+    Id(RunId),
+    Creation(CreateOperationKey),
+}
+
 enum Command {
+    ReadArchive {
+        lifecycle_permit: Option<LifecyclePermit>,
+        read: Box<dyn FnOnce(&StateStore) + Send>,
+    },
     CreationRetirement {
         lifecycle_permit: Option<LifecyclePermit>,
         operation_key: CreateOperationKey,
@@ -3041,6 +3153,9 @@ impl Command {
         match self {
             Self::StageStart(request) => &mut request.lifecycle_permit,
             Self::CreationRetirement {
+                lifecycle_permit, ..
+            }
+            | Self::ReadArchive {
                 lifecycle_permit, ..
             } => lifecycle_permit,
             Self::Finalize {
@@ -3150,6 +3265,7 @@ fn actor_main(
     state_dir: &Path,
     admission_limits: &AdmissionLimits,
     handoff: Option<HandoffHint>,
+    receipt_owners: Option<HashSet<RunId>>,
     receiver: &mpsc::Receiver<Command>,
     lifecycle_rx: &mpsc::Receiver<Command>,
     queue_depth: &AtomicUsize,
@@ -3167,10 +3283,11 @@ fn actor_main(
 ) {
     #[cfg(test)]
     let store_test_hooks = Arc::clone(test_hooks);
-    let (mut store, recovered) = match StateStore::open(
+    let (mut store, recovered) = match StateStore::open_selected(
         state_dir,
         admission_limits,
         handoff,
+        receipt_owners,
         #[cfg(test)]
         store_test_hooks,
     ) {
@@ -3676,6 +3793,10 @@ fn actor_main(
                 }
                 let _ = reply.send(controlled_capacity_funding(&store, action));
             }
+            Command::ReadArchive {
+                lifecycle_permit: _lifecycle_permit,
+                read,
+            } => read(&store),
             Command::CreationRetirement {
                 lifecycle_permit: _lifecycle_permit,
                 operation_key,
@@ -5494,11 +5615,22 @@ impl StateStore {
         }
     }
 
-    #[allow(clippy::too_many_lines)]
+    #[cfg(test)]
     fn open(
         state_dir: &Path,
         admission_limits: &AdmissionLimits,
+        handoff: Option<HandoffHint>,
+        test_hooks: Arc<PersistenceTestHooks>,
+    ) -> Result<(Self, Vec<RecoveredRun>), PersistenceError> {
+        Self::open_selected(state_dir, admission_limits, handoff, None, test_hooks)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn open_selected(
+        state_dir: &Path,
+        admission_limits: &AdmissionLimits,
         mut handoff: Option<HandoffHint>,
+        receipt_owners: Option<HashSet<RunId>>,
         #[cfg(test)] test_hooks: Arc<PersistenceTestHooks>,
     ) -> Result<(Self, Vec<RecoveredRun>), PersistenceError> {
         prepare_state_dir(state_dir)?;
@@ -5743,12 +5875,31 @@ impl StateStore {
             .map(|(replay, _)| replay_payload(replay) as u64)
             .sum();
         resources.hot_output_bytes = resources.hot_output_bytes.saturating_sub(pending_bytes);
-        let mut recovered = load_recovered_bounded(
-            &store.connection,
-            &store.replay_dir,
-            &store.packed,
-            resources,
-        )?;
+        let mut recovered = if let Some(mut owners) = receipt_owners {
+            owners.extend(store.live_set.iter().copied());
+            owners.extend(store.recovered_output_debt.keys().copied());
+            let mut remaining = resources.hot_output_bytes;
+            let mut recovered = Vec::with_capacity(owners.len());
+            for id in owners {
+                let cache_bytes = if store.live_set.contains(&id) {
+                    remaining.min(resources.run_output_bytes as u64)
+                } else {
+                    0
+                };
+                if let Some(run) = store.read_run(ArchiveKey::Id(id), cache_bytes)? {
+                    remaining = remaining.saturating_sub(replay_payload(&run.replay) as u64);
+                    recovered.push(run);
+                }
+            }
+            recovered
+        } else {
+            load_recovered_bounded(
+                &store.connection,
+                &store.replay_dir,
+                &store.packed,
+                resources,
+            )?
+        };
         for run in &mut recovered {
             if let Some((pending, _)) = store.recovered_output_debt.get(&run.info.id) {
                 // The checked suffix enters the original bounded hot replay.
@@ -5843,30 +5994,6 @@ impl StateStore {
             .map_err(|error| PersistenceError::database_at(&self.connection, error))?;
         let replay = self.packed.index.retained_bytes();
         let per_run = self.packed.index.largest_window();
-        let mut resident_specs = 0_u64;
-        let mut statement = self
-            .connection
-            .prepare("SELECT id, spec_json FROM runs")
-            .map_err(|error| PersistenceError::database_at(&self.connection, error))?;
-        let mut rows = statement
-            .query([])
-            .map_err(|error| PersistenceError::database_at(&self.connection, error))?;
-        while let Some(row) = rows
-            .next()
-            .map_err(|error| PersistenceError::database_at(&self.connection, error))?
-        {
-            let id: String = row
-                .get(0)
-                .map_err(|error| PersistenceError::database_at(&self.connection, error))?;
-            let spec_json: String = row
-                .get(1)
-                .map_err(|error| PersistenceError::database_at(&self.connection, error))?;
-            let spec = decode_native_spec(
-                id.parse().map_err(PersistenceError::database_message)?,
-                &spec_json,
-            )?;
-            resident_specs = resident_specs.saturating_add(crate::resident_spec_bytes(&spec));
-        }
         for (name, actual, limit) in [
             (
                 "retained_runs",
@@ -5875,12 +6002,7 @@ impl StateStore {
             ),
             (
                 "metadata_bytes",
-                nonnegative_u64(metadata, "metadata bytes")?
-                    .saturating_add(resident_specs)
-                    .saturating_add(
-                        nonnegative_u64(records, "record count")?
-                            .saturating_mul(crate::resident_run_owner_bytes()),
-                    ),
+                nonnegative_u64(metadata, "metadata bytes")?,
                 self.admission_limits.metadata_bytes,
             ),
         ] {
@@ -6298,6 +6420,96 @@ impl StateStore {
         Ok(())
     }
 
+    fn read_run(
+        &self,
+        key: ArchiveKey,
+        cache_bytes: u64,
+    ) -> Result<Option<RecoveredRun>, PersistenceError> {
+        const BY_ID: &str =
+            "SELECT run.id, creation_key, spec_json, lineage_json, state_json, pid, owner.owner_slot, metadata_bytes
+             FROM runs AS run JOIN replay_owners AS owner ON owner.retained_run_id=run.id
+             WHERE run.id = ?1";
+        const BY_CREATION: &str =
+            "SELECT run.id, creation_key, spec_json, lineage_json, state_json, pid, owner.owner_slot, metadata_bytes
+             FROM runs AS run JOIN replay_owners AS owner ON owner.retained_run_id=run.id
+             WHERE creation_key = ?1";
+        let (sql, value) = match key {
+            ArchiveKey::Id(id) => (BY_ID, id.to_string()),
+            ArchiveKey::Creation(key) => (BY_CREATION, key.to_string()),
+        };
+        let mut statement = self
+            .connection
+            .prepare_cached(sql)
+            .map_err(|error| PersistenceError::database_at(&self.connection, error))?;
+        let mut rows = statement
+            .query([value])
+            .map_err(|error| PersistenceError::database_at(&self.connection, error))?;
+        rows.next()
+            .map_err(|error| PersistenceError::database_at(&self.connection, error))?
+            .map(|row| {
+                decode_recovered_row(
+                    &self.connection,
+                    &self.replay_dir,
+                    &self.packed,
+                    row,
+                    cache_bytes,
+                )
+            })
+            .transpose()
+    }
+
+    fn read_summaries(
+        &self,
+        after: Option<RunId>,
+        limit: usize,
+    ) -> Result<Vec<RunSummary>, PersistenceError> {
+        let mut statement = self
+            .connection
+            .prepare_cached(
+                "SELECT run.id, pid, state_json, owner.owner_slot
+                 FROM runs AS run JOIN replay_owners AS owner ON owner.retained_run_id=run.id
+                 WHERE run.id > ?1 AND state_kind != 'running' ORDER BY run.id LIMIT ?2",
+            )
+            .map_err(|error| PersistenceError::database_at(&self.connection, error))?;
+        let mut rows = statement
+            .query(params![
+                after.map_or_else(String::new, |id| id.to_string()),
+                i64::try_from(limit).expect("List page is bounded by the wire contract"),
+            ])
+            .map_err(|error| PersistenceError::database_at(&self.connection, error))?;
+        let mut summaries = Vec::new();
+        while let Some(row) = rows
+            .next()
+            .map_err(|error| PersistenceError::database_at(&self.connection, error))?
+        {
+            let (id, pid, state_json, slot): (String, Option<u32>, String, i64) = (|| {
+                Ok::<_, rusqlite::Error>((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })()
+            .map_err(|error| PersistenceError::database_at(&self.connection, error))?;
+            let id = id
+                .parse()
+                .map_err(|_| PersistenceError::Corrupt("invalid archived Run id".to_owned()))?;
+            let state =
+                serde_json::from_str(&state_json).map_err(PersistenceError::database_message)?;
+            let (head, _, _) = self
+                .packed
+                .window(nonnegative_u64(slot, "archived replay owner slot")?)
+                .ok_or_else(|| {
+                    PersistenceError::Corrupt(format!("Run {id} has no archived replay owner"))
+                })?;
+            summaries.push(RunSummary {
+                id,
+                backend: RunBackendKind::Native,
+                pid,
+                state,
+                latest_output_bytes: head,
+                retained_output_bytes: 0,
+                attachments: 0,
+            });
+        }
+        Ok(summaries)
+    }
+
     fn observe_creation_retirement(
         &self,
         key: &CreateOperationKey,
@@ -6337,21 +6549,6 @@ impl StateStore {
             ));
         }
         self.observe_storage_funding(0)?;
-        let metadata: i64 = self
-            .connection
-            .query_row(
-                "SELECT metadata_bytes FROM temp.persistence_accounting WHERE singleton=1",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(|error| PersistenceError::database_at(&self.connection, error))?;
-        if nonnegative_u64(metadata, "retained metadata")?.saturating_add(key.as_str().len() as u64)
-            > self.admission_limits.metadata_bytes
-        {
-            return Err(PersistenceError::ResourcePressure(
-                "creation retirement exceeds the original metadata byte budget".to_owned(),
-            ));
-        }
         let committed = self.commit_maintenance_batch_with_admission(MaintenanceWitness::CreationRetirement(key.clone()), true, |connection| {
             if !validate_creation_retirement_domain(connection)? {
                 connection.execute_batch(&format!("PRAGMA application_id={CREATION_RETIREMENT_APPLICATION_ID};
@@ -6388,14 +6585,6 @@ impl StateStore {
                 capacity: false,
             }));
         }
-        if prepared.metadata_bytes > self.admission_limits.metadata_bytes {
-            let _ = receipt.decide(StartDisposition::NotCommitted);
-            return Ok(StageDriveResult::ReadyFailed(admission_failure(format!(
-                "one Run metadata record exceeds the {} byte budget",
-                self.admission_limits.metadata_bytes
-            ))));
-        }
-
         if let Err(error) = self.observe_storage_funding(0) {
             let _ = receipt.decide(StartDisposition::NotCommitted);
             return Ok(StageDriveResult::ReadyFailed(StageFailure {
@@ -10324,7 +10513,7 @@ fn decode_recovered_row(
             // above. The stored `spec.size` is the size once requested, not one
             // any terminal is confirming now.
             current_size: None,
-            native_service: None,
+            native_service: Some(crate::native_service::NativeService::new(true).snapshot()),
         },
         replay: OutputReplay {
             chunks: replay.read_chunks(replay_dir, slot, cached_from, latest_output_bytes)?,
@@ -20332,6 +20521,7 @@ mod tests {
                 state_dir,
                 &AdmissionLimits::OPERATIONAL,
                 None,
+                None,
                 Arc::clone(&hooks),
             )
             .unwrap_or_else(|error| {
@@ -21511,6 +21701,30 @@ struct PersistedTerminalCheckpoint {
     epoch: String,
     state: Option<StoredCheckpoint>,
 }
+fn read_terminal_checkpoint(path: &Path, epoch: &str) -> Option<StoredCheckpoint> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits().cast_signed())
+        .open(path)
+        .ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_CHECKPOINT_FILE_BYTES as u64 {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_CHECKPOINT_FILE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() > MAX_CHECKPOINT_FILE_BYTES {
+        return None;
+    }
+    let saved: PersistedTerminalCheckpoint = serde_json::from_slice(&bytes).ok()?;
+    if saved.epoch != epoch {
+        return None;
+    }
+    saved.state
+}
+
 fn write_terminal_checkpoint(
     state_dir: &Path,
     id: RunId,

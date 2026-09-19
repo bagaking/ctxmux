@@ -19,8 +19,8 @@ pub(super) async fn handle(
     id: RunId,
     request_permit: UpgradeRequestPermit,
 ) -> Result<(), ConnectionError> {
-    let run = match manager.pin(id) {
-        Ok(run) => run,
+    let (_archive, run) = match manager.pin_for_read(id).await {
+        Ok((run, archive)) => (archive, run),
         Err(error) => {
             send(&mut wire, &ServerFrame::Error { error }).await?;
             return Ok(());

@@ -1,9 +1,9 @@
 //! Operator resource policy, separate from durable-format integrity.
 //!
-//! Byte budgets bound resident replay, retained metadata and storage work.
-//! Population defaults have no product ceiling: live admission follows funded
-//! descriptors; retained records follow metadata. Explicit population limits
-//! are optional operator policy. Qualification fleet sizes never set defaults.
+//! Byte budgets bound resident replay, memory-only metadata and storage work.
+//! Live admission follows funded descriptors. Persistent history consumes its
+//! SQLite and filesystem funding. Explicit population limits are optional
+//! operator policy. Qualification fleet sizes never set defaults.
 
 // Historical aggregate byte defaults; operator policy documented in ADR 019.
 const DEFAULT_HOT_REPLAY_BYTES: usize = 1024 * 1024 * 1024;
@@ -75,6 +75,7 @@ resource_policy! {
     pub hot_output_bytes: u64,
     pub live_event_bytes: u64,
     pub run_output_bytes: usize,
+    /// Memory-only Registry metadata budget. Durable history follows its disk owner.
     pub metadata_bytes: u64,
     /// None follows observed filesystem funding, rather than a fixed quota.
     pub durable_replay_bytes: Option<u64>,

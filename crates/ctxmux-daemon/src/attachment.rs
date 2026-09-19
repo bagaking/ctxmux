@@ -32,8 +32,8 @@ pub(super) async fn handle(
     view: AttachmentView,
     request_permit: UpgradeRequestPermit,
 ) -> Result<(), ConnectionError> {
-    let run = match manager.pin(id) {
-        Ok(run) => run,
+    let (run, _archive) = match manager.pin_for_read(id).await {
+        Ok(pin) => pin,
         Err(error) => {
             send(&mut wire, &ServerFrame::Error { error }).await?;
             return Ok(());

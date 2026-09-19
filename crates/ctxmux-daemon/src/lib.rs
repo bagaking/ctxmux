@@ -352,8 +352,18 @@ pub async fn serve_configured(
                     .map_err(|source| ServerError::io("<handoff state-lock fd>", source))?,
             ),
         };
-        let (persistence, recovered) =
-            Persistence::open_with_resources(state_dir.clone(), manifest.resources, Some(hint))?;
+        let receipt_owners = manifest
+            .stop_operations
+            .iter()
+            .map(|run| run.run_id)
+            .chain(manifest.closed_inputs.iter().map(|run| run.run_id))
+            .collect();
+        let (persistence, recovered) = Persistence::open_with_run_owners(
+            state_dir.clone(),
+            manifest.resources,
+            Some(hint),
+            receipt_owners,
+        )?;
         let stats = QualificationStats::from_optional_inherited_fd(
             qualification_stats_fd,
             persistence.daemon_instance().to_string(),
@@ -372,7 +382,7 @@ pub async fn serve_configured(
         )
     } else {
         let (persistence, recovered) =
-            Persistence::open_with_resources(state_dir.clone(), resources, None)?;
+            Persistence::open_with_run_owners(state_dir.clone(), resources, None, HashSet::new())?;
         let stats = QualificationStats::from_optional_inherited_fd(
             qualification_stats_fd,
             persistence.daemon_instance().to_string(),
@@ -2641,6 +2651,37 @@ impl RunManager {
         })
     }
 
+    async fn observe_creation(
+        &self,
+        operation_key: &CreateOperationKey,
+    ) -> Result<ctxmux_protocol::CreationObservation, ProtocolError> {
+        use ctxmux_protocol::CreationObservation;
+
+        let observation = self.registry.observe_creation(operation_key)?;
+        if matches!(observation, CreationObservation::Retained { .. }) {
+            return Ok(observation);
+        }
+        let Some(persistence) = &self.persistence else {
+            return Ok(observation);
+        };
+        self.unpublished_cleanups.require_no_fence(operation_key)?;
+        let archived = persistence
+            .archived_run(persistence::ArchiveKey::Creation(operation_key.clone()))
+            .await
+            .map_err(|error| persistence_protocol_error(&error))?;
+        let observation = self.registry.observe_creation(operation_key)?;
+        if matches!(observation, CreationObservation::Retained { .. }) {
+            return Ok(observation);
+        }
+        self.unpublished_cleanups.require_no_fence(operation_key)?;
+        Ok(
+            archived.map_or(observation, |run| CreationObservation::Retained {
+                operation_key: operation_key.clone(),
+                run: Box::new(run.info),
+            }),
+        )
+    }
+
     async fn retire_creation(
         self: &Arc<Self>,
         operation_key: CreateOperationKey,
@@ -2655,7 +2696,7 @@ impl RunManager {
             .validate()
             .map_err(|error| ProtocolError::new(ErrorCode::InvalidRequest, error.to_string()))?;
         let guard = self.registry.lock_creation(&operation_key).await;
-        match self.registry.observe_creation(&operation_key)? {
+        match self.observe_creation(&operation_key).await? {
             ctxmux_protocol::CreationObservation::Retained { run, .. } => {
                 return Ok(ctxmux_protocol::CreationRetirement::Retained { operation_key, run });
             }
@@ -2731,6 +2772,21 @@ impl RunManager {
         self.unpublished_cleanups
             .resolve_fence(&operation_key, &request)?;
         if let Some(persistence) = &self.persistence {
+            if let Some(archived) = persistence
+                .archived_run(persistence::ArchiveKey::Creation(operation_key.clone()))
+                .await
+                .map_err(|error| persistence_protocol_error(&error))?
+            {
+                if !request
+                    .matches_metadata(archived.info.spec.as_ref(), archived.info.lineage.as_ref())
+                {
+                    return Err(ProtocolError::new(
+                        ErrorCode::CreationConflict,
+                        "Run creation operation key is already bound to a different request",
+                    ));
+                }
+                return Ok(archived.info);
+            }
             let retired = persistence
                 .creation_retirement(operation_key.clone(), None)
                 .await
@@ -2747,20 +2803,28 @@ impl RunManager {
                 return Err(error);
             }
         }
-        let authority = if let CreationRequest::Fork {
-            parent,
-            plan: ForkPlan::LevelB { .. },
-        } = &request
-        {
-            Some(
-                self.pin(*parent)?
-                    .has_continuation_authority_async()
-                    .await?,
-            )
-        } else {
-            None
+        let (parent_info, authority) = match &request {
+            CreationRequest::Fork {
+                parent,
+                plan: ForkPlan::LevelA,
+            } => (Some(self.public_info(*parent).await?), None),
+            CreationRequest::Fork {
+                parent,
+                plan: ForkPlan::LevelB { .. },
+            } => {
+                if let Some(run) = self.registry.pin(*parent)? {
+                    (
+                        Some(run.info()),
+                        Some(run.has_continuation_authority_async().await?),
+                    )
+                } else {
+                    (Some(self.public_info(*parent).await?), Some(false))
+                }
+            }
+            CreationRequest::Start { .. } => (None, None),
         };
-        let materialized = self.materialize_creation_with_authority(request, authority)?;
+        let materialized =
+            self.materialize_creation_with_authority(request, parent_info, authority)?;
         let flight = self.begin_creation_flight().await?;
         let cleanup_reservation = self.unpublished_cleanups.reserve(&operation_key)?;
         let new_run_id = RunId::new();
@@ -3238,12 +3302,13 @@ impl RunManager {
         &self,
         request: CreationRequest,
     ) -> Result<MaterializedCreation, ProtocolError> {
-        self.materialize_creation_with_authority(request, None)
+        self.materialize_creation_with_authority(request, None, None)
     }
 
     fn materialize_creation_with_authority(
         &self,
         request: CreationRequest,
+        parent_info: Option<RunInfo>,
         authority: Option<bool>,
     ) -> Result<MaterializedCreation, ProtocolError> {
         if let CreationRequest::Fork {
@@ -3256,7 +3321,8 @@ impl RunManager {
         let (spec, lineage) = match &request {
             CreationRequest::Start { spec } => (spec.clone(), None),
             CreationRequest::Fork { parent, plan } => {
-                let parent_run = self.pin(*parent)?;
+                let parent_run =
+                    parent_info.map_or_else(|| self.pin(*parent).map(|run| run.info()), Ok)?;
                 let (spec, fidelity) = match plan {
                     ForkPlan::LevelA if parent_run.capabilities.fork_level_a => (
                         parent_run.spec.clone().ok_or_else(|| {
@@ -3268,7 +3334,9 @@ impl RunManager {
                         ForkFidelity::LevelA,
                     ),
                     ForkPlan::LevelB { spec } if parent_run.capabilities.fork_level_b => {
-                        if !authority.map_or_else(|| parent_run.has_continuation_authority(), Ok)? {
+                        if !authority
+                            .map_or_else(|| self.pin(*parent)?.has_continuation_authority(), Ok)?
+                        {
                             return Err(ProtocolError::new(
                                 ErrorCode::InvalidRunState,
                                 format!(
@@ -3669,10 +3737,77 @@ impl RunManager {
         })
     }
 
+    #[cfg(test)]
     fn info(&self, id: RunId) -> Result<RunInfo, ProtocolError> {
-        self.registry.info(id).ok_or_else(|| {
-            ProtocolError::new(ErrorCode::RunNotFound, format!("Run {id} does not exist"))
-        })
+        self.registry.info(id).ok_or_else(|| run_not_found(id))
+    }
+
+    async fn public_info(&self, id: RunId) -> Result<RunInfo, ProtocolError> {
+        if let Some(info) = self.registry.info(id) {
+            return Ok(info);
+        }
+        let Some(persistence) = &self.persistence else {
+            return Err(run_not_found(id));
+        };
+        let recovered = persistence
+            .archived_run(persistence::ArchiveKey::Id(id))
+            .await
+            .map_err(|error| persistence_protocol_error(&error))?;
+        if let Some(info) = self.registry.info(id) {
+            return Ok(info);
+        }
+        let info = recovered
+            .map(|run| run.info)
+            .ok_or_else(|| run_not_found(id))?;
+        if info.state.is_running() {
+            return Err(ProtocolError::new(
+                ErrorCode::BackendUnavailable,
+                "live Run has no available native owner",
+            ));
+        }
+        Ok(info)
+    }
+
+    async fn pin_for_read(
+        &self,
+        id: RunId,
+    ) -> Result<(Arc<Run>, Option<creation::ArchiveReadGuard>), ProtocolError> {
+        if let Some(pin) = self.registry.pin_for_read(id)? {
+            return Ok(pin);
+        }
+        let Some(persistence) = &self.persistence else {
+            return Err(run_not_found(id));
+        };
+        let _archive = self.registry.lock_archive(id).await;
+        if let Some(pin) = self.registry.pin_for_read(id)? {
+            return Ok(pin);
+        }
+        let recovered = persistence
+            .archived_run(persistence::ArchiveKey::Id(id))
+            .await
+            .map_err(|error| persistence_protocol_error(&error))?
+            .ok_or_else(|| run_not_found(id))?;
+        if recovered.info.state.is_running() {
+            return Err(ProtocolError::new(
+                ErrorCode::BackendUnavailable,
+                "live Run has no available native owner",
+            ));
+        }
+        let operation_key = recovered.operation_key.clone();
+        let durable = persistence.archived_run_binding(&recovered);
+        let metadata_owner = durable.metadata_bytes_owner();
+        let run = Run::recover(
+            recovered,
+            durable,
+            self.terminal_publications.clone(),
+            self.qualification_stats.clone(),
+            self.retention_budget.clone(),
+        );
+        self.registry
+            .cache_archive(operation_key, run, metadata_owner);
+        self.registry
+            .pin_for_read(id)?
+            .ok_or_else(|| run_not_found(id))
     }
 
     /// Reclaim one already-terminal, unpinned Run so its retained slot returns.
@@ -3690,16 +3825,16 @@ impl RunManager {
         // Stop already waits for its own publication. Keep this wait for
         // natural exits and older in-flight removal callers; it also releases
         // the pin `validate_removable_entry` requires to be unique.
-        if let Ok(run) = self.pin(id) {
-            run.await_reaped_publication(Instant::now() + TERMINAL_VISIBILITY_GRACE)
-                .await;
-            drop(run);
-        }
+        let (run, archive) = self.pin_for_read(id).await?;
+        run.await_reaped_publication(Instant::now() + TERMINAL_VISIBILITY_GRACE)
+            .await;
+        drop(run);
         let manager = Arc::clone(self);
         let (result_tx, result_rx) = tokio::sync::oneshot::channel();
         thread::Builder::new()
             .name("ctxmux-remove".to_owned())
             .spawn(move || {
+                let _archive = archive;
                 let _ = result_tx.send(manager.remove_persistent(id));
             })
             .map_err(|error| {
@@ -3765,6 +3900,23 @@ impl RunManager {
         Ok(())
     }
 
+    async fn begin_public_stop(
+        self: &Arc<Self>,
+        operation: RecoverableStop,
+    ) -> Result<RecoverableStopFlight, ControlFailure> {
+        let id = operation.id;
+        match self.begin_recoverable_stop(operation) {
+            Err(failure) if failure.error.code == ErrorCode::RunNotFound => {
+                self.public_info(id).await.map_err(control_not_applied)?;
+                Err(control_not_applied(ProtocolError::new(
+                    ErrorCode::InvalidRunState,
+                    format!("cannot control historical Run {id}"),
+                )))
+            }
+            result => result,
+        }
+    }
+
     fn begin_recoverable_stop(
         self: &Arc<Self>,
         operation: RecoverableStop,
@@ -3818,6 +3970,30 @@ impl RunManager {
         let (runs, has_more) = self.registry.list_summaries_after(after, clamped);
         let next_cursor = has_more.then(|| runs.last().map(|run| run.id)).flatten();
         (runs, next_cursor)
+    }
+
+    async fn list_public(
+        &self,
+        after: Option<RunId>,
+        limit: Option<u32>,
+    ) -> Result<(Vec<RunSummary>, Option<RunId>), ProtocolError> {
+        let Some(persistence) = &self.persistence else {
+            return Ok(self.list(after, limit));
+        };
+        let limit = clamp_list_limit(limit);
+        let durable = persistence
+            .archived_summaries(after, limit + 1)
+            .await
+            .map_err(|error| persistence_protocol_error(&error))?;
+        let (resident, _) = self.registry.list_summaries_after(after, limit + 1);
+        let mut rows = std::collections::BTreeMap::new();
+        for run in durable.into_iter().chain(resident) {
+            rows.insert(run.id, run);
+        }
+        let has_more = rows.len() > limit;
+        let runs: Vec<_> = rows.into_values().take(limit).collect();
+        let next_cursor = has_more.then(|| runs.last().map(|run| run.id)).flatten();
+        Ok((runs, next_cursor))
     }
 
     /// Whole-fleet ascending listing used by daemon-internal tests.
@@ -6276,7 +6452,7 @@ impl Run {
     ) -> Result<AttachedSnapshot, persistence::PersistenceError> {
         // Metadata can acquire control locks; do not nest them under output.
         let mut run = self.info();
-        let (mut terminal, mut terminal_restore, resize_revision, head, retained_terminal) = {
+        let (mut terminal, mut terminal_restore, mut resize_revision, head, retained_terminal) = {
             let mut output = self.lock_owner(&self.output);
             let (terminal, restore) = match view {
                 AttachmentView::Terminal => output.terminal_snapshot(self.id),
@@ -6292,6 +6468,21 @@ impl Run {
         };
         if retained_terminal && view == AttachmentView::Terminal && self.native_runs.is_some() {
             self.start_retained_terminal();
+        }
+        if matches!(terminal, TerminalContinuation::Unavailable { .. }) {
+            let durable = self.lock_owner(&self.persistence).active().cloned();
+            if let Some(durable) = durable
+                && let Some((saved, oldest)) = durable.archived_terminal_checkpoint(self.id).await?
+            {
+                match saved.archived_continuation(self.id, oldest, head) {
+                    Ok((continuation, restore, revision)) => {
+                        terminal = continuation;
+                        terminal_restore = restore;
+                        resize_revision = revision;
+                    }
+                    Err(reason) => terminal = TerminalContinuation::Unavailable { reason },
+                }
+            }
         }
         let replay_start = match &terminal {
             TerminalContinuation::BasicVt { checkpoint, .. } => checkpoint.through_byte,
@@ -8084,7 +8275,7 @@ async fn handle_recoverable_stop_attachment(
     after_byte: u64,
     request_permit: UpgradeRequestPermit,
 ) -> Result<(), ConnectionError> {
-    let flight = match manager.begin_recoverable_stop(operation) {
+    let flight = match manager.begin_public_stop(operation).await {
         Ok(flight) => flight,
         Err(failure) => {
             send(
@@ -8295,10 +8486,10 @@ async fn execute_request(
             })
         }
         Request::ObserveCreation { operation_key } => Ok(Response::CreationObservation {
-            observation: manager.registry.observe_creation(&operation_key)?,
+            observation: manager.observe_creation(&operation_key).await?,
         }),
         Request::ObserveForeground { run_id } => {
-            let run = manager.pin(run_id)?;
+            let (run, _archive) = manager.pin_for_read(run_id).await?;
             let (observation, permit) = manager
                 .foreground_observations
                 .observe(run)
@@ -8307,9 +8498,12 @@ async fn execute_request(
             *foreground_bytes = permit;
             Ok(Response::ForegroundObservation { observation })
         }
-        Request::ObserveStorage { id } => Ok(Response::StorageObservation {
-            observation: manager.pin(id)?.storage_observation(manager.resources),
-        }),
+        Request::ObserveStorage { id } => {
+            let (run, _archive) = manager.pin_for_read(id).await?;
+            let observation = run.storage_observation(manager.resources);
+            drop(run);
+            Ok(Response::StorageObservation { observation })
+        }
         Request::Diagnostics {} => Ok(Response::Diagnostics {
             diagnostics: diagnostics::snapshot(),
         }),
@@ -8354,19 +8548,19 @@ async fn execute_request(
                 .await?,
         }),
         Request::List { after, limit } => {
-            let (runs, next_cursor) = manager.list(after, limit);
+            let (runs, next_cursor) = manager.list_public(after, limit).await?;
             Ok(Response::Runs { runs, next_cursor })
         }
         Request::Status { id } => Ok(Response::Status {
-            run: manager.info(id)?,
+            run: manager.public_info(id).await?,
         }),
         Request::Remove { id } => {
             manager.remove(id).await?;
             Ok(Response::Removed { id })
         }
         Request::Input { id, data } => {
-            let run = match manager.pin(id) {
-                Ok(run) => run,
+            let (_archive, run) = match manager.pin_for_read(id).await {
+                Ok((run, archive)) => (archive, run),
                 Err(error) => {
                     return Ok(Response::ControlRejected {
                         failure: control_not_applied(error),
@@ -8379,8 +8573,8 @@ async fn execute_request(
             recoverable_input_response(manager, operation).await
         }
         Request::Resize { id, size } => {
-            let run = match manager.pin(id) {
-                Ok(run) => run,
+            let (_archive, run) = match manager.pin_for_read(id).await {
+                Ok((run, archive)) => (archive, run),
                 Err(error) => {
                     return Ok(Response::ControlRejected {
                         failure: control_not_applied(error),
@@ -8390,8 +8584,8 @@ async fn execute_request(
             Ok(short_control_response(&run, run.resize_async(size).await))
         }
         Request::Signal { id, signal } => {
-            let run = match manager.pin(id) {
-                Ok(run) => run,
+            let (_archive, run) = match manager.pin_for_read(id).await {
+                Ok((run, archive)) => (archive, run),
                 Err(error) => {
                     return Ok(Response::ControlRejected {
                         failure: control_not_applied(error),
@@ -8422,8 +8616,8 @@ async fn recoverable_input_response(
             )),
         });
     }
-    let run = match manager.pin(operation.id) {
-        Ok(run) => run,
+    let (_archive, run) = match manager.pin_for_read(operation.id).await {
+        Ok((run, archive)) => (archive, run),
         Err(error) => {
             return Ok(Response::ControlRejected {
                 failure: control_not_applied(error),
@@ -8443,7 +8637,7 @@ async fn recoverable_stop_response(
     manager: &Arc<RunManager>,
     operation: RecoverableStop,
 ) -> Result<Response, ProtocolError> {
-    let flight = match manager.begin_recoverable_stop(operation) {
+    let flight = match manager.begin_public_stop(operation).await {
         Ok(flight) => flight,
         Err(failure) => return Ok(Response::ControlRejected { failure }),
     };
@@ -8465,6 +8659,10 @@ fn short_control_response(run: &Run, result: ControlResult) -> Response {
         },
         Err(failure) => Response::ControlRejected { failure },
     }
+}
+
+fn run_not_found(id: RunId) -> ProtocolError {
+    ProtocolError::new(ErrorCode::RunNotFound, format!("Run {id} does not exist"))
 }
 
 async fn run_blocking_tmux_operation<T>(
