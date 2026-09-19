@@ -38,8 +38,9 @@ The output contains aggregate numeric facts, not Run IDs, terminal bytes,
 commands, machine paths or wall-clock times. Write it outside the observed
 Runtime directory. The collector rejects an existing output to preserve prior
 observations, uses SQLite read-only/WAL visibility, closes each observation
-connection, and never checkpoints or mutates the Runtime. It supports the
-current schema-6 layout only; another schema is unqualified, not called corrupt.
+connection, and never checkpoints or mutates the Runtime. The census and
+optional head sampler cover the historical SQLite schema 6 and 7 layouts.
+Schema 8 stores packed replay groups and requires its own verified observer.
 The optional observation is committed head movement, not read demand, service
 health, producer rate or exact-source performance. Extent histograms describe
 stored records, not PTY reads. Physical file stats are not atomic with SQL.
