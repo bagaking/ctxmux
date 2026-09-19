@@ -400,21 +400,21 @@ impl<T> HandoffManifest<T> {
                 .validate_with_resources(self.resources)
                 .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
         }
-        let control_bytes = self
+        // Neither lane can borrow from the other. Restoring a full Input
+        // ledger must leave the independently funded Stop owner available.
+        let input_bytes = self
             .input_states()
-            .fold(0_u64, |total, state| {
-                total.saturating_add(state.control_memory_bytes())
-            })
-            .saturating_add(
-                self.stop_operations
-                    .iter()
-                    .map(HandoffStopOperation::control_memory_bytes)
-                    .sum::<u64>(),
-            );
-        if control_bytes > self.resources.control_state_bytes {
+            .map(HandoffInputState::control_memory_bytes)
+            .fold(0_u64, u64::saturating_add);
+        let stop_bytes = self
+            .stop_operations
+            .iter()
+            .map(HandoffStopOperation::control_memory_bytes)
+            .fold(0_u64, u64::saturating_add);
+        if input_bytes.max(stop_bytes) > self.resources.control_state_bytes {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
-                "handoff control state exceeds the preserved runtime policy",
+                "handoff Input or Stop state exceeds its preserved runtime policy",
             ));
         }
         let mut stop_runs = HashSet::new();
@@ -1088,15 +1088,16 @@ mod tests {
         let original = manifest.clone();
         let complete = diagnostic.len() * 3;
         assert_eq!(manifest.diagnostic_bytes(), complete);
-        let funded = manifest
+        let input_bytes = manifest
             .input_states()
             .map(HandoffInputState::control_memory_bytes)
-            .sum::<u64>()
-            + manifest
-                .stop_operations
-                .iter()
-                .map(HandoffStopOperation::control_memory_bytes)
-                .sum::<u64>();
+            .sum::<u64>();
+        let stop_bytes = manifest
+            .stop_operations
+            .iter()
+            .map(HandoffStopOperation::control_memory_bytes)
+            .sum::<u64>();
+        let funded = input_bytes.max(stop_bytes);
         manifest.resources.control_state_bytes = funded - 1;
         let mut file = tempfile::tempfile().unwrap();
         assert!(manifest.write_preflight(&mut file).is_err());
@@ -1107,6 +1108,23 @@ mod tests {
         let restored =
             read_manifest(OwnedFd::from(file), manifest.resources.handoff_bytes).unwrap();
         assert_eq!(restored, manifest);
+        for (only_input, limit) in [(true, input_bytes), (false, stop_bytes)] {
+            let mut isolated = manifest.clone();
+            if only_input {
+                isolated.stop_operations.clear();
+            } else {
+                isolated.runs.clear();
+            }
+            isolated.resources.control_state_bytes = limit - 1;
+            let mut file = tempfile::tempfile().unwrap();
+            assert!(isolated.write_preflight(&mut file).is_err());
+            isolated.resources.control_state_bytes = limit;
+            isolated.write_preflight(&mut file).unwrap();
+            assert_eq!(
+                read_manifest(file.into(), isolated.resources.handoff_bytes).unwrap(),
+                isolated
+            );
+        }
     }
 
     #[test]
