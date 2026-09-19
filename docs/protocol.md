@@ -1252,8 +1252,11 @@ recovers with its head equal to the saved floor. Each group can be decoded,
 rewritten, or removed independently. The writer syncs Raw before SQLite commits
 the group, floor changes and any terminal transition.
 
-The daemon verifies referenced file ranges at cold startup. It truncates only
-unreferenced tails and removes only unreferenced files. When compaction is
+The daemon verifies referenced file ranges at cold startup. Only committed
+coordinates contribute replay bytes or advance the Raw write cursor. A proven
+duplicate left by a retried copy contributes neither bytes nor a logical Gap.
+The daemon truncates only unreferenced tails and removes only unreferenced
+files. When compaction is
 funded, a synced fresh file becomes active and the actor relocates eligible
 groups in bounded transactions. Moving Raw preserves the original logical
 order. The active file may receive fresh output while older groups are moved.

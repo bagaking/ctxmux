@@ -1,6 +1,6 @@
 //! Durable replay coordinates. One independently decodable row per Raw sync.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, fs::File, os::unix::fs::FileExt, path::Path};
 
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -210,10 +210,65 @@ pub(super) fn replace(
     Ok(())
 }
 
-/// Visit groups in the order of original publication. Only a frozen file can
-/// contain physical holes left by replacement or withdrawal of former groups.
+/// A retried compacting copy can leave its first, uncommitted write before
+/// the indexed copy. Prove the entire batch against whole, contiguous groups.
+/// No orphan byte ever supplies a Run's history or offsets.
+fn repeated_copy(
+    path: &Path,
+    end: u64,
+    following: &[(u64, u64)],
+) -> Result<bool, PersistenceError> {
+    let start = following[0].0;
+    let bytes = start - end;
+    if bytes > replay_coordinates::MAX_TRANSACTION_PAYLOAD_BYTES as u64 {
+        return Ok(false);
+    }
+    let through = start + bytes;
+    let mut cursor = start;
+    for &(from, to) in following {
+        if from != cursor || to > through {
+            return Ok(false);
+        }
+        cursor = to;
+        if cursor == through {
+            break;
+        }
+    }
+    if cursor != through {
+        return Ok(false);
+    }
+
+    super::validate_state_file(path)?;
+    let file = File::open(path).map_err(|error| PersistenceError::io(path, error))?;
+    if file
+        .metadata()
+        .map_err(|error| PersistenceError::io(path, error))?
+        .len()
+        < through
+    {
+        return Ok(false);
+    }
+    let mut orphan = [0; 8192];
+    let mut indexed = [0; 8192];
+    let mut offset = 0;
+    while offset < bytes {
+        let len = usize::try_from((bytes - offset).min(orphan.len() as u64)).expect("bounded read");
+        file.read_exact_at(&mut orphan[..len], end + offset)
+            .and_then(|()| file.read_exact_at(&mut indexed[..len], start + offset))
+            .map_err(|error| PersistenceError::io(path, error))?;
+        if orphan[..len] != indexed[..len] {
+            return Ok(false);
+        }
+        offset += len as u64;
+    }
+    Ok(true)
+}
+
+/// Visit groups in original publication order. Frozen files may have holes
+/// from replacement or withdrawal. Active placement needs an exact proof.
 pub(super) fn scan(
     connection: &Connection,
+    replay_dir: &Path,
     active: &str,
     mut known_slot: impl FnMut(u64) -> bool,
     mut visit: impl FnMut(&Group, Vec<replay_coordinates::Position>) -> Result<(), PersistenceError>,
@@ -257,9 +312,10 @@ pub(super) fn scan(
     spans.into_iter().map(|(generation, mut spans)| {
         spans.sort_unstable();
         let mut end = 0;
-        for (start, through) in spans {
+        for (index, &(start, through)) in spans.iter().enumerate() {
             let placed = start == end || start == aligned_payload_start(end, through - start);
-            if start < end || (generation == active && !placed) {
+            if start < end || (generation == active && !placed
+                && !repeated_copy(&replay_dir.join(active), end, &spans[index..])?) {
                 return Err(PersistenceError::Corrupt(format!(
                     "replay file {generation:?} has an invalid range at [{start}, {through}) after {end}"
                 )));

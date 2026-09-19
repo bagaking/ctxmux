@@ -959,11 +959,23 @@ attach, and Level A fork; input, resize, stop, and recovered Level B fork fail
 explicitly. The replacement daemon never opens, adopts, attaches to, or signals
 a PID from durable metadata.
 
-The writer starts a Raw group at the current end or at the next 4 KiB
+The active Raw write cursor is the highest committed physical end in the
+actor's verified coordinate index, initially zero. A short file is corruption.
+A failed write can leave a longer file. Before reusing that suffix, the actor
+requires a settled transaction, the original file identity and an unchanged
+external SQLite data version under writer exclusion. The normal append path
+needs no additional SQL scan. A group starts at the cursor or the next 4 KiB
 format boundary when that avoids touching a block from the preceding group.
-The index records the exact physical positions. Active replay geometry permits
-only the corresponding alignment gaps. Compaction packs retained Raw densely
-and voluntary packing must reclaim at least as much space as it copies.
+Compaction packs retained Raw densely and voluntary packing must reclaim at
+least as much space as it copies.
+
+A retried copy can leave an unindexed span before the committed batch. Cold
+validation accepts such a span in the active file only when it fits one Raw
+transaction and is byte-identical to the contiguous whole groups immediately
+following it. Comparison uses fixed buffers and reads only the suspect span
+and its indexed counterpart. No unindexed byte enters the replay window.
+Other unexplained active gaps, overlaps, short files and discontinuous logical
+windows fail validation. Frozen files can have holes from group relocation.
 
 One confirmed group row stores a canonical unsigned variable-length physical
 start followed by a single checksummed Zstd frame of coordinates. The Raw

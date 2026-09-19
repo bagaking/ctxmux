@@ -117,6 +117,7 @@ pub(super) fn recover_checked(
     let mut file_names = HashMap::<String, Arc<str>>::new();
     replay.physical_ends = replay_groups::scan(
         connection,
+        replay_dir,
         active,
         |slot| known_slots.contains(&slot),
         |group, positions| {
@@ -342,6 +343,46 @@ mod tests {
             recover(&connection, root.path(), "active.bin"),
             Err(PersistenceError::Corrupt(message)) if message.contains("UnknownSlot(2)")
         ));
+    }
+
+    #[test]
+    fn replay_commit_boundary_requires_complete_adjacent_identical_groups() {
+        let root = tempfile::tempdir().unwrap();
+        let connection = Connection::open_in_memory().unwrap();
+        create_store(&connection);
+        let file = "active.bin";
+        let path = root.path().join(file);
+        let len = 16_385;
+        let mut bytes = vec![b'x'; 2 + 2 * len];
+        let start = 2 + len as u64;
+        raw(root.path(), file, &bytes);
+        group(&connection, 1, file, 0, &[extent(1, 2, 2)]);
+        group(&connection, 2, file, start, &[extent(1, 4, len as u64)]);
+        let confirmed = recover(&connection, root.path(), file).unwrap();
+        assert_eq!(confirmed.window(1), Some((4 + len as u64, 2, true)));
+        assert_eq!(confirmed.physical_ends[file], bytes.len() as u64);
+
+        // A mismatch beyond the first comparison buffer must be detected.
+        bytes[1 + len] = b'y';
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(matches!(
+            recover(&connection, root.path(), file),
+            Err(PersistenceError::Corrupt(_))
+        ));
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        bytes[1 + len] = b'x';
+        std::fs::write(&path, &bytes).unwrap();
+        // Identical payload alone does not prove placement. Neither a partial
+        // duplicate nor overlapping coordinates may be used.
+        for invalid in [start - 1, 1] {
+            let old = replay_groups::read_exact(&connection, 2).unwrap().unwrap();
+            replay_groups::replace(&connection, &old, None).unwrap();
+            group(&connection, 2, file, invalid, &[extent(1, 4, len as u64)]);
+            assert!(matches!(
+                recover(&connection, root.path(), file),
+                Err(PersistenceError::Corrupt(_))
+            ));
+        }
     }
 
     #[test]

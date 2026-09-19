@@ -4940,6 +4940,9 @@ impl StartupBatch<'_> {
 
 struct StateStore {
     packed: packed_replay::PackedReplay,
+    // Changes only for another SQLite connection's commits. Tail repair
+    // must still be acting on the projection this owner validated at open.
+    replay_data_version: i64,
     recovered_output_debt: HashMap<RunId, (OutputReplay, Arc<AtomicU64>)>,
     recovered_output_through: HashMap<RunId, u64>,
     published_output: Arc<Mutex<crate::published_output::PublishedOutput>>,
@@ -5795,6 +5798,7 @@ impl StateStore {
         .map_err(|error| PersistenceError::io(state_dir, error))?;
         let mut store = Self {
             packed,
+            replay_data_version: validated_replay.data_version,
             published_output: Arc::new(Mutex::new(published_output)),
             recovered_output_debt: HashMap::new(),
             recovered_output_through: HashMap::new(),
@@ -8126,11 +8130,9 @@ impl StateStore {
         if shutdown.is_some_and(|flag| flag.load(Ordering::Acquire)) {
             return Err(PersistenceError::ActorStopped);
         }
-        let replay_dir = self.replay_dir.clone();
-        let replay_file = self.replay_file.clone();
         let effective = self.effective_storage_policy();
-        let path = replay_dir.join(&replay_file);
-        let mut writer = ReplayFileWriter::open(&replay_dir, &replay_file)?;
+        let mut writer = self.replay_writer()?;
+        let path = writer.path();
         let before = writer.next_offset;
         #[cfg(test)]
         {
@@ -8886,16 +8888,26 @@ impl StateStore {
         &self,
         validated: ValidatedReplayFiles,
     ) -> Result<bool, PersistenceError> {
+        self.with_replay_exclusion(validated.data_version, || {
+            self.normalize_referenced_replay_files(validated.referenced)
+        })
+    }
+
+    fn with_replay_exclusion<T>(
+        &self,
+        data_version: i64,
+        cleanup: impl FnOnce() -> Result<T, PersistenceError>,
+    ) -> Result<T, PersistenceError> {
         self.connection
             .execute_batch("BEGIN IMMEDIATE")
             .map_err(|error| PersistenceError::database_at(&self.connection, error))?;
         let result = (|| {
-            if read_data_version(&self.connection)? != validated.data_version {
+            if read_data_version(&self.connection)? != data_version {
                 return Err(PersistenceError::Mutation(
                     "persistent database changed after startup replay validation".to_owned(),
                 ));
             }
-            self.normalize_referenced_replay_files(validated.referenced)
+            cleanup()
         })();
         // This transaction has no durable SQL writes. Rollback releases the
         // writer exclusion on both success and failure without publishing a WAL.
@@ -8905,6 +8917,45 @@ impl StateStore {
             (Err(error), Ok(())) | (Ok(_), Err(error)) => Err(error),
             (Err(error), Err(rollback_error)) => Err(combine_errors(&error, &rollback_error)),
         }
+    }
+
+    /// A failed rollback can leave a synced copy past the published end.
+    /// Neither ordinary output nor a retrying compactor may make it interior.
+    fn replay_writer(&self) -> Result<ReplayFileWriter, PersistenceError> {
+        if self.unresolved.is_some()
+            || self.unresolved_start.is_some()
+            || !self.connection.is_autocommit()
+        {
+            return Err(PersistenceError::Mutation(
+                "original transaction must settle before another replay write".to_owned(),
+            ));
+        }
+        let &committed = self
+            .packed
+            .physical_ends
+            .get(&self.replay_file)
+            .ok_or_else(|| {
+                PersistenceError::Corrupt("missing active replay generation".to_owned())
+            })?;
+        let (writer, actual) = ReplayFileWriter::open(
+            &self.replay_dir,
+            &self.replay_file,
+            committed,
+            self.recovery_identity[3],
+        )?;
+        if actual < committed {
+            return Err(PersistenceError::Corrupt(
+                "active replay file is shorter than its committed coordinates".to_owned(),
+            ));
+        }
+        if actual > committed {
+            self.upgrade_audit.cancel(true);
+            self.with_replay_exclusion(self.replay_data_version, || {
+                self.validate_recovery_identity()?;
+                writer.rollback_to(committed)
+            })?;
+        }
+        Ok(writer)
     }
 
     fn normalize_referenced_replay_files(
@@ -9521,7 +9572,7 @@ impl StateStore {
                 .max(1);
         let mut committed_batches = 0;
         loop {
-            let mut writer = ReplayFileWriter::open(&self.replay_dir, &self.replay_file)?;
+            let mut writer = self.replay_writer()?;
             let before = writer.next_offset;
             let mut through = self.compaction_cursor;
             let mut moves = Vec::new();
@@ -9553,9 +9604,8 @@ impl StateStore {
             })();
             let copied_tail_start =
                 (writer.next_offset > before || staged.is_err()).then_some(before);
-            drop(writer);
             if let Err(error) = staged {
-                truncate_replay_tail(&target_path, before)?;
+                writer.rollback_to(before)?;
                 return Err(error);
             }
             let Some(first) = moves.first() else {
@@ -9614,7 +9664,7 @@ impl StateStore {
                 }
                 Ok(false) => {
                     if let Some(start) = copied_tail_start {
-                        truncate_replay_tail(&target_path, start)?;
+                        writer.rollback_to(start)?;
                     }
                     if row_limit == 1 {
                         return Err(PersistenceError::ResourcePressure(
@@ -9633,7 +9683,7 @@ impl StateStore {
                             moves,
                         };
                     } else if let Some(start) = copied_tail_start {
-                        truncate_replay_tail(&target_path, start)?;
+                        writer.rollback_to(start)?;
                     }
                     return Err(error);
                 }
@@ -10813,7 +10863,12 @@ impl Drop for ReplayGenerationGuard {
 }
 
 impl ReplayFileWriter {
-    fn open(dir: &Path, file_name: &str) -> Result<Self, PersistenceError> {
+    fn open(
+        dir: &Path,
+        file_name: &str,
+        next_offset: u64,
+        identity: (u64, u64),
+    ) -> Result<(Self, u64), PersistenceError> {
         validate_replay_file_name(file_name)?;
         let path = dir.join(file_name);
         match fs::symlink_metadata(&path) {
@@ -10828,19 +10883,26 @@ impl ReplayFileWriter {
             .open(&path)
             .map_err(|source| PersistenceError::io(&path, source))?;
         validate_state_file(&path)?;
-        let next_offset = file
+        let metadata = file
             .metadata()
-            .map_err(|source| PersistenceError::io(&path, source))?
-            .len();
-        Ok(Self {
-            dir: dir.to_path_buf(),
-            file_name: file_name.to_owned(),
-            file,
-            next_offset,
-            unsynced: false,
-            #[cfg(test)]
-            test_hooks: None,
-        })
+            .map_err(|source| PersistenceError::io(&path, source))?;
+        if (metadata.dev(), metadata.ino()) != identity {
+            return Err(PersistenceError::Corrupt(
+                "original replay file changed during open".to_owned(),
+            ));
+        }
+        Ok((
+            Self {
+                dir: dir.to_path_buf(),
+                file_name: file_name.to_owned(),
+                file,
+                next_offset,
+                unsynced: false,
+                #[cfg(test)]
+                test_hooks: None,
+            },
+            metadata.len(),
+        ))
     }
 
     fn append(&mut self, data: &[u8]) -> Result<u64, PersistenceError> {
@@ -12774,6 +12836,133 @@ mod tests {
     }
 
     #[test]
+    fn replay_commit_boundary_compaction_reuses_an_abandoned_copy() {
+        let temp = TempDir::new().unwrap();
+        let dir = temp.path().join("state");
+        let mut store = startup_replay_summary_fixture(&dir, 3);
+        let path = store.replay_dir.join(&store.replay_file);
+        // The previous copy reached Raw sync, but its SQL changes and tail
+        // cleanup did not survive. Retry it under the same actor.
+        let expected = [b'x'; 12].into_iter().chain([b'y'; 12]).collect::<Vec<_>>();
+        fs::write(&path, &expected).unwrap();
+        fs::File::open(&path).unwrap().sync_all().unwrap();
+        assert!(store.compact_source(STARTUP_FIXTURE_FROZEN, None).unwrap());
+        assert_eq!(fs::read(&path).unwrap(), expected);
+        assert_eq!(store.packed.physical_ends[&store.replay_file], 24);
+        drop(store);
+        let (_store, recovered) = StateStore::open(
+            &dir,
+            &AdmissionLimits::OPERATIONAL,
+            None,
+            Arc::new(PersistenceTestHooks::default()),
+        )
+        .unwrap();
+        assert_eq!(recovered.len(), 2);
+    }
+
+    #[test]
+    fn replay_commit_boundary_append_reuses_only_the_unpublished_suffix() {
+        let temp = TempDir::new().unwrap();
+        let dir = temp.path().join("state");
+        let hooks = Arc::new(PersistenceTestHooks::default());
+        let (mut store, _) = StateStore::open(
+            &dir,
+            &AdmissionLimits::OPERATIONAL,
+            None,
+            Arc::clone(&hooks),
+        )
+        .unwrap();
+        let [id, _] = insert_valid_replay_test_runs(&mut store);
+        let head = Arc::new(AtomicU64::new(0));
+        let offer = |start, data: &[u8]| (id, replay(vec![chunk(start, data)]), Arc::clone(&head));
+        store.append_batch(&[offer(0, b"left")]).unwrap();
+        let path = store.replay_dir.join(&store.replay_file);
+        fs::write(&path, b"leftdiscarded").unwrap();
+        store.append_batch(&[offer(4, b"right")]).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"leftright");
+        assert_eq!(head.load(Ordering::Acquire), 9);
+        drop(store);
+        let (store, _) =
+            StateStore::open(&dir, &AdmissionLimits::OPERATIONAL, None, hooks).unwrap();
+        assert_eq!(
+            ctxmux_client::replay_bytes(&store.read_packed_page(id, 0, 9).unwrap().chunks),
+            b"leftright"
+        );
+    }
+
+    #[test]
+    fn replay_commit_boundary_short_file_cannot_be_filled_by_later_output() {
+        let temp = TempDir::new().unwrap();
+        let (mut store, _) = StateStore::open(
+            &temp.path().join("state"),
+            &AdmissionLimits::OPERATIONAL,
+            None,
+            Arc::new(PersistenceTestHooks::default()),
+        )
+        .unwrap();
+        let [id, _] = insert_valid_replay_test_runs(&mut store);
+        let head = Arc::new(AtomicU64::new(0));
+        let offer = |start, data: &[u8]| (id, replay(vec![chunk(start, data)]), Arc::clone(&head));
+        store.append_batch(&[offer(0, b"left")]).unwrap();
+        let path = store.replay_dir.join(&store.replay_file);
+        fs::write(&path, b"le").unwrap();
+        assert!(matches!(
+            store.append_batch(&[offer(4, b"right")]),
+            Err(PersistenceError::Corrupt(_))
+        ));
+        assert_eq!(fs::read(&path).unwrap(), b"le");
+        assert_eq!(head.load(Ordering::Acquire), 4);
+    }
+
+    #[test]
+    fn replay_commit_boundary_checks_only_the_tail_under_the_original_owner() {
+        for count in [4, 4096] {
+            let temp = TempDir::new().unwrap();
+            let store = seed_startup_replay_summary(&temp.path().join("state"), count, 0, false);
+            let path = store.replay_dir.join(&store.replay_file);
+            let end = u64::try_from(count * 4).unwrap();
+            let steps = count_sql_steps(&store.connection);
+            let wal = file_len(&store.wal_path).unwrap();
+            assert_eq!(file_len(&path).unwrap(), end + 4);
+            assert_eq!(store.replay_writer().unwrap().next_offset, end);
+            assert_eq!(file_len(&path).unwrap(), end);
+            assert_eq!(file_len(&store.wal_path).unwrap(), wal);
+            assert!(
+                steps.swap(0, Ordering::Relaxed) < 128,
+                "tail repair cannot scan {count} groups"
+            );
+            assert_eq!(store.replay_writer().unwrap().next_offset, end);
+            assert_eq!(steps.load(Ordering::Relaxed), 0, "normal open needs no SQL");
+            store
+                .connection
+                .progress_handler(0, None::<fn() -> bool>)
+                .unwrap();
+
+            // A different writer changed the validated database. Even when
+            // the original Raw inode survives, tail ownership is no longer proven.
+            OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_len(end + 4)
+                .unwrap();
+            Connection::open(&store.database_path)
+                .unwrap()
+                .execute(
+                    "UPDATE runtime_meta SET current_epoch=?1",
+                    [uuid::Uuid::new_v4().to_string()],
+                )
+                .unwrap();
+            assert!(matches!(
+                store.replay_writer(),
+                Err(PersistenceError::Mutation(_))
+            ));
+            assert_eq!(file_len(&path).unwrap(), end + 4);
+            assert!(store.connection.is_autocommit());
+        }
+    }
+
+    #[test]
     fn startup_geometry_rejects_a_hole_in_the_active_generation() {
         let temp = TempDir::new().unwrap();
         let dir = temp.path().join("state");
@@ -12850,18 +13039,7 @@ mod tests {
             let orphan = store.replay_dir.join("replay-unreferenced.bin");
             fs::write(&orphan, b"unreferenced").unwrap();
             let wal_before = file_len(&store.wal_path).unwrap();
-            let steps = Arc::new(AtomicU64::new(0));
-            let observed = Arc::clone(&steps);
-            store
-                .connection
-                .progress_handler(
-                    1,
-                    Some(move || {
-                        observed.fetch_add(1, Ordering::Relaxed);
-                        false
-                    }),
-                )
-                .unwrap();
+            let steps = count_sql_steps(&store.connection);
             assert!(store.normalize_validated_replay_files(validated).unwrap());
             store
                 .connection
@@ -14223,8 +14401,7 @@ mod tests {
         let mut view =
             packed_replay::recover(&store.connection, &store.replay_dir, &store.replay_file)
                 .unwrap();
-        let mut writer =
-            super::ReplayFileWriter::open(&store.replay_dir, &store.replay_file).unwrap();
+        let mut writer = store.replay_writer().unwrap();
 
         let first_output = replay(vec![chunk(0, b"a\x00bc")]);
         let second_output = replay(vec![chunk(0, b"x\xffy")]);
@@ -14986,7 +15163,7 @@ mod tests {
         for extents in [256, 32_768] {
             let (_temp, store, id, floor, bytes) = replay_range_fixture(extents);
             let slot = store.replay_owner_slot(id).unwrap();
-            let steps = count_retirement_steps(&store.connection);
+            let steps = count_sql_steps(&store.connection);
             let head = floor + u64::try_from(bytes.len()).unwrap();
             let from = head - 13;
             let to = head - 2;
@@ -15067,7 +15244,7 @@ mod tests {
         }
     }
 
-    fn count_retirement_steps(connection: &Connection) -> Arc<AtomicU64> {
+    fn count_sql_steps(connection: &Connection) -> Arc<AtomicU64> {
         let steps = Arc::new(AtomicU64::new(0));
         let observed = Arc::clone(&steps);
         connection
@@ -17149,12 +17326,11 @@ mod tests {
         let base_len = file_len(&replay_path).expect("measure empty replay generation");
         {
             let slot = store.replay_owner_slot(id).unwrap();
+            let mut writer = store.replay_writer().unwrap();
             let transaction = store
                 .connection
                 .transaction()
                 .expect("start replay rollback transaction");
-            let mut writer =
-                super::ReplayFileWriter::open(&store.replay_dir, &store.replay_file).unwrap();
             let offered = replay(vec![chunk(0, b"tail must not become durable")]);
             let mut plan = super::replay_append::RunAppend::new(id, slot, 0, 0, false);
             plan.offer(&offered, |_, _| panic!("fresh chunk reads no history"))

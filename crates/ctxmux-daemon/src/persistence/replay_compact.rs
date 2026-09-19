@@ -238,7 +238,9 @@ mod tests {
         };
         let mut input = BufReader::new(File::open(&source_path).unwrap());
         let mut input_offset = 0;
-        let mut writer = ReplayFileWriter::open(directory.path(), target_name).unwrap();
+        let identity = crate::persistence::path_identity(&target_path).unwrap();
+        let (mut writer, _) =
+            ReplayFileWriter::open(directory.path(), target_name, 37, identity).unwrap();
         let moved = GroupMove::copy(
             group,
             &replay,
