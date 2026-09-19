@@ -921,7 +921,7 @@ history Gap nor invalidates an intact live terminal model that has consumed
 every ordered PTY byte. Actual
 source discontinuity still discards that model; a missing model is not rebuilt
 from a later screen or guessed state. Startup performs journal
-recovery and exact schema/application validation against the schema-8 format
+recovery and exact schema/application validation against the schema-9 format
 envelope, then uses bounded, restartable page-admitted transactions to
 reconcile old running rows, preserve valid retained history under the configured policy, and finally
 finish serving-epoch publication. Only after operational revalidation can the daemon
@@ -929,6 +929,12 @@ publish its socket. Recovered exited or interrupted Runs support list, status, r
 attach, and Level A fork; input, resize, stop, and recovered Level B fork fail
 explicitly. The replacement daemon never opens, adopts, attaches to, or signals
 a PID from durable metadata.
+
+The writer starts a Raw group at the current end or at the next 4 KiB
+format boundary when that avoids touching a block from the preceding group.
+The index records the exact physical positions. Active replay geometry permits
+only the corresponding alignment gaps. Compaction packs retained Raw densely
+and voluntary packing must reclaim at least as much space as it copies.
 
 The persistence actor derives its replay lookup from the confirmed owner
 bindings, retention floors and packed groups. Bounded reads, startup hot-tail

@@ -63,13 +63,19 @@ impl ReplayCommit {
         let group = if positions.is_empty() {
             None
         } else {
-            let coordinates = encode(
-                writer.next_offset,
-                positions.iter().map(|position| position.logical),
-            )
-            .map_err(|error| {
-                PersistenceError::Mutation(format!("cannot encode replay group: {error:?}"))
+            let start =
+                replay_groups::aligned_payload_start(writer.next_offset, next - writer.next_offset);
+            let padding = start - writer.next_offset;
+            next = next.checked_add(padding).ok_or_else(|| {
+                PersistenceError::Mutation("aligned replay file length overflows".to_owned())
             })?;
+            for position in &mut positions {
+                position.physical += padding;
+            }
+            let coordinates = encode(start, positions.iter().map(|position| position.logical))
+                .map_err(|error| {
+                    PersistenceError::Mutation(format!("cannot encode replay group: {error:?}"))
+                })?;
             Some(Group {
                 ordinal,
                 generation: writer.file_name.clone(),
@@ -110,7 +116,8 @@ impl ReplayCommit {
         runs: &[RunAppend<'_>],
     ) -> Result<(), PersistenceError> {
         if let Some(group) = &self.group {
-            let bytes = usize::try_from(group.physical_end - writer.next_offset)
+            let start = self.positions[0].physical;
+            let bytes = usize::try_from(group.physical_end - start)
                 .expect("a replay commit fits its existing payload bound");
             let mut payload = Vec::with_capacity(bytes);
             for run in runs {
@@ -118,7 +125,7 @@ impl ReplayCommit {
                     payload.extend_from_slice(slice.data);
                 }
             }
-            writer.append(&payload)?;
+            writer.append_at(start, &payload)?;
             if writer.next_offset != group.physical_end {
                 return Err(PersistenceError::Mutation(
                     "staged replay length changed".to_owned(),

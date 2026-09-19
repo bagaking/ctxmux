@@ -3,7 +3,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, BufReader, Read, Seek, SeekFrom, Write},
     os::fd::{AsRawFd, OwnedFd, RawFd},
-    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+    os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex,
@@ -41,7 +41,7 @@ mod replay_groups;
 mod replay_index;
 mod replay_write;
 
-const SCHEMA_VERSION: i64 = 8;
+const SCHEMA_VERSION: i64 = 9;
 const DELETE_EXACT_TERMINAL_RUN: &str =
     "DELETE FROM runs WHERE id=?1 AND creation_key=?2 COLLATE BINARY
      AND metadata_bytes=?3 AND state_kind!='running'
@@ -5411,14 +5411,18 @@ impl StateStore {
     /// Fund one append and, if it needs space, give the original offer back
     /// to the actor after one confirmed maintenance turn.
     fn prepare_replay_turn(&mut self, payload: u64) -> Result<bool, PersistenceError> {
+        let payload = replay_groups::max_reserved_bytes(payload);
         let funding = self.observe_storage_funding(payload)?;
         if payload == 0 {
             return Ok(true);
         }
         let aggregate = self.effective_storage_policy().durable_replay_bytes;
-        let allowance = aggregate
-            .saturating_mul(3)
-            .saturating_add(MAX_TRANSACTION_PAYLOAD_BYTES as u64);
+        let allowance =
+            aggregate
+                .saturating_mul(3)
+                .saturating_add(replay_groups::max_reserved_bytes(
+                    MAX_TRANSACTION_PAYLOAD_BYTES as u64,
+                ));
         let needs_space = funding.compact || funding.physical.saturating_add(payload) > allowance;
         if needs_space && self.compaction_sources_pending.is_empty() {
             let retained = self.packed.index.retained_bytes();
@@ -9090,12 +9094,12 @@ impl StateStore {
                 return Ok(());
             }
             let indexed = self.packed.index.retained_bytes();
-            // Compaction must reclaim meaningful space. A small test/operator
-            // trigger can sit below the retained window; copying that same
-            // live window on every append would spend I/O without reclaiming it.
+            // Optional compaction must retire at least as many bytes as
+            // it copies. A small trigger or block alignment can leave
+            // reclaimable space beside a much larger live window.
+            let minimum_savings = indexed.max(self.replay_compaction_trigger_bytes() / 2);
             if !self.force_compaction
-                && file_len(&old_path)?.saturating_sub(indexed)
-                    < self.replay_compaction_trigger_bytes() / 2
+                && file_len(&old_path)?.saturating_sub(indexed) < minimum_savings
             {
                 self.compaction_pending = false;
                 return Ok(());
@@ -10532,7 +10536,7 @@ impl ReplayFileWriter {
             Err(source) => return Err(PersistenceError::io(&path, source)),
         }
         let file = OpenOptions::new()
-            .append(true)
+            .write(true)
             .read(true)
             .mode(0o600)
             .open(&path)
@@ -10554,7 +10558,12 @@ impl ReplayFileWriter {
     }
 
     fn append(&mut self, data: &[u8]) -> Result<u64, PersistenceError> {
-        let offset = self.next_offset;
+        self.append_at(self.next_offset, data)
+    }
+
+    fn append_at(&mut self, offset: u64, data: &[u8]) -> Result<u64, PersistenceError> {
+        debug_assert!(offset >= self.next_offset);
+        debug_assert!(!data.is_empty());
         let bytes = u64::try_from(data.len()).map_err(|_| {
             PersistenceError::Mutation("replay payload exceeds file offsets".to_owned())
         })?;
@@ -10562,10 +10571,10 @@ impl ReplayFileWriter {
             .checked_add(bytes)
             .ok_or_else(|| PersistenceError::Mutation("replay file offset overflows".to_owned()))?;
         self.file
-            .write_all(data)
+            .write_all_at(data, offset)
             .map_err(|source| PersistenceError::io(self.path(), source))?;
         self.next_offset = next_offset;
-        self.unsynced |= !data.is_empty();
+        self.unsynced = true;
         Ok(offset)
     }
 

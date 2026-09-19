@@ -6,6 +6,27 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use super::{PersistenceError, nonnegative_u64, replay_coordinates};
 
+// The Raw file layout uses a 4 KiB boundary, independent of SQLite and
+// the filesystem that later reopens the generation. Filesystems with this
+// allocation unit avoid rewriting the previous group's partially used block.
+pub(super) const ALLOCATION_UNIT: u64 = 4 * 1024;
+
+pub(super) fn aligned_payload_start(end: u64, bytes: u64) -> u64 {
+    let partial = end % ALLOCATION_UNIT;
+    let blocks = bytes.div_ceil(ALLOCATION_UNIT);
+    if bytes != 0 && (partial + bytes).div_ceil(ALLOCATION_UNIT) > blocks {
+        end + ALLOCATION_UNIT - partial
+    } else {
+        end
+    }
+}
+
+pub(super) fn max_reserved_bytes(bytes: u64) -> u64 {
+    // An alignment gap is always shorter than the original payload and one
+    // allocation unit. Reserve this only for a nonempty incoming write.
+    bytes + bytes.saturating_sub(1).min(ALLOCATION_UNIT - 1)
+}
+
 pub(super) const SCHEMA: &str = "CREATE TABLE replay_groups (
     ordinal INTEGER PRIMARY KEY CHECK (ordinal > 0),
     data_file TEXT NOT NULL,
@@ -239,7 +260,8 @@ pub(super) fn scan(
         spans.sort_unstable();
         let mut end = 0;
         for (start, through) in spans {
-            if start < end || (generation == active && start != end) {
+            let placed = start == end || start == aligned_payload_start(end, through - start);
+            if start < end || (generation == active && !placed) {
                 return Err(PersistenceError::Corrupt(format!(
                     "replay file {generation:?} has an invalid range at [{start}, {through}) after {end}"
                 )));
