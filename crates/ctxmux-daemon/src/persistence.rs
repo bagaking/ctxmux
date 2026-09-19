@@ -1498,6 +1498,7 @@ impl Drop for PersistenceInner {
 pub(crate) struct PersistentRun {
     persistence: Persistence,
     archived: bool,
+    terminal_committed: Arc<AtomicBool>,
     durable_head: Arc<AtomicU64>,
     metadata_bytes: Arc<AtomicU64>,
     /// The highest byte this Run has successfully handed to the actor — the
@@ -1524,9 +1525,14 @@ pub(crate) struct OutputBinding {
     persistence: Persistence,
     committed: Arc<AtomicU64>,
     offered: Arc<AtomicU64>,
+    terminal_committed: Arc<AtomicBool>,
 }
 
 impl OutputBinding {
+    pub(crate) fn terminal_committed(&self) -> bool {
+        self.terminal_committed.load(Ordering::Acquire)
+    }
+
     pub(crate) fn committed(&self) -> u64 {
         self.committed.load(Ordering::Acquire)
     }
@@ -1570,6 +1576,7 @@ impl PersistentRun {
             persistence: self.persistence.clone(),
             committed: Arc::clone(&self.durable_head),
             offered: Arc::clone(&self.offered_head),
+            terminal_committed: Arc::clone(&self.terminal_committed),
         }
     }
 
@@ -1992,7 +1999,9 @@ impl PersistentRun {
         }
         reply_rx
             .recv()
-            .unwrap_or(Err(PersistenceError::ActorStopped))
+            .unwrap_or(Err(PersistenceError::ActorStopped))?;
+        self.terminal_committed.store(true, Ordering::Release);
+        Ok(())
     }
 }
 
@@ -2519,6 +2528,7 @@ impl Persistence {
                 durable: Some(PersistentRun {
                     persistence: self.clone(),
                     archived: false,
+                    terminal_committed: Arc::new(AtomicBool::new(false)),
                     durable_head: Arc::new(AtomicU64::new(0)),
                     metadata_bytes: Arc::new(AtomicU64::new(metadata_bytes)),
                     // A fresh Run starts at byte 0 with an empty log, so its
@@ -2887,6 +2897,9 @@ impl Persistence {
             .durable_output_bytes
             .unwrap_or(recovered.info.latest_output_bytes);
         let mut binding = self.recovered_run(head, recovered.metadata_bytes);
+        binding
+            .terminal_committed
+            .store(!recovered.info.state.is_running(), Ordering::Relaxed);
         if let Some(output) =
             mutex_lock(&self.inner.recovered_output_heads).remove(&recovered.info.id)
         {
@@ -2907,6 +2920,7 @@ impl Persistence {
         PersistentRun {
             persistence: self.clone(),
             archived: false,
+            terminal_committed: Arc::new(AtomicBool::new(true)),
             durable_head: Arc::new(AtomicU64::new(durable_head)),
             metadata_bytes: Arc::new(AtomicU64::new(metadata_bytes)),
             // A recovered Run has offered the actor nothing, so its watermark
@@ -5875,9 +5889,29 @@ impl StateStore {
             .map(|(replay, _)| replay_payload(replay) as u64)
             .sum();
         resources.hot_output_bytes = resources.hot_output_bytes.saturating_sub(pending_bytes);
-        let mut recovered = if let Some(mut owners) = receipt_owners {
-            owners.extend(store.live_set.iter().copied());
-            owners.extend(store.recovered_output_debt.keys().copied());
+        let mut recovered = if let Some(receipt_owners) = receipt_owners {
+            {
+                let mut exists = store
+                    .connection
+                    .prepare_cached("SELECT 1 FROM runs WHERE id = ?1")
+                    .map_err(|error| PersistenceError::database_at(&store.connection, error))?;
+                for id in receipt_owners {
+                    let present = exists
+                        .exists([id.to_string()])
+                        .map_err(|error| PersistenceError::database_at(&store.connection, error))?;
+                    if !present {
+                        return Err(PersistenceError::Corrupt(format!(
+                            "handoff receipt names missing Run {id}"
+                        )));
+                    }
+                }
+            }
+            let owners: HashSet<_> = store
+                .live_set
+                .iter()
+                .copied()
+                .chain(store.recovered_output_debt.keys().copied())
+                .collect();
             let mut remaining = resources.hot_output_bytes;
             let mut recovered = Vec::with_capacity(owners.len());
             for id in owners {
@@ -9824,9 +9858,9 @@ fn validate_creation_retirement_domain(connection: &Connection) -> Result<bool, 
 fn initialize_creation_retirement_accounting(
     connection: &Connection,
 ) -> Result<(), PersistenceError> {
-    connection.execute_batch("UPDATE temp.persistence_accounting SET metadata_bytes=metadata_bytes+(SELECT coalesce(sum(length(CAST(operation_key AS BLOB))),0) FROM main.creation_retirements) WHERE singleton=1;
+    connection.execute_batch("UPDATE temp.persistence_accounting SET metadata_bytes=metadata_bytes+(SELECT coalesce(sum(octet_length(operation_key)),0) FROM main.creation_retirements) WHERE singleton=1;
         CREATE TEMP TRIGGER persistence_retirement_insert AFTER INSERT ON main.creation_retirements BEGIN
-            UPDATE persistence_accounting SET metadata_bytes=metadata_bytes+length(CAST(NEW.operation_key AS BLOB)) WHERE singleton=1;
+            UPDATE persistence_accounting SET metadata_bytes=metadata_bytes+octet_length(NEW.operation_key) WHERE singleton=1;
         END;")
         .map_err(|error| PersistenceError::database_at(connection, error))
 }

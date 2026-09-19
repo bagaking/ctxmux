@@ -122,6 +122,8 @@ test(
       "native.recoverable_input": 1,
       "native.recoverable_stop": 1,
       "native.start": 1,
+      "native.list_live": 1,
+      "native.terminal_read_position": 1,
       ...(process.platform === "darwin"
         ? { "native.foreground_observation": 1 }
         : {}),

@@ -983,6 +983,21 @@ so public observations can use the committed cursor independently of the
 mutable publication lock. Metadata admission measures the actual resident
 binding and separate Native output owner, including its retry state.
 
+Live-only enumeration pages the Registry's live ID index. Catalogue enumeration
+reads thin SQLite rows and overlays current owners. Status, creation retries
+and Level A fork read an exact row. Attach uses the selected checkpoint and
+bounded replay pages.
+
+The Registry retains live owners, unresolved writes and reads that still
+pin a Run. After the original terminal commit, complete byte settlement,
+backend quiescence and release of the last pin, it releases the full Run and
+its hot output and creation index entry. The current daemon keeps compact
+closed service and cursor facts. An actual retained Input or Stop receipt
+continues to own its existing control funding. Planned exec transfers those
+receipts with their exact durable Run IDs and keeps live PTYs attached to the
+same child processes. Admission follows host FD and PTY funding, configured
+limits and real SQLite or filesystem pressure.
+
 Cold recovery checks every Run and the complete physical replay geometry once.
 After normalization it rechecks all Run semantics, logical replay windows,
 file bounds and operational invariants. Normalization changes lifecycle fields
@@ -993,6 +1008,13 @@ first non-overlap proof without a second global extent sort. The final check
 holds a SQLite writer exclusion and rejects an intervening external commit
 using the original connection's data version. This proof is local to startup,
 not a durable validity cache.
+
+The public persistence-recovery suite exercises the legitimate heavy-history
+case with 50,001 durable records, exact spec and creation-key reads, the old
+output range, live-only pagination, creation, fork, removal, and two
+daemon instances. The same-daemon retirement test holds a real attachment
+through terminal publication, then observes release of the Run and hot
+replay while the original Input and Stop results remain available.
 
 Sampling filesystem funding does not retire history or copy replay payload.
 Cold recovery leaves optional compaction to the persistence actor's existing

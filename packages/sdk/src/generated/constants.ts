@@ -7,6 +7,9 @@ export const MAX_STOP_OPERATION_KEY_BYTES = 128 as const;
 export const MAX_RUNTIME_BUILD_ID_BYTES = 128 as const;
 export const MAX_RUNTIME_CAPABILITY_VERSION = 9007199254740991 as const;
 export const RUNTIME_CAPABILITY_NATIVE_START = "native.start" as const;
+export const RUNTIME_CAPABILITY_NATIVE_LIST_LIVE = "native.list_live" as const;
+export const RUNTIME_CAPABILITY_NATIVE_TERMINAL_READ_POSITION =
+  "native.terminal_read_position" as const;
 export const RUNTIME_CAPABILITY_FOREGROUND_OBSERVATION =
   "native.foreground_observation" as const;
 export const RUNTIME_CAPABILITY_NATIVE_INPUT_CHANNEL =

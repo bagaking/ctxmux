@@ -107,6 +107,8 @@ export {
   RUNTIME_CAPABILITY_NATIVE_INPUT_RANGE,
   RUNTIME_CAPABILITY_NATIVE_RECOVERABLE_INPUT,
   RUNTIME_CAPABILITY_NATIVE_RECOVERABLE_STOP,
+  RUNTIME_CAPABILITY_NATIVE_TERMINAL_READ_POSITION,
+  RUNTIME_CAPABILITY_NATIVE_LIST_LIVE,
   RUNTIME_CAPABILITY_FOREGROUND_OBSERVATION,
   RUNTIME_CAPABILITY_STORAGE_OBSERVATION,
   RUNTIME_CAPABILITY_CREATION_OBSERVATION,
@@ -229,6 +231,7 @@ export function defineRun(
 }
 
 export type { TerminalContinuation } from "./generated/TerminalContinuation.js";
+export type { TerminalReadPosition } from "./generated/TerminalReadPosition.js";
 export type { TerminalCheckpointHeader } from "./generated/TerminalCheckpointHeader.js";
 export type { TerminalResize } from "./generated/TerminalResize.js";
 export type { AttachmentView } from "./generated/AttachmentView.js";

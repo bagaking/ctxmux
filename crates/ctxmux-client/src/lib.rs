@@ -799,6 +799,22 @@ impl Client {
         }
     }
 
+    /// Fetch one page of current live owners without reading the history catalogue.
+    ///
+    /// # Errors
+    ///
+    /// Returns a protocol error if the connected Runtime does not support live listing.
+    pub async fn list_live_page(
+        &self,
+        after: Option<RunId>,
+        limit: Option<u32>,
+    ) -> Result<RunPage, ClientError> {
+        match self.request(Request::ListLive { after, limit }).await? {
+            Response::Runs { runs, next_cursor } => Ok(RunPage { runs, next_cursor }),
+            _ => Err(ClientError::UnexpectedFrame("expected live runs response")),
+        }
+    }
+
     /// Read current metadata for one Run.
     ///
     /// # Errors
@@ -2108,6 +2124,7 @@ mod replay_tests {
             let mut snapshot = snapshot(2);
             snapshot.terminal = ctxmux_protocol::TerminalContinuation::BasicVt {
                 checkpoint: ctxmux_protocol::TerminalCheckpointHeader {
+                    read_position: None,
                     run_id: snapshot.run.id,
                     through_byte: 0,
                     resize_revision: 0,
@@ -2156,6 +2173,7 @@ mod replay_tests {
         let mut snapshot = snapshot(0);
         snapshot.terminal = ctxmux_protocol::TerminalContinuation::BasicVt {
             checkpoint: ctxmux_protocol::TerminalCheckpointHeader {
+                read_position: None,
                 run_id: snapshot.run.id,
                 through_byte: 0,
                 resize_revision: 0,

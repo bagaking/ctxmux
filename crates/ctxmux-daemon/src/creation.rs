@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet, hash_map::Entry, hash_map::RandomState},
+    collections::{BTreeSet, HashMap, HashSet, VecDeque, hash_map::Entry, hash_map::RandomState},
     hash::{BuildHasher, Hasher},
     sync::{
         Arc, Condvar, Mutex, OnceLock, RwLock,
@@ -1527,8 +1527,33 @@ impl CreationRequest {
     }
 }
 
+#[derive(Default)]
+struct ArchiveQueue {
+    order: VecDeque<RunId>,
+    queued: HashSet<RunId>,
+}
+
+impl ArchiveQueue {
+    fn push(&mut self, id: RunId) {
+        if self.queued.insert(id) {
+            self.order.push_back(id);
+        }
+    }
+
+    fn take(&mut self, max: usize) -> Vec<RunId> {
+        let count = self.order.len().min(max);
+        let batch: Vec<_> = self.order.drain(..count).collect();
+        for id in &batch {
+            self.queued.remove(id);
+        }
+        batch
+    }
+}
+
 struct RegistryState {
     runs: HashMap<RunId, RegistryEntry>,
+    closed: HashMap<RunId, ClosedRunReceipts>,
+    terminal_pending: Arc<Mutex<ArchiveQueue>>,
     creation_runs: HashMap<CreateOperationKey, RunId>,
     stop_runs: HashMap<StopOperationKey, RunId>,
     reservations: HashMap<PublicationTicket, RegistryReservation>,
@@ -1537,6 +1562,7 @@ struct RegistryState {
     record_capacity: usize,
     live_capacity: usize,
     live_resources: Arc<AtomicUsize>,
+    live_ids: Arc<RwLock<BTreeSet<RunId>>>,
     metadata_capacity: u64,
     retained_metadata_bytes: u64,
     control_budget: crate::resources::ByteBudget,
@@ -1569,6 +1595,8 @@ impl Default for RegistryState {
     fn default() -> Self {
         Self {
             runs: HashMap::new(),
+            closed: HashMap::new(),
+            terminal_pending: Arc::new(Mutex::new(ArchiveQueue::default())),
             creation_runs: HashMap::new(),
             stop_runs: HashMap::new(),
             reservations: HashMap::new(),
@@ -1576,6 +1604,7 @@ impl Default for RegistryState {
             record_capacity: usize::MAX,
             live_capacity: usize::MAX,
             live_resources: Arc::new(AtomicUsize::new(0)),
+            live_ids: Arc::new(RwLock::new(BTreeSet::new())),
             metadata_capacity: ResourceLimits::DEFAULT.metadata_bytes,
             retained_metadata_bytes: 0,
             control_budget: crate::resources::ByteBudget::new(
@@ -1592,6 +1621,15 @@ pub(crate) const fn registry_owner_bytes() -> usize {
     2 * (std::mem::size_of::<RegistryEntry>()
         + std::mem::size_of::<(CreateOperationKey, RunId)>()
         + std::mem::size_of::<(RunId, std::sync::Weak<Run>)>())
+}
+
+#[derive(Default)]
+struct ClosedRunReceipts {
+    resize_revision: u64,
+    had_input_owner: bool,
+    input: Option<crate::native_control::NativeControlOwner>,
+    service: Option<crate::native_service::NativeService>,
+    stop: Option<Box<StopOperationRecord>>,
 }
 
 struct RegistryEntry {
@@ -1827,10 +1865,37 @@ pub(crate) struct PublicationReservation {
 }
 
 /// One funded physical live resource slot, held through final owner quiescence.
-pub(crate) struct LiveResourcePermit(Arc<AtomicUsize>);
+pub(crate) struct LiveResourcePermit {
+    id: RunId,
+    resources: Arc<AtomicUsize>,
+    live_ids: Arc<RwLock<BTreeSet<RunId>>>,
+    terminal_pending: Option<Arc<Mutex<ArchiveQueue>>>,
+}
+
+impl LiveResourcePermit {
+    fn track(state: &RegistryState, id: RunId, persistent: bool) -> Self {
+        state.live_resources.fetch_add(1, Ordering::AcqRel);
+        write_lock(&state.live_ids).insert(id);
+        Self {
+            id,
+            resources: Arc::clone(&state.live_resources),
+            live_ids: Arc::clone(&state.live_ids),
+            terminal_pending: persistent.then(|| Arc::clone(&state.terminal_pending)),
+        }
+    }
+
+    pub(crate) fn mark_terminal(&self) {
+        let was_live = write_lock(&self.live_ids).remove(&self.id);
+        if was_live && let Some(pending) = &self.terminal_pending {
+            super::mutex_lock(pending).push(self.id);
+        }
+    }
+}
+
 impl Drop for LiveResourcePermit {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
+        self.mark_terminal();
+        self.resources.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -1905,9 +1970,11 @@ impl RunRegistry {
             for (operation_key, run, metadata_bytes) in runs {
                 let id = run.id;
                 if run.is_running() {
-                    state.live_resources.fetch_add(1, Ordering::AcqRel);
                     *super::mutex_lock(&run.live_permit) =
-                        Some(LiveResourcePermit(Arc::clone(&state.live_resources)));
+                        Some(LiveResourcePermit::track(&state, id, true));
+                }
+                if !run.is_running() {
+                    super::mutex_lock(&state.terminal_pending).push(id);
                 }
                 let metadata_charge = metadata_bytes.load(Ordering::Acquire)
                     + super::resident_run_owner_bytes()
@@ -1921,7 +1988,7 @@ impl RunRegistry {
                         stop_operation: None,
                         metadata_bytes: Some(metadata_bytes),
                         metadata_charge,
-                        archive_readers: None,
+                        archive_readers: Some(0),
                         residency: RegistryResidency::Retained,
                     },
                 );
@@ -1937,12 +2004,44 @@ impl RunRegistry {
     pub(crate) fn recovered_with_handoff_and_stats(
         runs: Vec<(CreateOperationKey, Arc<Run>, Arc<AtomicU64>)>,
         stop_operations: Vec<HandoffStopOperation>,
+        closed_inputs: HashMap<RunId, (crate::native_control::HandoffInputState, u64)>,
         qualification_stats: QualificationStats,
         resources: ResourceLimits,
-        control_budget: crate::resources::ByteBudget,
+        input_drains: &crate::native_control::InputDrainGate,
+        owner_wake: &crate::native_runtime::OwnerWake,
     ) -> Result<Self, ProtocolError> {
         let registry = Self::recovered_with_resources(runs, qualification_stats, resources);
-        write_lock(&registry.state).control_budget = control_budget;
+        {
+            let mut state = write_lock(&registry.state);
+            state.control_budget = input_drains.control_budget();
+            for (id, (input_state, resize_revision)) in closed_inputs {
+                let input = (input_state != crate::native_control::HandoffInputState::empty())
+                    .then(|| {
+                        crate::native_control::NativeControlOwner::closed_with_input_state(
+                            id,
+                            input_state,
+                            input_drains.clone(),
+                            owner_wake.clone(),
+                        )
+                    });
+                let service = crate::native_service::NativeService::new(true);
+                if let Some(input) = &input {
+                    input.bind_service(service.clone());
+                } else {
+                    service.confirm_empty_closed_input();
+                }
+                state.closed.insert(
+                    id,
+                    ClosedRunReceipts {
+                        resize_revision,
+                        had_input_owner: true,
+                        input,
+                        service: Some(service),
+                        stop: None,
+                    },
+                );
+            }
+        }
         registry.restore_handoff_stop_operations(stop_operations)?;
         Ok(registry)
     }
@@ -1967,10 +2066,15 @@ impl RunRegistry {
                     "handoff native Stop ledger contains a duplicate key".to_owned(),
                 ));
             }
-            let entry = state.runs.get(&operation.run_id).ok_or_else(|| {
-                invalid("handoff native Stop ledger names an unknown retained Run".to_owned())
-            })?;
-            if entry.stop_operation.is_some() {
+            if state
+                .runs
+                .get(&operation.run_id)
+                .is_some_and(|entry| entry.stop_operation.is_some())
+                || state
+                    .closed
+                    .get(&operation.run_id)
+                    .is_some_and(|entry| entry.stop.is_some())
+            {
                 return Err(invalid(
                     "handoff native Stop ledger duplicates a restored operation".to_owned(),
                 ));
@@ -1998,15 +2102,16 @@ impl RunRegistry {
                 invalid("handed-off Stop control state exceeds preserved policy".to_owned())
             })?;
             let cell = Arc::new(StopOperationCell::from_settled(outcome.into_result()));
-            state
-                .runs
-                .get_mut(&id)
-                .expect("validated handed-off Stop Run remains retained")
-                .stop_operation = Some(StopOperationRecord {
+            let record = StopOperationRecord {
                 key: key.clone(),
                 cell,
                 _memory: memory,
-            });
+            };
+            if let Some(resident) = state.runs.get_mut(&id) {
+                resident.stop_operation = Some(record);
+            } else {
+                state.closed.entry(id).or_default().stop = Some(Box::new(record));
+            }
             let previous = state.stop_runs.insert(key, id);
             debug_assert!(previous.is_none());
         }
@@ -2234,6 +2339,7 @@ impl RunRegistry {
             debug_assert_eq!(entry.residency, RegistryResidency::Retained);
             entry.residency = RegistryResidency::Collecting(ticket);
         }
+        let persistent = request.is_some();
         let previous = state.reservations.insert(
             ticket,
             RegistryReservation {
@@ -2269,8 +2375,7 @@ impl RunRegistry {
                 }
             }
         }
-        let live_resources = Arc::clone(&state.live_resources);
-        live_resources.fetch_add(1, Ordering::AcqRel);
+        let live_permit = LiveResourcePermit::track(&state, new_run_id, persistent);
         drop(state);
         drop(detached);
         Ok(PublicationReservation {
@@ -2278,7 +2383,7 @@ impl RunRegistry {
             qualification_stats: self.qualification_stats.clone(),
             ticket: Some(ticket),
             removed,
-            live_permit: Some(LiveResourcePermit(live_resources)),
+            live_permit: Some(live_permit),
             metadata_bytes: new_metadata_bytes.unwrap_or(0),
         })
     }
@@ -2304,7 +2409,7 @@ impl RunRegistry {
         );
         let (removed, entry_operation_key) = if let Some(reservation) = reservation {
             debug_assert!(Arc::ptr_eq(&self.state, &reservation.state));
-            *super::mutex_lock(&run.live_permit) = reservation.live_permit.take();
+            bind_live_permit(&run, reservation.live_permit.take());
             consume_reservation(&mut state, reservation, id, Some(&operation_key))
         } else {
             (Vec::new(), Some(operation_key.clone()))
@@ -2328,7 +2433,7 @@ impl RunRegistry {
                 stop_operation: None,
                 metadata_bytes: Some(metadata_owner),
                 metadata_charge,
-                archive_readers: None,
+                archive_readers: activate_persistence.then_some(0),
                 residency: RegistryResidency::Retained,
             },
         );
@@ -2351,7 +2456,7 @@ impl RunRegistry {
         let id = run.id;
         let mut state = write_lock(&self.state);
         debug_assert!(Arc::ptr_eq(&self.state, &reservation.state));
-        *super::mutex_lock(&run.live_permit) = reservation.live_permit.take();
+        bind_live_permit(&run, reservation.live_permit.take());
         let metadata_bytes = reservation.metadata_bytes;
         let (removed, entry_operation_key) =
             consume_reservation(&mut state, &mut reservation, id, None);
@@ -2542,11 +2647,20 @@ impl RunRegistry {
     pub(crate) fn handoff_stop_operations(&self) -> Result<Vec<HandoffStopOperation>, String> {
         let state = read_lock(&self.state);
         let mut operations = Vec::with_capacity(state.stop_runs.len());
-        for (id, entry) in &state.runs {
-            let Some(record) = &entry.stop_operation else {
-                continue;
-            };
-            if entry.residency != RegistryResidency::Retained {
+        let resident = state.runs.iter().filter_map(|(id, entry)| {
+            entry
+                .stop_operation
+                .as_ref()
+                .map(|record| (id, entry.residency, record))
+        });
+        let closed = state.closed.iter().filter_map(|(id, entry)| {
+            entry
+                .stop
+                .as_deref()
+                .map(|record| (id, RegistryResidency::Retained, record))
+        });
+        for (id, residency, record) in resident.chain(closed) {
+            if residency != RegistryResidency::Retained {
                 return Err(format!(
                     "Run {id} native Stop operation is crossing collection at handoff"
                 ));
@@ -2595,6 +2709,101 @@ impl RunRegistry {
         Some(state.runs.contains_key(&id))
     }
 
+    pub(crate) fn snapshot_closed_input(
+        &self,
+    ) -> Result<Vec<crate::handoff::HandoffClosedInput>, String> {
+        let state = read_lock(&self.state);
+        state
+            .closed
+            .iter()
+            .filter(|(_, entry)| entry.had_input_owner)
+            .map(|(id, entry)| {
+                let input_state = if let Some(input) = &entry.input {
+                    input.handoff_input_state()?
+                } else {
+                    crate::native_control::HandoffInputState::empty()
+                };
+                Ok(crate::handoff::HandoffClosedInput {
+                    run_id: *id,
+                    resize_revision: entry.resize_revision,
+                    input_state,
+                })
+            })
+            .collect()
+    }
+
+    pub(crate) fn closed_input_owner(
+        &self,
+        id: RunId,
+        input_drains: &crate::native_control::InputDrainGate,
+        owner_wake: &crate::native_runtime::OwnerWake,
+    ) -> Option<crate::native_control::NativeControlOwner> {
+        let state = read_lock(&self.state);
+        let entry = state.closed.get(&id)?;
+        entry.input.clone().or_else(|| {
+            entry.had_input_owner.then(|| {
+                crate::native_control::NativeControlOwner::closed_with_input_state(
+                    id,
+                    crate::native_control::HandoffInputState::empty(),
+                    input_drains.clone(),
+                    owner_wake.clone(),
+                )
+            })
+        })
+    }
+
+    pub(crate) fn closed_service_and_resize(
+        &self,
+        id: RunId,
+    ) -> (Option<crate::native_service::NativeService>, Option<u64>) {
+        read_lock(&self.state)
+            .closed
+            .get(&id)
+            .map_or((None, None), |entry| {
+                (entry.service.clone(), Some(entry.resize_revision))
+            })
+    }
+
+    pub(crate) fn check_stop_key_owner(
+        &self,
+        id: RunId,
+        key: &StopOperationKey,
+    ) -> Result<(), ControlFailure> {
+        let state = read_lock(&self.state);
+        if state.stop_runs.get(key).is_some_and(|owner| *owner != id) {
+            return Err(stop_operation_conflict(
+                "native Stop operation key is already bound to another Run",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn park_terminal_runs(&self) {
+        const BATCH: usize = 128;
+        let mut state = write_lock(&self.state);
+        let pending = super::mutex_lock(&state.terminal_pending).take(BATCH);
+        let mut deferred = Vec::new();
+        let mut released = Vec::new();
+        for id in pending {
+            if let Some(entry) = discard_idle_archive(&mut state, id) {
+                released.push(entry);
+            } else if state.runs.contains_key(&id) {
+                deferred.push(id);
+            }
+        }
+        {
+            let mut pending = super::mutex_lock(&state.terminal_pending);
+            for id in deferred {
+                pending.push(id);
+            }
+        }
+        if !released.is_empty() {
+            sync_registry_stats(&self.qualification_stats, &state);
+        }
+        drop(state);
+        drop(released);
+    }
+
     pub(crate) async fn lock_archive(&self, id: RunId) -> tokio::sync::MutexGuard<'_, ()> {
         let stripe = (self.creation_hash.hash_one(id) % CREATION_STRIPES as u64) as usize;
         self.archive_stripes[stripe].lock().await
@@ -2608,6 +2817,7 @@ impl RunRegistry {
     ) {
         let id = run.id;
         let mut state = write_lock(&self.state);
+        let closed = state.closed.remove(&id);
         let metadata_charge = metadata_bytes.load(Ordering::Acquire)
             + super::resident_run_owner_bytes()
             + run.resident_metadata_bytes();
@@ -2622,7 +2832,7 @@ impl RunRegistry {
             RegistryEntry {
                 run,
                 operation_key: Some(operation_key),
-                stop_operation: None,
+                stop_operation: closed.and_then(|owner| owner.stop).map(|record| *record),
                 metadata_bytes: Some(metadata_bytes),
                 metadata_charge,
                 archive_readers: Some(0),
@@ -2799,6 +3009,38 @@ impl RunRegistry {
         (summaries, has_more)
     }
 
+    pub(crate) fn list_live_after(&self, after: Option<RunId>, limit: usize) -> Vec<RunSummary> {
+        use std::ops::Bound::{Excluded, Unbounded};
+
+        let state = read_lock(&self.state);
+        let mut after = after;
+        let mut summaries = Vec::new();
+        loop {
+            let remaining = limit - summaries.len();
+            if remaining == 0 {
+                return summaries;
+            }
+            let bounds = (after.map_or(Unbounded, Excluded), Unbounded);
+            let ids: Vec<_> = read_lock(&state.live_ids)
+                .range(bounds)
+                .take(remaining)
+                .copied()
+                .collect();
+            let exhausted = ids.len() < remaining;
+            after = ids.last().copied();
+            summaries.extend(
+                ids.into_iter()
+                    .filter_map(|id| state.runs.get(&id))
+                    .filter(|entry| entry.residency == RegistryResidency::Retained)
+                    .map(|entry| entry.run.summary())
+                    .filter(|summary| summary.state.is_running()),
+            );
+            if exhausted {
+                return summaries;
+            }
+        }
+    }
+
     /// Pin only tmux Runs that still belong to ordinary Registry shutdown.
     ///
     /// The later Collecting state will be filtered under this same lock rather
@@ -2882,6 +3124,27 @@ impl RunRegistry {
     pub(crate) fn clamp_live_capacity(&self, funded_ceiling: usize) {
         let mut state = write_lock(&self.state);
         state.live_capacity = state.live_capacity.min(funded_ceiling);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn closed_run_observation_bytes() -> usize {
+        std::mem::size_of::<(RunId, ClosedRunReceipts)>()
+            + crate::native_service::resident_service_owner_bytes()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn residency_counts(&self) -> (usize, usize, usize, usize) {
+        let state = read_lock(&self.state);
+        (
+            state.runs.len(),
+            state.creation_runs.len(),
+            state.closed.len(),
+            state
+                .closed
+                .values()
+                .filter(|entry| entry.input.is_some())
+                .count(),
+        )
     }
 
     #[cfg(test)]
@@ -3002,6 +3265,16 @@ fn validate_removable_entry(
     Ok(entry)
 }
 
+fn bind_live_permit(run: &Run, permit: Option<LiveResourcePermit>) {
+    let mut slot = super::mutex_lock(&run.live_permit);
+    if !run.is_running()
+        && let Some(permit) = &permit
+    {
+        permit.mark_terminal();
+    }
+    *slot = permit;
+}
+
 fn pin_entry(id: RunId, entry: &RegistryEntry) -> Result<Arc<Run>, ProtocolError> {
     match entry.residency {
         RegistryResidency::Retained => Ok(Arc::clone(&entry.run)),
@@ -3034,6 +3307,12 @@ impl Drop for ArchiveReadGuard {
         let removed = discard_idle_archive(&mut state, self.id);
         if removed.is_some() {
             sync_registry_stats(&self.qualification_stats, &state);
+        } else if state
+            .runs
+            .get(&self.id)
+            .is_some_and(|entry| entry.archive_readers == Some(0) && !entry.run.is_running())
+        {
+            super::mutex_lock(&state.terminal_pending).push(self.id);
         }
         drop(state);
         drop(removed);
@@ -3041,15 +3320,46 @@ impl Drop for ArchiveReadGuard {
 }
 
 fn discard_idle_archive(state: &mut RegistryState, id: RunId) -> Option<RegistryEntry> {
-    state
-        .runs
-        .get(&id)
-        .is_some_and(|entry| {
-            entry.archive_readers == Some(0)
-                && entry.residency == RegistryResidency::Retained
-                && Arc::strong_count(&entry.run) == 1
-        })
-        .then(|| remove_registry_entry(state, id))
+    let entry = state.runs.get_mut(&id)?;
+    if entry.archive_readers != Some(0)
+        || entry.residency != RegistryResidency::Retained
+        || Arc::strong_count(&entry.run) != 1
+        || entry.run.collection_ordinal().is_none()
+        || !entry.run.durable_terminal_confirmed()
+        || entry
+            .stop_operation
+            .as_ref()
+            .is_some_and(|record| record.cell.settled().is_none())
+    {
+        return None;
+    }
+    let resize_revision = entry.run.handoff_resize_revision().ok()?;
+    let _detached = entry.run.detach_collection_resources().ok()?;
+    let (had_input_owner, input) = match &entry.run.incarnation_control {
+        Some(RunControl::Native(input)) => {
+            (true, input.has_closed_input_facts().then(|| input.clone()))
+        }
+        _ => (false, None),
+    };
+    let stop = entry.stop_operation.take().map(Box::new);
+    if had_input_owner || stop.is_some() {
+        let service = entry.run.native_service.clone();
+        if let Some(service) = &service {
+            service.release_binding();
+        }
+        let previous = state.closed.insert(
+            id,
+            ClosedRunReceipts {
+                resize_revision,
+                had_input_owner,
+                input,
+                service,
+                stop,
+            },
+        );
+        debug_assert!(previous.is_none());
+    }
+    Some(remove_registry_entry(state, id))
 }
 
 /// Remove one exact Registry entry and its key mappings, returning the owned

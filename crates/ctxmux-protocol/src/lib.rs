@@ -19,8 +19,11 @@ pub use terminal_replay::{
 /// Current protocol generation developed in this repository.
 pub const PROTOCOL_VERSION: u16 = 25;
 
+/// Enumerate only currently owned live Runs with the standard List cursor.
+pub const RUNTIME_CAPABILITY_NATIVE_LIST_LIVE: &str = "native.list_live";
 /// Start a daemon-owned native Run.
 pub const RUNTIME_CAPABILITY_NATIVE_START: &str = "native.start";
+pub const RUNTIME_CAPABILITY_NATIVE_TERMINAL_READ_POSITION: &str = "native.terminal_read_position";
 
 /// Read one complete native foreground group without changing its Run.
 pub const RUNTIME_CAPABILITY_FOREGROUND_OBSERVATION: &str = "native.foreground_observation";
@@ -1600,6 +1603,22 @@ pub enum AttachmentView {
     Raw,
     /// Derived basic terminal seed plus only its original ordered tail.
     Terminal,
+    /// Capture a shared read position or restore a previously delivered one.
+    TerminalRead {
+        position: Option<TerminalReadPosition>,
+    },
+}
+
+/// Reader-applied output and geometry on one retained terminal seed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct TerminalReadPosition {
+    /// Ephemeral identifier of the original Native owner's retained seed.
+    #[ts(type = "string")]
+    pub seed_id: Uuid,
+    /// Exclusive original output position applied by the reader.
+    pub through_byte: u64,
+    /// Last resize revision applied at this position.
+    pub resize_revision: u64,
 }
 
 /// Initial request sent after one successful connection handshake.
@@ -1657,6 +1676,13 @@ pub enum Request {
         after: Option<RunId>,
         /// Requested page size, clamped to [`LIST_MAX_PAGE_RUNS`]; `None` or `0`
         /// means the clamped maximum.
+        #[serde(default)]
+        limit: Option<u32>,
+    },
+    /// List one page of currently owned live Runs with the same cursor and limit as List.
+    ListLive {
+        #[serde(default)]
+        after: Option<RunId>,
         #[serde(default)]
         limit: Option<u32>,
     },
@@ -2033,6 +2059,10 @@ pub struct TerminalCheckpointHeader {
     pub resize_after_restore_bytes: u64,
     /// Total synthetic seed bytes streamed in separate checkpoint frames.
     pub restore_bytes: u64,
+    /// Explicitly requested terminal read position on this seed, if verified.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub read_position: Option<TerminalReadPosition>,
 }
 
 /// One acknowledged resize ordered against original output.
@@ -2313,6 +2343,8 @@ pub enum ErrorCode {
     UnsupportedBackendVersion,
     /// The Run backend explicitly does not support the requested operation.
     UnsupportedCapability,
+    /// The original seed, byte span, or resize position is no longer verifiable.
+    TerminalReadUnavailable,
     /// The selected external Backend target changed or disappeared.
     TargetChanged,
     /// A retained Run creation key names a different canonical request.

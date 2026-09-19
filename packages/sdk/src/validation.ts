@@ -1,5 +1,6 @@
 import type { ErrorCode } from "./generated/ErrorCode.js";
 import type { RunSpec } from "./generated/RunSpec.js";
+import type { TerminalReadPosition } from "./generated/TerminalReadPosition.js";
 import type { ServerFrame } from "./generated/ServerFrame.js";
 import {
   MAX_CREATE_OPERATION_KEY_BYTES,
@@ -19,6 +20,7 @@ const ERROR_CODES: ReadonlySet<ErrorCode> = new Set([
   "backend_unavailable",
   "unsupported_backend_version",
   "unsupported_capability",
+  "terminal_read_unavailable",
   "target_changed",
   "creation_conflict",
   "creation_retired",
@@ -683,6 +685,7 @@ function terminalContinuation(
     "restore_size",
     "restore_scrollback_rows",
     "resize_after_restore_bytes",
+    "read_position",
   ]);
   runId(checkpoint.run_id, `${path}.checkpoint.run_id`);
   const run = record(header.run, "$frame.snapshot.run");
@@ -727,6 +730,22 @@ function terminalContinuation(
   }
   let revision = checkpoint.resize_revision as number;
   let throughByte = checkpoint.through_byte as number;
+  const position = checkpoint.read_position;
+  const positionPath = `${path}.checkpoint.read_position`;
+  if (position !== undefined) {
+    validateTerminalReadPosition(position, positionPath);
+    if (
+      position.through_byte < throughByte ||
+      position.through_byte > (replay.latest_output_bytes as number) ||
+      position.resize_revision < revision ||
+      position.resize_revision > (header.resize_revision as number)
+    ) {
+      throw invalid(
+        positionPath,
+        "a read position on this seed and ordered tail",
+      );
+    }
+  }
   const resizes = array(terminal.resizes, `${path}.resizes`);
   for (const [index, item] of resizes.entries()) {
     const resizePath = `${path}.resizes[${String(index)}]`;
@@ -754,9 +773,32 @@ function terminalContinuation(
     }
     revision = resize.resize_revision as number;
     throughByte = resize.through_byte as number;
+    if (
+      position !== undefined &&
+      ((revision <= position.resize_revision &&
+        throughByte > position.through_byte) ||
+        (revision > position.resize_revision &&
+          throughByte < position.through_byte))
+    ) {
+      throw invalid(
+        positionPath,
+        "a read position consistent with retained resizes",
+      );
+    }
   }
   if (revision !== header.resize_revision)
     throw invalid(path, "complete acknowledged geometry tail");
+}
+
+export function validateTerminalReadPosition(
+  value: unknown,
+  path: string,
+): asserts value is TerminalReadPosition {
+  const position = record(value, path);
+  exactFields(position, path, ["seed_id", "through_byte", "resize_revision"]);
+  canonicalUuid(position.seed_id, `${path}.seed_id`);
+  validateCursorValue(position.through_byte, `${path}.through_byte`);
+  validateCursorValue(position.resize_revision, `${path}.resize_revision`);
 }
 
 function runEvent(value: unknown, path: string): void {

@@ -124,6 +124,8 @@ The initial availability record is:
 | Exact key                                  |  `daemon` | `state_dir` |
 | ------------------------------------------ | --------: | ----------: |
 | `native.start`                             |         1 |           1 |
+| `native.list_live`                         |         1 |           1 |
+| `native.terminal_read_position`            |         1 |           1 |
 | `native.foreground_observation`            | 1 (macOS) |   1 (macOS) |
 | `native.input_channel`                     |         1 |           1 |
 | `native.input_range`                       |         1 |           1 |
@@ -322,6 +324,16 @@ fresh Level B request. Both variants publish the child only after native launch
 succeeds. A Level B tag is not by itself proof that an external Integration
 preserved richer state; the Integration capability gate and its behavioral
 evidence own that claim.
+
+### Live Run enumeration
+
+`list_live` uses the same ascending Run ID cursor, page size, and thin
+`runs` response as `list`. It enumerates current running owners from the
+Runtime's live index. Persistent clients can restore a workspace by listing live
+owners and calling `status` for the exact retained Run IDs they already know.
+Use `list` for the retained catalogue. The Hello capability
+`native.list_live: 1` advertises this request, and a walk can observe changes
+between pages.
 
 ### Retry-safe Run creation
 
@@ -1050,6 +1062,17 @@ how a TUI was laid out at any earlier point in the Run. Reconstructing a past
 screen would require the contents at that moment as well as its geometry, and
 ctxmux retains no such thing. A client that needs historical geometry must
 observe `resized` on a live attachment and retain it itself.
+
+### Terminal reader positions
+
+`native.terminal_read_position: 1` advertises the `terminal_read` attachment
+view. Send it with `after_byte: 0`. A null position captures the live owner's
+current read position, and an explicit position supplies the seed ID, confirmed
+output byte offset, and resize revision. The response includes the seed and
+original ordered tail needed to reconstruct the position. A missing seed or
+unavailable tail returns `terminal_read_unavailable`; raw attachment remains
+available. The live owner's reader tokens are ephemeral. The persisted
+checkpoint preserves terminal replay geometry across planned exec.
 
 ## Lifetime and persistent mode
 

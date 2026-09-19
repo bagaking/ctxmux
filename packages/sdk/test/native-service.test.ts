@@ -92,9 +92,9 @@ const failures: readonly NativeServiceFailure[] = [
   { owner_io_failed: { stage: "wake_drain", os_error: null } },
 ];
 
-test("generation 23 retains required native service facts, including historical Runs", () => {
-  assert.equal(PROTOCOL_VERSION, 23);
+test("native service facts are required for live and historical native Runs", () => {
   const live = run();
+  assert.deepEqual(validateServerFrame(status(live)), status(live));
   const missing: Partial<RunInfo> = { ...live };
   delete missing.native_service;
   assert.throws(

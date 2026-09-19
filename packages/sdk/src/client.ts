@@ -27,6 +27,7 @@ import {
   type StopReceipt,
 } from "./control.js";
 import type { AttachedSnapshot } from "./generated/AttachedSnapshot.js";
+import type { AttachmentView } from "./generated/AttachmentView.js";
 import type { AppliedInputRange } from "./generated/AppliedInputRange.js";
 import type { ClientFrame } from "./generated/ClientFrame.js";
 import type { CreateOperationKey } from "./generated/CreateOperationKey.js";
@@ -43,6 +44,8 @@ import {
   MAX_INPUT_OPERATION_KEY_BYTES,
   PROTOCOL_VERSION,
   RUNTIME_CAPABILITY_NATIVE_RECOVERABLE_STOP,
+  RUNTIME_CAPABILITY_NATIVE_TERMINAL_READ_POSITION,
+  RUNTIME_CAPABILITY_NATIVE_LIST_LIVE,
   RUNTIME_CAPABILITY_FOREGROUND_OBSERVATION,
   RUNTIME_CAPABILITY_STORAGE_OBSERVATION,
   RUNTIME_CAPABILITY_CREATION_OBSERVATION,
@@ -57,6 +60,7 @@ import type { RunSummary } from "./generated/RunSummary.js";
 import type { DiagnosticsSnapshot } from "./generated/DiagnosticsSnapshot.js";
 import type { RuntimeIdentity } from "./generated/RuntimeIdentity.js";
 import type { ServerFrame } from "./generated/ServerFrame.js";
+import type { TerminalReadPosition } from "./generated/TerminalReadPosition.js";
 import type { TerminalSize } from "./generated/TerminalSize.js";
 import type { TmuxPaneInfo } from "./generated/TmuxPaneInfo.js";
 import {
@@ -64,6 +68,7 @@ import {
   CtxmuxInvalidFrameError,
   validateCursor,
   validateServerFrame,
+  validateTerminalReadPosition,
 } from "./validation.js";
 import { encodeJsonLine, JsonLinesConnection } from "./wire.js";
 import {
@@ -425,8 +430,45 @@ export class CtxmuxClient {
     return { runs: response.runs, nextCursor: response.next_cursor };
   }
 
-  public async status(id: RunId): Promise<RunInfo> {
-    const response = await this.#request({ type: "status", id });
+  /** Enumerate current live owners without enumerating retained history. */
+  public async listLive(signal?: AbortSignal): Promise<readonly RunSummary[]> {
+    const runs: RunSummary[] = [];
+    let after: RunId | null = null;
+    for (;;) {
+      const page = await this.listLivePage(after, null, signal);
+      runs.push(...page.runs);
+      if (page.nextCursor === null) {
+        return runs;
+      }
+      after = page.nextCursor;
+    }
+  }
+
+  /** Fetch an ascending page of live owners from a capable Runtime. */
+  public async listLivePage(
+    after: RunId | null = null,
+    limit: number | null = null,
+    signal?: AbortSignal,
+  ): Promise<RunPage> {
+    const response = await this.#request(
+      { type: "list_live", after, limit },
+      signal,
+    );
+    if (response.type !== "runs") {
+      throw unexpected("runs response", response.type);
+    }
+    return { runs: response.runs, nextCursor: response.next_cursor };
+  }
+
+  /** Observe one Run. Cancellation closes only this request's wire. */
+  public async status(
+    id: RunId,
+    options: { readonly signal?: AbortSignal } = {},
+  ): Promise<RunInfo> {
+    const response = await this.#request(
+      { type: "status", id },
+      options.signal,
+    );
     if (response.type !== "status") {
       throw unexpected("status response", response.type);
     }
@@ -815,14 +857,37 @@ export class CtxmuxClient {
     return await this.#attach(id, afterByte, "terminal");
   }
 
+  /** Capture the current read position or restore a saved one from this Native owner. */
+  public async attachTerminalRead(
+    id: RunId,
+    position?: TerminalReadPosition,
+  ): Promise<Attachment> {
+    if (position !== undefined)
+      validateTerminalReadPosition(position, "position");
+    return await this.#attach(id, 0, {
+      terminal_read: {
+        position: position === undefined ? null : { ...position },
+      },
+    });
+  }
+
   async #attach(
     id: RunId,
     afterByte: number,
-    view: "raw" | "terminal",
+    view: AttachmentView,
   ): Promise<Attachment> {
     validateCursor(afterByte, "afterByte");
     const { wire, runtime } = await this.#connectForDispatch();
     try {
+      const terminalRead =
+        typeof view === "object" ? view.terminal_read : undefined;
+      if (terminalRead !== undefined) {
+        const capability = RUNTIME_CAPABILITY_NATIVE_TERMINAL_READ_POSITION;
+        const advertised = runtime.capabilities[capability];
+        if (advertised === undefined || advertised < 1) {
+          throw new CtxmuxUnsupportedCapabilityError(capability, 1, advertised);
+        }
+      }
       await wire.send({
         type: "request",
         request: { type: "attach", id, after_byte: afterByte, view },
@@ -839,9 +904,31 @@ export class CtxmuxClient {
         (frame.snapshot.terminal.type === "not_requested") !== (view === "raw")
       ) {
         throw unexpected(
-          `exact Run ${view} attachment`,
+          "exact Run attachment for the requested view",
           frame.snapshot.terminal.type,
         );
+      }
+      if (terminalRead !== undefined) {
+        const { terminal, replay, resize_revision } = frame.snapshot;
+        const actual =
+          terminal.type === "basic_vt"
+            ? terminal.checkpoint.read_position
+            : undefined;
+        const requested = terminalRead.position;
+        if (
+          actual === undefined ||
+          (requested === null
+            ? actual.through_byte !== replay.latest_output_bytes ||
+              actual.resize_revision !== resize_revision
+            : actual.seed_id !== requested.seed_id ||
+              actual.through_byte !== requested.through_byte ||
+              actual.resize_revision !== requested.resize_revision)
+        ) {
+          throw new CtxmuxInvalidFrameError(
+            "$frame.snapshot.terminal.checkpoint.read_position",
+            "the exact requested terminal read position",
+          );
+        }
       }
       const snapshot = await receiveReplay(
         wire,
@@ -1000,9 +1087,17 @@ export class CtxmuxClient {
     }
   }
 
-  async #request(request: Request): Promise<Response> {
-    const { wire } = await this.#connectForDispatch();
+  async #request(request: Request, signal?: AbortSignal): Promise<Response> {
+    const { wire, runtime } = await this.#connectForDispatch(signal);
     try {
+      if (request.type === "list_live") {
+        const capability = RUNTIME_CAPABILITY_NATIVE_LIST_LIVE;
+        const advertised = runtime.capabilities[capability];
+        if ((advertised ?? 0) < 1) {
+          throw new CtxmuxUnsupportedCapabilityError(capability, 1, advertised);
+        }
+      }
+      signal?.throwIfAborted();
       await wire.send({ type: "request", request } satisfies ClientFrame);
       const frame = serverFrame(await wire.receive());
       if (frame.type === "error") {

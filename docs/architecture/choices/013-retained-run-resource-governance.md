@@ -3,11 +3,15 @@
 Current policy is amended by [decision 019](019-resource-policy-and-honest-qualification.md).
 Production has no fixed record/population ceiling; live owners follow host funding
 and optional operator quotas, independently of retained metadata and replay.
-Exact candidate fencing, quiescent cleanup, truthful receipts and atomic durable
-replacement from this decision remain required. The [current persistence owner
-contract](../../architecture.md#persistent-state-and-database-capacity) governs
-physical replay reclamation. The synchronous cascading deletion documented
-below belongs to the historical implementation.
+Exact candidate fencing and quiescent cleanup apply to memory-only replacement.
+Persistent history keeps the durable identity, creation key, specification and
+replay coordinates until explicit removal. The Runtime releases its in-memory
+Run after terminal publication, quiescence and reader release. Truthful receipts
+and the exact SQLite removal fence remain required.
+
+The [current persistence owner contract](../../architecture.md#persistent-state-and-database-capacity)
+governs physical replay reclamation. The synchronous cascading deletion below
+belongs to the historical implementation.
 
 ## Historical decision and qualification record
 

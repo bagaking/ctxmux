@@ -894,7 +894,7 @@ async fn durable_history_above_the_previous_cap_is_read_on_demand() {
     let runtime = client.runtime_info().await.unwrap();
     let mut spec = shell_spec("printf 'retained-output'");
     spec.env
-        .insert("STORED_CONTEXT".to_owned(), "context".repeat(224));
+        .insert("STORED_CONTEXT".to_owned(), "上下文".repeat(174));
     let key = CreateOperationKey::new("recorded-original").unwrap();
     let primary = client
         .start_with_operation_key(spec.clone(), key.clone())
@@ -986,6 +986,54 @@ async fn durable_history_above_the_previous_cap_is_read_on_demand() {
             .unwrap_err(),
         ErrorCode::CreationConflict,
     );
+    assert_eq!(
+        client
+            .runtime_info()
+            .await
+            .unwrap()
+            .capabilities
+            .get(ctxmux_protocol::RUNTIME_CAPABILITY_NATIVE_LIST_LIVE),
+        Some(&1),
+    );
+    assert!(
+        client
+            .list_live_page(None, None)
+            .await
+            .unwrap()
+            .runs
+            .is_empty()
+    );
+    let live_a = client
+        .start(shell_spec("stty -echo; printf 'live-a'; read line"))
+        .await
+        .unwrap();
+    let live_b = client
+        .start(shell_spec("stty -echo; printf 'live-b'; read line"))
+        .await
+        .unwrap();
+    let mut expected_live = vec![live_a.id, live_b.id];
+    expected_live.sort_unstable();
+    let first_live = client.list_live_page(None, Some(1)).await.unwrap();
+    assert_eq!(first_live.runs[0].id, expected_live[0]);
+    assert_eq!(first_live.next_cursor, Some(expected_live[0]));
+    let second_live = client
+        .list_live_page(first_live.next_cursor, Some(1))
+        .await
+        .unwrap();
+    assert_eq!(second_live.runs[0].id, expected_live[1]);
+    assert_eq!(second_live.next_cursor, None);
+    for live in [live_a, live_b] {
+        client.stop_once(live.id).await.unwrap();
+        wait_terminal(&client, live.id).await;
+    }
+    assert!(
+        client
+            .list_live_page(None, None)
+            .await
+            .unwrap()
+            .runs
+            .is_empty()
+    );
     let (attachment, saved) = client.attach(primary.id, 0).await.unwrap();
     assert_eq!(replay_bytes(&saved.replay.chunks), b"retained-output");
     drop(attachment);
@@ -1022,7 +1070,7 @@ async fn durable_history_above_the_previous_cap_is_read_on_demand() {
         runtime.runtime_id
     );
     let enumerated = client.list().await.unwrap();
-    assert_eq!(enumerated.len() as i64, rows + 1);
+    assert_eq!(enumerated.len() as i64, rows + 3);
     assert!(enumerated.iter().any(|run| run.id == primary.id));
     assert!(enumerated.iter().all(|run| run.retained_output_bytes == 0));
     assert_archive_error(

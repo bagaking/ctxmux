@@ -38,13 +38,25 @@ memory-only Registry uses exact quiescent replacement under its resident
 budget. Commit-unknown fences and physical owner admission remain authoritative.
 
 At startup SQLite verifies the schema, Run metadata and replay coordinates.
-The persistent Registry restores live descriptors, handoff Input and Stop
-receipt owners, and unresolved published output. Other Runs remain in SQLite.
-List reads ordered summary pages by the Run ID index, while Status,
-creation-key observation and retry, Fork, and Remove resolve an exact record.
-Attachment loads the selected raw ranges and an available identity-bound
-terminal checkpoint. Historical payload does not occupy the aggregate hot
-cache on startup.
+The one integrity pass validates the specifications. The post-normalization
+accounting pass reads their UTF-8 byte lengths from SQLite without loading
+overflow text. The persistent Registry restores live descriptors and unresolved
+published output. Planned exec verifies the exact durable IDs for inherited
+Input and Stop receipts and restores only their control state.
+
+After durable terminal publication, raw output settlement, native owner
+quiescence and the last reader release, the Registry releases the Run,
+creation-key index entry and hot replay. It keeps the compact last service
+observation for the active daemon instance and retains Input and Stop owners
+only for actual recovery state. A terminal Run without Input activity keeps
+the confirmed empty cursor without allocating an Input ledger. The disk row
+owns the original launch specification, creation key, lineage and replay
+coordinates throughout.
+
+List reads ordered summary pages by the Run ID index. List Live pages the
+current live index. Status, creation-key observation and retry, Fork, and
+Remove resolve exact records. Attachment loads the selected raw ranges and
+an available identity-bound terminal checkpoint.
 
 `ctxmuxd --resource-limits '<JSON>'` overrides `CTXMUX_RESOURCE_LIMITS`; omitted
 fields use the table below. Unknown fields, zero budgets, representation overflow,
@@ -67,36 +79,36 @@ unknown when a result cannot fit. It never silently receives extra memory. Unkno
 and duplicate JSON fields fail in both contracts; startup omission and explicit
 null remain distinct without reparsing the original JSON.
 
-| Field                               | Default                            | Owner and consequence                                                                                                          |
-| ----------------------------------- | ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
-| `live_runs`                         | null                               | Optional operator live-owner quota; host FD/PTY funding still applies                                                          |
-| `retained_runs`                     | null                               | Optional retained-record quota; persistent Start refuses a new row at the explicit limit, memory-only may replace a quiescent row                                              |
-| `metadata_bytes`                    | 64 MiB                             | Memory-only Registry metadata budget; persistent specifications and key retirement follow SQLite and real storage funding   |
-| `hot_output_bytes`                  | 1 GiB                              | Aggregate hot replay payload; reclaim offered history and backpressure only unoffered persistent bytes                         |
-| `run_output_bytes`                  | follows hot aggregate              | Optional independent per-Run hot replay quota; omitted quota follows `hot_output_bytes`                                        |
-| `live_event_bytes`                  | 64 MiB                             | Shared broadcast backing and one leased payload across receivers; attach refusal, Gap or observation discontinuity at pressure |
-| `durable_replay_bytes`              | null                               | Observed filesystem-funded disk history; optional explicit aggregate quota                                                     |
-| `durable_run_output_bytes`          | follows disk aggregate             | Optional independent per-Run disk quota; omitted quota follows `durable_replay_bytes`, with a monotone lifetime head           |
-| `database_bytes`                    | null                               | Optional operator page quota; otherwise the actual SQLite engine ceiling                                                       |
-| `wal_checkpoint_bytes`              | 8 MiB                              | Maximum staged transaction page charge and committed baseline checkpoint trigger                                               |
-| `control_state_bytes`               | 128 MiB                            | Shared Input payload/result and Stop receipt leases; refusal before effects, duplicate lookup before new admission             |
-| `handoff_bytes`                     | 256 MiB                            | Serialized manifest admission before relinquishing native ownership                                                            |
-| `creation_workers`                  | 8                                  | Concurrent launch/physical-overlap owners; awaited admission, host FD reserve follows this policy                              |
-| `foreground_observation_workers`    | max(1, available logical CPUs / 4) | Read-only OS observation jobs; separate from Input/Stop capacity. This is a width heuristic, not CPU reservation.              |
-| `foreground_observation_bytes`      | worker count × 1 MiB               | Omission follows the selected worker count, including explicit widths; admitted permits survive caller timeout.                |
-| `foreground_observation_timeout_ms` | 1000 ms                            | Caller wait; expiration reports unknown while issued observation work drains.                                                  |
-| `input_turn_commands`               | 64                                 | Completed commands before yielding a reactor turn; pending original commands remain owned                                      |
-| `input_turn_bytes`                  | 256 KiB                            | Written bytes before yielding a reactor turn; not a payload limit                                                              |
-| `stop_admission_timeout_ms`         | 250 ms                             | Cleanup-slot acquisition before a Stop side effect; explicit refusal on unavailable capacity                                   |
-| `diagnostic_queue_bytes`            | 64 MiB                             | Shared formatting, queued and active diagnostic allocations; producers never wait for stderr                                   |
-| `diagnostic_record_bytes`           | 1 MiB                              | One diagnostic record's configurable format budget; whole-record refusal is observable                                         |
-| `cleanup_workers`                   | 8                                  | Blocking session cleanup workers                                                                                               |
-| `finalize_workers`                  | 8                                  | Blocking durable terminal publication workers                                                                                  |
-| `input_queue_commands`              | 1024                               | Per-Run pending input commands, additionally byte-funded                                                                       |
-| `input_queue_bytes`                 | 4 MiB                              | Per-Run pending input payload                                                                                                  |
-| `input_result_entries`              | 256                                | Retained duplicate-result ledger window                                                                                        |
-| `input_result_bytes`                | 1 MiB                              | Per-Run retained input request payload, additionally globally funded                                                           |
-| `tmux_discovery_bytes`              | 128 KiB                            | Bounded discovery subprocess output; explicit configurable rejection                                                           |
+| Field                               | Default                            | Owner and consequence                                                                                                             |
+| ----------------------------------- | ---------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
+| `live_runs`                         | null                               | Optional operator live-owner quota; host FD/PTY funding still applies                                                             |
+| `retained_runs`                     | null                               | Optional retained-record quota; persistent Start refuses a new row at the explicit limit, memory-only may replace a quiescent row |
+| `metadata_bytes`                    | 64 MiB                             | Memory-only Registry metadata budget; persistent specifications and key retirement follow SQLite and real storage funding         |
+| `hot_output_bytes`                  | 1 GiB                              | Aggregate hot replay payload; reclaim offered history and backpressure only unoffered persistent bytes                            |
+| `run_output_bytes`                  | follows hot aggregate              | Optional independent per-Run hot replay quota; omitted quota follows `hot_output_bytes`                                           |
+| `live_event_bytes`                  | 64 MiB                             | Shared broadcast backing and one leased payload across receivers; attach refusal, Gap or observation discontinuity at pressure    |
+| `durable_replay_bytes`              | null                               | Observed filesystem-funded disk history; optional explicit aggregate quota                                                        |
+| `durable_run_output_bytes`          | follows disk aggregate             | Optional independent per-Run disk quota; omitted quota follows `durable_replay_bytes`, with a monotone lifetime head              |
+| `database_bytes`                    | null                               | Optional operator page quota; otherwise the actual SQLite engine ceiling                                                          |
+| `wal_checkpoint_bytes`              | 8 MiB                              | Maximum staged transaction page charge and committed baseline checkpoint trigger                                                  |
+| `control_state_bytes`               | 128 MiB                            | Shared Input payload/result and Stop receipt leases; refusal before effects, duplicate lookup before new admission                |
+| `handoff_bytes`                     | 256 MiB                            | Serialized manifest admission before relinquishing native ownership                                                               |
+| `creation_workers`                  | 8                                  | Concurrent launch/physical-overlap owners; awaited admission, host FD reserve follows this policy                                 |
+| `foreground_observation_workers`    | max(1, available logical CPUs / 4) | Read-only OS observation jobs; separate from Input/Stop capacity. This is a width heuristic, not CPU reservation.                 |
+| `foreground_observation_bytes`      | worker count × 1 MiB               | Omission follows the selected worker count, including explicit widths; admitted permits survive caller timeout.                   |
+| `foreground_observation_timeout_ms` | 1000 ms                            | Caller wait; expiration reports unknown while issued observation work drains.                                                     |
+| `input_turn_commands`               | 64                                 | Completed commands before yielding a reactor turn; pending original commands remain owned                                         |
+| `input_turn_bytes`                  | 256 KiB                            | Written bytes before yielding a reactor turn; not a payload limit                                                                 |
+| `stop_admission_timeout_ms`         | 250 ms                             | Cleanup-slot acquisition before a Stop side effect; explicit refusal on unavailable capacity                                      |
+| `diagnostic_queue_bytes`            | 64 MiB                             | Shared formatting, queued and active diagnostic allocations; producers never wait for stderr                                      |
+| `diagnostic_record_bytes`           | 1 MiB                              | One diagnostic record's configurable format budget; whole-record refusal is observable                                            |
+| `cleanup_workers`                   | 8                                  | Blocking session cleanup workers                                                                                                  |
+| `finalize_workers`                  | 8                                  | Blocking durable terminal publication workers                                                                                     |
+| `input_queue_commands`              | 1024                               | Per-Run pending input commands, additionally byte-funded                                                                          |
+| `input_queue_bytes`                 | 4 MiB                              | Per-Run pending input payload                                                                                                     |
+| `input_result_entries`              | 256                                | Retained duplicate-result ledger window                                                                                           |
+| `input_result_bytes`                | 1 MiB                              | Per-Run retained input request payload, additionally globally funded                                                              |
+| `tmux_discovery_bytes`              | 128 KiB                            | Bounded discovery subprocess output; explicit configurable rejection                                                              |
 
 Per-Run history has no independent default 4 MiB ceiling. Omitting the two
 per-Run quota fields derives their effective allowance from their respective

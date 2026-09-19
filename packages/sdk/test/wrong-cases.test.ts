@@ -3124,6 +3124,54 @@ test("SDK-02 coalesces daemon output Gaps at the latest byte cursor", async (con
   attachment.close();
 });
 
+for (const phase of ["hello", "response"] as const) {
+  test(`Status abort closes its ${phase} wire and leaves the next request usable`, async (context) => {
+    const reached = Promise.withResolvers<void>();
+    const closed = Promise.withResolvers<void>();
+    let connections = 0;
+    const request = {
+      type: "request",
+      request: { type: "status", id: RUN_ID },
+    };
+    const daemon = await mockDaemon(context, async (socket) => {
+      const wire = new MockPeer(socket);
+      if (++connections > 1) {
+        await wire.handshake();
+        assert.deepEqual(await wire.receive(), request);
+        wire.send({
+          type: "response",
+          response: { type: "status", run: runInfo() },
+        });
+        return;
+      }
+      if (phase === "hello") {
+        assert.deepEqual(await wire.receive(), {
+          type: "hello",
+          hello: { protocol: PROTOCOL_VERSION },
+        });
+      } else {
+        await wire.handshake();
+        assert.deepEqual(await wire.receive(), request);
+      }
+      reached.resolve();
+      assert.equal(await wire.receiveOptional(), undefined);
+      closed.resolve();
+    });
+    const client = new CtxmuxClient({ socketPath: daemon.socketPath });
+    const controller = new AbortController();
+    const result = assert.rejects(
+      client.status(RUN_ID, { signal: controller.signal }),
+      {
+        name: "AbortError",
+      },
+    );
+    await settleWithin(reached.promise, 1000);
+    controller.abort();
+    await settleWithin(Promise.all([result, closed.promise]), 1000);
+    assert.equal((await client.status(RUN_ID)).id, RUN_ID);
+  });
+}
+
 async function testRequestClose(
   context: test.TestContext,
   mode: "finish" | "destroy",

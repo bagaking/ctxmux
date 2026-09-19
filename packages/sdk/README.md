@@ -106,6 +106,12 @@ try {
 }
 ```
 
+On a Runtime that advertises `native.list_live`, use
+`listLive(signal?)` or `listLivePage(after, limit, signal?)` to enumerate
+current live owners. Use `status(runId, { signal })` to resolve a known Run
+even after it leaves the live set. A caller can abort those observes by closing
+its own connection. Use `list()` to read the retained catalogue.
+
 Keys are compared exactly; the SDK does not whitelist, normalize, infer them
 from an operation, or send them on the wire. A mismatch closes before business
 dispatch and never authorizes fallback. Raw inspection still validates the

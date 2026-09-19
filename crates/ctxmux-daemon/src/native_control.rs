@@ -930,11 +930,29 @@ impl NativeControlOwner {
             .map(|state| NativeControlTurn { state })
     }
 
+    pub(crate) fn restore_service(&self, service: NativeService) {
+        if let Err(service) = self.inner.service.set(service) {
+            assert!(
+                self.inner
+                    .service
+                    .get()
+                    .is_some_and(|owner| owner.same_owner(&service)),
+                "one Native control service binding"
+            );
+        }
+    }
+
     pub(crate) fn bind_service(&self, service: NativeService) {
-        assert!(
-            self.inner.service.set(service).is_ok(),
-            "one Native control service binding"
-        );
+        if let Err(service) = self.inner.service.set(service) {
+            assert!(
+                self.inner
+                    .service
+                    .get()
+                    .is_some_and(|owner| owner.same_owner(&service)),
+                "one Native control service binding"
+            );
+            return;
+        }
         self.inner.publish_input(&self.inner.lock_state());
     }
 
@@ -1895,6 +1913,15 @@ impl NativeControlOwner {
     #[cfg(test)]
     pub(crate) fn applied_input_bytes(&self) -> u64 {
         self.inner.lock_state().applied_input_bytes
+    }
+
+    pub(crate) fn has_closed_input_facts(&self) -> bool {
+        let state = self.inner.lock_state();
+        state.applied_input_bytes != 0
+            || !state.input_operations.is_empty()
+            || state.input_failure.is_some()
+            || state.owner_failure.is_some()
+            || self.inner.owner_failure.get().is_some()
     }
 
     /// Snapshot the complete bounded recoverable-Input contract after the

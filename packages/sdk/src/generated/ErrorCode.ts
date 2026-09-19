@@ -14,6 +14,7 @@ export type ErrorCode =
   | "backend_unavailable"
   | "unsupported_backend_version"
   | "unsupported_capability"
+  | "terminal_read_unavailable"
   | "target_changed"
   | "creation_conflict"
   | "creation_retired"

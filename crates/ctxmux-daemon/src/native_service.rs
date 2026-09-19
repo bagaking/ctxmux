@@ -3,7 +3,7 @@
 //! Mutating owners publish while holding their own lock, then this cell. Readers
 //! take only this cell; publication takes only the existing event owner. Neither
 //! path calls back into control, output, process discovery or terminal export.
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, Weak};
 
 use ctxmux_protocol::{
     NativeInputPhase, NativeInputStatus, NativeOutputStatus, NativeOwnerStatus,
@@ -17,7 +17,7 @@ pub(crate) struct NativeService(Arc<ServiceInner>);
 
 struct ServiceInner {
     snapshot: Mutex<NativeServiceSnapshot>,
-    run: OnceLock<Weak<Run>>,
+    run: Mutex<Weak<Run>>,
 }
 
 impl NativeService {
@@ -52,19 +52,33 @@ impl NativeService {
                 },
                 terminal_fault: None,
             }),
-            run: OnceLock::new(),
+            run: Mutex::new(Weak::new()),
         }))
     }
 
     pub(crate) fn bind(&self, run: &Arc<Run>) {
+        let mut owner = mutex_lock(&self.0.run);
         assert!(
-            self.0.run.set(Arc::downgrade(run)).is_ok(),
-            "one native service owner per Run"
+            owner.strong_count() == 0,
+            "one live native service binding per Run"
         );
+        *owner = Arc::downgrade(run);
+    }
+
+    pub(crate) fn same_owner(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    pub(crate) fn release_binding(&self) {
+        *mutex_lock(&self.0.run) = Weak::new();
     }
 
     pub(crate) fn snapshot(&self) -> NativeServiceSnapshot {
         mutex_lock(&self.0.snapshot).clone()
+    }
+
+    pub(crate) fn confirm_empty_closed_input(&self) {
+        self.update(|snapshot| snapshot.input.completed_input_bytes = Some(0));
     }
 
     pub(crate) fn update_input(&self, input: NativeInputStatus) {
@@ -161,7 +175,8 @@ impl NativeService {
             .expect("native service revision remains representable");
         // Keep the event ordered with the transition. No other owner mutex is
         // acquired by publish_event, and snapshot never acquires an owner lock.
-        if let Some(run) = self.0.run.get().and_then(Weak::upgrade) {
+        let owner = mutex_lock(&self.0.run).upgrade();
+        if let Some(run) = owner {
             run.publish_event(RunEvent::ServiceChanged {
                 service: snapshot.clone(),
             });

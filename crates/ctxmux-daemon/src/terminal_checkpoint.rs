@@ -2,10 +2,11 @@
 
 use ctxmux_protocol::{
     OutputReplay, RunId, TerminalCheckpointHeader, TerminalCheckpointUnavailableReason as Reason,
-    TerminalContinuation, TerminalReplayPart, TerminalResize, TerminalSize,
+    TerminalContinuation, TerminalReadPosition, TerminalReplayPart, TerminalResize, TerminalSize,
     visit_terminal_replay_tail,
 };
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 /// VT state is derived from the original bytes. A library unwind invalidates that
 /// one model; it must not unwind the shared PTY owner or decide a child's lifecycle.
@@ -33,7 +34,8 @@ impl StoredCheckpoint {
         first: u64,
         head: u64,
     ) -> Result<(TerminalContinuation, Vec<u8>, u64), Reason> {
-        let checkpoint = self.checkpoint;
+        let mut checkpoint = self.checkpoint;
+        checkpoint.read_position = None;
         if checkpoint.through_byte < first {
             return Err(Reason::TailEvicted);
         }
@@ -77,6 +79,7 @@ impl StoredCheckpoint {
 pub(crate) struct TerminalModel {
     parser: vt100::Parser,
     checkpoint: Option<StoredCheckpoint>,
+    read_seed: Option<Uuid>,
     resize_revision: u64,
     geometry_valid: bool,
     #[cfg(test)]
@@ -88,6 +91,7 @@ impl TerminalModel {
         let mut model = Self {
             parser: vt100::Parser::new(size.rows, size.cols, HISTORY_ROWS),
             checkpoint: None,
+            read_seed: None,
             resize_revision: 0,
             geometry_valid: true,
             #[cfg(test)]
@@ -129,6 +133,7 @@ impl TerminalModel {
         if let Some(checkpoint) = &mut self.checkpoint {
             if checkpoint.resizes.len() == MAX_RESIZE_TAIL {
                 self.geometry_valid = false;
+                self.read_seed = None;
             } else {
                 checkpoint.resizes.push(resize.clone());
             }
@@ -182,10 +187,12 @@ impl TerminalModel {
                 restore_scrollback_rows: seed.restore_scrollback_rows.map(|rows| rows as u64),
                 resize_after_restore_bytes: prefix_bytes as u64,
                 restore_bytes: restore.len() as u64,
+                read_position: None,
             },
             restore,
             resizes: Vec::new(),
         });
+        self.read_seed = None;
         self.geometry_valid = true;
         true
     }
@@ -196,6 +203,7 @@ impl TerminalModel {
             .as_ref()
             .is_none_or(|c| c.checkpoint.through_byte < first)
         {
+            self.read_seed = None;
             self.cut(id, latest)
         } else {
             false
@@ -207,7 +215,9 @@ impl TerminalModel {
         id: RunId,
         latest: u64,
     ) -> Result<&StoredCheckpoint, Reason> {
-        self.cut(id, latest);
+        if self.read_seed.is_none() {
+            self.cut(id, latest);
+        }
         let saved = self.checkpoint.as_ref().ok_or(Reason::CheckpointTooLarge)?;
         if !self.geometry_valid {
             return Err(Reason::InvalidCheckpoint);
@@ -230,6 +240,70 @@ impl TerminalModel {
             ),
             Err(reason) => (TerminalContinuation::Unavailable { reason }, Vec::new()),
         }
+    }
+
+    pub(crate) fn read_continuation(
+        &mut self,
+        id: RunId,
+        first: u64,
+        latest: u64,
+        requested: Option<TerminalReadPosition>,
+    ) -> Option<(TerminalContinuation, Vec<u8>)> {
+        if self
+            .checkpoint
+            .as_ref()
+            .is_some_and(|saved| saved.checkpoint.through_byte < first)
+        {
+            self.read_seed = None;
+        }
+        if requested.is_none() && self.read_seed.is_none() {
+            self.cut(id, latest);
+        }
+        let saved = self.checkpoint.as_ref()?;
+        if !self.geometry_valid || saved.checkpoint.through_byte < first {
+            return None;
+        }
+        let position = match requested {
+            Some(position) => {
+                let retained = self.read_seed?;
+                if position.seed_id != retained
+                    || !(saved.checkpoint.through_byte..=latest).contains(&position.through_byte)
+                    || !(saved.checkpoint.resize_revision..=self.resize_revision)
+                        .contains(&position.resize_revision)
+                {
+                    return None;
+                }
+                let split = saved
+                    .resizes
+                    .partition_point(|resize| resize.resize_revision <= position.resize_revision);
+                if split
+                    .checked_sub(1)
+                    .and_then(|i| saved.resizes.get(i))
+                    .is_some_and(|resize| resize.through_byte > position.through_byte)
+                    || saved
+                        .resizes
+                        .get(split)
+                        .is_some_and(|resize| resize.through_byte < position.through_byte)
+                {
+                    return None;
+                }
+                position
+            }
+            None => TerminalReadPosition {
+                seed_id: *self.read_seed.get_or_insert_with(Uuid::new_v4),
+                through_byte: latest,
+                resize_revision: self.resize_revision,
+            },
+        };
+        let mut checkpoint = saved.checkpoint.clone();
+        checkpoint.read_position = Some(position);
+        Some((
+            TerminalContinuation::BasicVt {
+                checkpoint,
+                resizes: saved.resizes.clone(),
+            },
+            saved.restore.clone(),
+        ))
     }
 
     pub(crate) fn stored(&self) -> Option<StoredCheckpoint> {
@@ -276,6 +350,7 @@ impl TerminalModel {
         Self {
             parser,
             checkpoint: Some(saved),
+            read_seed: None,
             resize_revision,
             geometry_valid: true,
             #[cfg(test)]

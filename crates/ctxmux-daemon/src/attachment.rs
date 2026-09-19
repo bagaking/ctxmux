@@ -55,6 +55,17 @@ pub(super) async fn handle_pinned(
     request_permit: UpgradeRequestPermit,
     initial_response: Option<Response>,
 ) -> Result<(), ConnectionError> {
+    let read_position = matches!(view, AttachmentView::TerminalRead { .. });
+    if read_position && after_byte != 0 {
+        send(
+            &mut wire,
+            &invalid_request(
+                "terminal read attachment requires zero after_byte; use its read position",
+            ),
+        )
+        .await?;
+        return Ok(());
+    }
     let (_guard, subscription) = match run.try_subscribe() {
         Ok(subscription) => subscription,
         Err(error) => {
@@ -69,7 +80,17 @@ pub(super) async fn handle_pinned(
         hook.pause_once(AttachmentHookPoint::AfterSubscribe).await;
     }
     let snapshot = match run.attachment_snapshot(after_byte, view).await {
-        Ok(snapshot) => snapshot,
+        Ok(Some(snapshot)) => snapshot,
+        Ok(None) => {
+            send(
+                &mut wire,
+                &ServerFrame::Error {
+                    error: terminal_read_unavailable(),
+                },
+            )
+            .await?;
+            return Ok(());
+        }
         Err(error) => {
             send(
                 &mut wire,
@@ -146,16 +167,15 @@ pub(super) async fn handle_pinned(
         };
         if page.first_available_byte > replay_cursor {
             if has_terminal_seed {
-                send(
-                    &mut wire,
-                    &ServerFrame::Error {
-                        error: ProtocolError::new(
-                            ErrorCode::Io,
-                            "terminal checkpoint original tail was evicted while replay was streaming; raw attachment remains available",
-                        ),
-                    },
-                )
-                .await?;
+                let error = if read_position {
+                    terminal_read_unavailable()
+                } else {
+                    ProtocolError::new(
+                        ErrorCode::Io,
+                        "terminal checkpoint original tail was evicted while replay was streaming; raw attachment remains available",
+                    )
+                };
+                send(&mut wire, &ServerFrame::Error { error }).await?;
                 return Ok(());
             }
             send(
@@ -336,6 +356,13 @@ pub(super) async fn handle_pinned(
             }
         }
     }
+}
+
+fn terminal_read_unavailable() -> ProtocolError {
+    ProtocolError::new(
+        ErrorCode::TerminalReadUnavailable,
+        "the original terminal read position cannot be reconstructed from this Run's retained seed, bytes and geometry",
+    )
 }
 
 // Borrow the shared, funded payload while encoding. Broadcast fanout must not

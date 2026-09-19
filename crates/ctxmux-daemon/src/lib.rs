@@ -716,6 +716,7 @@ async fn serve_with_publication(
         tokio::select! {
             _ = publication_tick.tick() => {
                 manager.advance_pending_persistence();
+                manager.registry.park_terminal_runs();
                 if publication.observe() {
                     publish_readiness(&mut readiness_fd, &manager)?;
                 }
@@ -1089,6 +1090,7 @@ async fn drive_exec_upgrade(
             _ = sigchld.recv() => manager.native_runs.owner_wake().wake(),
             _ = service_tick.tick() => {
                 manager.advance_pending_persistence();
+                manager.registry.park_terminal_runs();
                 if !publication_repair_requested
                     && let Err(error) = ensure_socket_identity(
                         &publication.guard.path, publication.guard.identity,
@@ -1251,6 +1253,10 @@ fn perform_exec_upgrade(
     }
     let stop_operations = snapshot_stop_operations_for_upgrade(manager)?;
     let retained = manager.registry.snapshot();
+    let closed_input_receipts = manager
+        .registry
+        .snapshot_closed_input()
+        .map_err(|failures| UpgradeAbort::BeforeExtract(ServerError::Shutdown { failures }))?;
     let epoch = manager.daemon_instance.to_string();
     let listener_fd = listener.as_raw_fd();
     let state_lock_fd = manager
@@ -1311,7 +1317,7 @@ fn perform_exec_upgrade(
                 return Err("handoff native owner contains an unpublished Run".to_owned());
             }
             let live_ids: HashSet<_> = live.iter().map(|run| run.run_id).collect();
-            let mut closed_inputs = Vec::new();
+            let mut closed_inputs = closed_input_receipts;
             for run in &retained {
                 if live_ids.contains(&run.id) {
                     continue;
@@ -2389,6 +2395,14 @@ impl RunManager {
             ),
             (RUNTIME_CAPABILITY_NATIVE_START.to_owned(), 1),
             (
+                ctxmux_protocol::RUNTIME_CAPABILITY_NATIVE_LIST_LIVE.to_owned(),
+                1,
+            ),
+            (
+                ctxmux_protocol::RUNTIME_CAPABILITY_NATIVE_TERMINAL_READ_POSITION.to_owned(),
+                1,
+            ),
+            (
                 ctxmux_protocol::RUNTIME_CAPABILITY_NATIVE_INPUT_CHANNEL.to_owned(),
                 1,
             ),
@@ -2549,9 +2563,7 @@ impl RunManager {
         let incarnation_failure = IncarnationFailure::default();
         let retention_budget = RetentionBudget::with_resources(resources);
         let known: HashSet<_> = recovered.iter().map(|run| run.info.id).collect();
-        if adopt.keys().any(|id| !known.contains(id))
-            || closed_inputs.iter().any(|run| !known.contains(&run.run_id))
-        {
+        if adopt.keys().any(|id| !known.contains(id)) {
             return Err(ProtocolError::new(
                 ErrorCode::Internal,
                 "handoff contains a Run absent from durable Registry",
@@ -2608,6 +2620,7 @@ impl RunManager {
                     qualification_stats.clone(),
                     retention_budget.clone(),
                     control,
+                    None,
                     resize_revision,
                 )
             };
@@ -2620,9 +2633,11 @@ impl RunManager {
             registry: RunRegistry::recovered_with_handoff_and_stats(
                 runs,
                 stop_operations,
+                closed_inputs,
                 qualification_stats.clone(),
                 resources,
-                native_input_drains.control_budget(),
+                &native_input_drains,
+                &native_runs.owner_wake(),
             )?,
             creation_flights,
             unpublished_cleanups: UnpublishedCleanupOwner::with_slots(
@@ -2677,7 +2692,7 @@ impl RunManager {
         Ok(
             archived.map_or(observation, |run| CreationObservation::Retained {
                 operation_key: operation_key.clone(),
-                run: Box::new(run.info),
+                run: Box::new(self.with_closed_service(run.info)),
             }),
         )
     }
@@ -2785,7 +2800,7 @@ impl RunManager {
                         "Run creation operation key is already bound to a different request",
                     ));
                 }
-                return Ok(archived.info);
+                return Ok(self.with_closed_service(archived.info));
             }
             let retired = persistence
                 .creation_retirement(operation_key.clone(), None)
@@ -3765,7 +3780,17 @@ impl RunManager {
                 "live Run has no available native owner",
             ));
         }
-        Ok(info)
+        Ok(self.with_closed_service(info))
+    }
+
+    fn with_closed_service(&self, mut info: RunInfo) -> RunInfo {
+        if let Some(owner) = self.registry.closed_service_and_resize(info.id).0 {
+            let service = owner.snapshot();
+            info.applied_input_bytes = service.input.completed_input_bytes;
+            info.current_size = service.input.current_size;
+            info.native_service = Some(service);
+        }
+        info
     }
 
     async fn pin_for_read(
@@ -3796,12 +3821,25 @@ impl RunManager {
         let operation_key = recovered.operation_key.clone();
         let durable = persistence.archived_run_binding(&recovered);
         let metadata_owner = durable.metadata_bytes_owner();
-        let run = Run::recover(
+        let input = self.registry.closed_input_owner(
+            id,
+            &self.native_input_drains,
+            &self.native_runs.owner_wake(),
+        );
+        let (service, resize_revision) = self.registry.closed_service_and_resize(id);
+        if let (Some(input), Some(service)) = (&input, &service) {
+            input.restore_service(service.clone());
+        }
+        let control = input.map(RunControl::Native);
+        let run = Run::recover_with_control(
             recovered,
             durable,
             self.terminal_publications.clone(),
             self.qualification_stats.clone(),
             self.retention_budget.clone(),
+            control,
+            service,
+            resize_revision,
         );
         self.registry
             .cache_archive(operation_key, run, metadata_owner);
@@ -3903,18 +3941,17 @@ impl RunManager {
     async fn begin_public_stop(
         self: &Arc<Self>,
         operation: RecoverableStop,
-    ) -> Result<RecoverableStopFlight, ControlFailure> {
-        let id = operation.id;
-        match self.begin_recoverable_stop(operation) {
-            Err(failure) if failure.error.code == ErrorCode::RunNotFound => {
-                self.public_info(id).await.map_err(control_not_applied)?;
-                Err(control_not_applied(ProtocolError::new(
-                    ErrorCode::InvalidRunState,
-                    format!("cannot control historical Run {id}"),
-                )))
-            }
-            result => result,
-        }
+    ) -> Result<(RecoverableStopFlight, Option<creation::ArchiveReadGuard>), ControlFailure> {
+        self.validate_recoverable_stop(&operation, None)?;
+        self.registry
+            .check_stop_key_owner(operation.id, &operation.operation_key)?;
+        let (run, archive) = self
+            .pin_for_read(operation.id)
+            .await
+            .map_err(control_not_applied)?;
+        let flight = self.begin_recoverable_stop(operation);
+        drop(run);
+        Ok((flight?, archive))
     }
 
     fn begin_recoverable_stop(
@@ -5650,6 +5687,7 @@ impl Run {
             retention_budget,
             None,
             None,
+            None,
         )
     }
 
@@ -5662,12 +5700,15 @@ impl Run {
         qualification_stats: QualificationStats,
         retention_budget: RetentionBudget,
         control: Option<RunControl>,
+        service: Option<native_service::NativeService>,
         resize_revision: Option<u64>,
     ) -> Arc<Self> {
         let terminal_ordinal = OnceLock::new();
         terminal_publications.recover(&terminal_ordinal);
-        let native_service = matches!(&recovered.info.backend, RunBackend::Native)
-            .then(|| native_service::NativeService::new(true));
+        let native_service = service.or_else(|| {
+            matches!(&recovered.info.backend, RunBackend::Native)
+                .then(|| native_service::NativeService::new(true))
+        });
         let run = Arc::new(Self {
             id: recovered.info.id,
             spec: recovered.info.spec,
@@ -6449,18 +6490,20 @@ impl Run {
         self: &Arc<Self>,
         after_byte: u64,
         view: AttachmentView,
-    ) -> Result<AttachedSnapshot, persistence::PersistenceError> {
+    ) -> Result<Option<AttachedSnapshot>, persistence::PersistenceError> {
         // Metadata can acquire control locks; do not nest them under output.
         let mut run = self.info();
-        let (mut terminal, mut terminal_restore, mut resize_revision, head, retained_terminal) = {
+        let (terminal, mut resize_revision, head, retained_terminal) = {
             let mut output = self.lock_owner(&self.output);
-            let (terminal, restore) = match view {
-                AttachmentView::Terminal => output.terminal_snapshot(self.id),
-                AttachmentView::Raw => (TerminalContinuation::NotRequested, Vec::new()),
+            let terminal = match view {
+                AttachmentView::Terminal => Some(output.terminal_snapshot(self.id)),
+                AttachmentView::TerminalRead { position } => {
+                    output.terminal_read_snapshot(self.id, position)
+                }
+                AttachmentView::Raw => Some((TerminalContinuation::NotRequested, Vec::new())),
             };
             (
                 terminal,
-                restore,
                 output.resize_revision,
                 output.latest_output_bytes(),
                 output.retained_terminal.is_some(),
@@ -6469,7 +6512,12 @@ impl Run {
         if retained_terminal && view == AttachmentView::Terminal && self.native_runs.is_some() {
             self.start_retained_terminal();
         }
-        if matches!(terminal, TerminalContinuation::Unavailable { .. }) {
+        let Some((mut terminal, mut terminal_restore)) = terminal else {
+            return Ok(None);
+        };
+        if matches!(view, AttachmentView::Terminal)
+            && !matches!(terminal, TerminalContinuation::BasicVt { .. })
+        {
             let durable = self.lock_owner(&self.persistence).active().cloned();
             if let Some(durable) = durable
                 && let Some((saved, oldest)) = durable.archived_terminal_checkpoint(self.id).await?
@@ -6493,6 +6541,9 @@ impl Run {
         if matches!(terminal, TerminalContinuation::BasicVt { .. })
             && replay.first_available_byte > replay_start
         {
+            if matches!(view, AttachmentView::TerminalRead { .. }) {
+                return Ok(None);
+            }
             terminal = TerminalContinuation::Unavailable {
                 reason: TerminalCheckpointUnavailableReason::TailEvicted,
             };
@@ -6504,13 +6555,13 @@ impl Run {
         }
         run.latest_output_bytes = head;
         run.first_available_byte = replay.first_available_byte;
-        Ok(AttachedSnapshot {
+        Ok(Some(AttachedSnapshot {
             run,
             replay,
             terminal,
             terminal_restore,
             resize_revision,
-        })
+        }))
     }
 
     async fn attachment_replay_page(
@@ -6655,6 +6706,11 @@ impl Run {
 
     fn is_running(&self) -> bool {
         mutex_lock(&self.state).is_running()
+    }
+
+    fn durable_terminal_confirmed(&self) -> bool {
+        self.durable_output()
+            .is_some_and(persistence::OutputBinding::terminal_committed)
     }
 
     fn collection_ordinal(&self) -> Option<TerminalOrdinal> {
@@ -6861,6 +6917,9 @@ impl Run {
         // terminal state, never the write that is about to happen. The waiter's
         // own `is_running` recheck also covers this, so no test goes red on the
         // swap -- it is defence in depth, not a tested guarantee.
+        if let Some(permit) = mutex_lock(&self.live_permit).as_ref() {
+            permit.mark_terminal();
+        }
         self.terminal_visible.notify_waiters();
     }
 
@@ -7759,6 +7818,20 @@ impl OutputLog {
         resize
     }
 
+    fn terminal_read_snapshot(
+        &mut self,
+        id: RunId,
+        position: Option<ctxmux_protocol::TerminalReadPosition>,
+    ) -> Option<(TerminalContinuation, Vec<u8>)> {
+        let first = self.first_available_byte();
+        let head = self.latest_output_bytes();
+        self.derive_terminal(
+            ctxmux_protocol::NativeTerminalFaultStage::Export,
+            |terminal| terminal.read_continuation(id, first, head, position),
+        )
+        .flatten()
+    }
+
     fn terminal_snapshot(&mut self, id: RunId) -> (TerminalContinuation, Vec<u8>) {
         if let Some(pending) = &self.retained_terminal {
             let saved = &pending.saved;
@@ -8275,8 +8348,8 @@ async fn handle_recoverable_stop_attachment(
     after_byte: u64,
     request_permit: UpgradeRequestPermit,
 ) -> Result<(), ConnectionError> {
-    let flight = match manager.begin_public_stop(operation).await {
-        Ok(flight) => flight,
+    let (_archive, flight) = match manager.begin_public_stop(operation).await {
+        Ok((flight, archive)) => (archive, flight),
         Err(failure) => {
             send(
                 &mut wire,
@@ -8551,6 +8624,14 @@ async fn execute_request(
             let (runs, next_cursor) = manager.list_public(after, limit).await?;
             Ok(Response::Runs { runs, next_cursor })
         }
+        Request::ListLive { after, limit } => {
+            let limit = clamp_list_limit(limit);
+            let mut runs = manager.registry.list_live_after(after, limit + 1);
+            let has_more = runs.len() > limit;
+            runs.truncate(limit);
+            let next_cursor = has_more.then(|| runs.last().map(|run| run.id)).flatten();
+            Ok(Response::Runs { runs, next_cursor })
+        }
         Request::Status { id } => Ok(Response::Status {
             run: manager.public_info(id).await?,
         }),
@@ -8637,8 +8718,8 @@ async fn recoverable_stop_response(
     manager: &Arc<RunManager>,
     operation: RecoverableStop,
 ) -> Result<Response, ProtocolError> {
-    let flight = match manager.begin_public_stop(operation).await {
-        Ok(flight) => flight,
+    let (_archive, flight) = match manager.begin_public_stop(operation).await {
+        Ok((flight, archive)) => (archive, flight),
         Err(failure) => return Ok(Response::ControlRejected { failure }),
     };
     let (run, result) = flight.resolve().await;
@@ -10511,6 +10592,149 @@ mod tests {
             )
         });
         (InProcessServer::start(manager), hook, reached_rx)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn durable_history_releases_resident_runs_after_the_original_reader() {
+        let state = tempfile::tempdir().unwrap();
+        let (persistence, recovered) =
+            super::Persistence::open(state.path().join("state")).unwrap();
+        let (reached_tx, mut reached_rx) = mpsc::unbounded_channel();
+        let hook = Arc::new(AttachmentTestHook {
+            point: AttachmentHookPoint::AfterSubscribe,
+            armed: AtomicBool::new(true),
+            reached: reached_tx,
+            release: Notify::new(),
+        });
+        let manager = Arc::new(RunManager {
+            attachment_hook: Some(Arc::clone(&hook)),
+            ..RunManager::persistent(persistence, recovered)
+        });
+        let server = InProcessServer::start(manager.clone());
+        let client = &server.client;
+        let instance = client.daemon_instance().await.unwrap();
+
+        let mut spec = long_running_spec();
+        spec.program = "/bin/sh".to_owned();
+        spec.args = vec![
+            "-c".to_owned(),
+            "stty -echo -opost; printf READY; exec cat".to_owned(),
+        ];
+        spec.env
+            .insert("REAL_HISTORY_SPEC".to_owned(), "上下文".repeat(1600));
+        let key = ctxmux_protocol::CreateOperationKey::new("original-owner").unwrap();
+        let started = client
+            .start_with_operation_key(spec.clone(), key.clone())
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !client
+                .status(started.id)
+                .await
+                .unwrap()
+                .durable_output_bytes
+                .is_some_and(|head| head >= 5)
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let input = ctxmux_protocol::RecoverableInput {
+            daemon_instance: instance,
+            operation_key: ctxmux_protocol::InputOperationKey::new("original-input").unwrap(),
+            id: started.id,
+            expected_byte: 0,
+            data: b"hello\n".to_vec(),
+        };
+        let applied = client
+            .recoverable_input(input.clone())
+            .await
+            .unwrap()
+            .receipt;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while client
+                .status(started.id)
+                .await
+                .unwrap()
+                .durable_output_bytes
+                != Some(11)
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let attach_client = client.clone();
+        let id = started.id;
+        let reader = tokio::spawn(async move { attach_client.attach(id, 0).await.unwrap() });
+        tokio::time::timeout(Duration::from_secs(5), reached_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let stop = client.prepare_stop(id).await.unwrap();
+        let stopped = client.stop(stop.clone()).await.unwrap();
+        wait_for_exit(client, id).await;
+        manager.registry.park_terminal_runs();
+        assert_eq!(manager.registry.residency_counts(), (1, 1, 0, 0));
+        assert_eq!(client.list().await.unwrap()[0].retained_output_bytes, 11);
+        hook.release.notify_one();
+        let (attachment, snapshot) = reader.await.unwrap();
+        assert_eq!(replay_bytes(&snapshot.replay.chunks), b"READYhello\n");
+        drop(attachment);
+
+        let plain = client
+            .start(RunSpec {
+                program: "/bin/sh".to_owned(),
+                args: vec!["-c".to_owned(), "printf no-receipt".to_owned()],
+                ..long_running_spec()
+            })
+            .await
+            .unwrap();
+        wait_for_exit(client, plain.id).await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while manager.registry.residency_counts() != (0, 0, 2, 1) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.expect("actual listener maintenance parks both terminal Runs with only one funded Input ledger");
+
+        eprintln!(
+            "closed no-receipt observation payload approximately {} bytes before hash table overhead",
+            super::RunRegistry::closed_run_observation_bytes()
+        );
+        let list = client.list().await.unwrap();
+        assert_eq!(list.len(), 2);
+        assert!(list.iter().all(|run| run.retained_output_bytes == 0));
+        assert!(
+            client
+                .list_live_page(None, None)
+                .await
+                .unwrap()
+                .runs
+                .is_empty()
+        );
+        assert_eq!(
+            client.status(plain.id).await.unwrap().applied_input_bytes,
+            Some(0)
+        );
+        let exact = client.status(id).await.unwrap();
+        assert_eq!(exact.spec.as_ref(), Some(&spec));
+        assert_eq!(exact.applied_input_bytes, Some(6));
+        assert_eq!(client.daemon_instance().await.unwrap(), instance);
+        assert_eq!(
+            client.start_with_operation_key(spec, key).await.unwrap().id,
+            id
+        );
+        assert_eq!(
+            client.recoverable_input(input).await.unwrap().receipt,
+            applied
+        );
+        assert_eq!(client.stop(stop).await.unwrap().receipt, stopped.receipt);
+        let (reopened, snapshot) = client.attach(id, 5).await.unwrap();
+        assert_eq!(replay_bytes(&snapshot.replay.chunks), b"hello\n");
+        drop(reopened);
     }
 
     pub(super) async fn wait_for_exit(client: &Client, id: ctxmux_protocol::RunId) {
