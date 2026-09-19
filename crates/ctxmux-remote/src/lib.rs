@@ -457,14 +457,17 @@ pub async fn connect(
     // means the directory is always one this call created rather than one it
     // adopted and tightened.
     let private_dir = create_tunnel_dir(&parent)?;
-    let socket_path = private_dir.join("owner-host.sock");
-    // A colon cannot be escaped inside an `ssh -L` specification. The remote half
-    // is validated at construction; the local half is derived from a
-    // caller-supplied directory, so it is checked here for the same reason.
-    if socket_path.to_string_lossy().contains(':') {
-        let _ = fs::remove_dir(&private_dir);
+    let mut tunnel = RemoteTunnel {
+        socket_path: private_dir.join("owner-host.sock"),
+        private_dir,
+        child: None,
+    };
+    // A colon cannot be escaped inside an `ssh -L` specification. The remote
+    // half is validated at construction; the local half is derived from the
+    // caller-supplied directory.
+    if tunnel.socket_path().to_string_lossy().contains(':') {
         return Err(RemoteEndpointError::PrepareLocalSocket {
-            path: private_dir,
+            path: tunnel.private_dir.clone(),
             source: io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "local tunnel directory must not contain ':'",
@@ -472,60 +475,33 @@ pub async fn connect(
         });
     }
 
-    let child = spawn_tunnel(endpoint, &socket_path)?;
-    let mut tunnel = RemoteTunnel {
-        socket_path,
-        private_dir,
-        child: Some(child),
-    };
+    tunnel.child = Some(spawn_tunnel(endpoint, tunnel.socket_path())?);
     await_ready(&mut tunnel, endpoint).await?;
     Ok(tunnel)
 }
 
 /// Create one fresh owner-only directory for a single tunnel.
-///
-/// Both levels are created owner-only from the instant they exist. A plain
-/// `create_dir` applies the process umask, which typically yields `0o755`, and
-/// tightening afterwards both leaves a window and follows a symlink an attacker
-/// could have planted in a writable parent. `tempfile::tempdir_in` has the same
-/// umask behavior, so the directory is created here instead.
-///
-/// Uniqueness comes from `DirBuilder::create` being exclusive: a name that loses
-/// a race fails with `AlreadyExists` and the next candidate is tried. Names are
-/// sequential rather than random because the exclusive create, not the name, is
-/// what makes this safe.
+/// Both levels receive owner-only permissions at creation.
 fn create_tunnel_dir(parent: &Path) -> Result<PathBuf, RemoteEndpointError> {
-    use std::os::unix::fs::DirBuilderExt;
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 
-    let map_error = |source: io::Error| RemoteEndpointError::PrepareLocalSocket {
+    let map_error = |source| RemoteEndpointError::PrepareLocalSocket {
         path: parent.to_path_buf(),
         source,
     };
-    let owner_only = || {
-        let mut builder = fs::DirBuilder::new();
-        builder.mode(0o700);
-        builder
-    };
-    owner_only()
+    fs::DirBuilder::new()
         .recursive(true)
+        .mode(0o700)
         .create(parent)
         .map_err(map_error)?;
-
-    let mut last: Option<io::Error> = None;
-    for attempt in 0..1024 {
-        let candidate = parent.join(format!("tunnel-{attempt}"));
-        match owner_only().create(&candidate) {
-            Ok(()) => return Ok(candidate),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => last = Some(error),
-            Err(error) => return Err(map_error(error)),
-        }
-    }
-    Err(map_error(last.unwrap_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            "could not find an unused tunnel directory name",
-        )
-    })))
+    // Keep the component short for Unix socket paths. The tunnel guard removes
+    // its own socket and empty directory, including if SSH fails to start.
+    tempfile::Builder::new()
+        .prefix("t")
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(parent)
+        .map(tempfile::TempDir::keep)
+        .map_err(map_error)
 }
 
 /// Build the `ssh` argument list for one `StreamLocal` forward.
@@ -990,6 +966,32 @@ mod tests {
         assert!(validate_remote_socket(Path::new("relative/ctxmux.sock")).is_err());
         assert!(validate_remote_socket(Path::new("/run/ctx:mux.sock")).is_err());
         assert!(validate_remote_socket(Path::new("/run/ctxmux/ctxmux.sock")).is_ok());
+    }
+
+    #[tokio::test]
+    async fn ssh_spawn_failure_releases_only_its_new_directory() {
+        use std::{collections::BTreeSet, fs};
+
+        let parent = tempfile::tempdir().unwrap();
+        // Populate the complete old sequential namespace. A new tunnel can
+        // still reserve a directory without adopting any of these entries.
+        let existing: BTreeSet<_> = (0..1024)
+            .map(|index| OsString::from(format!("tunnel-{index}")))
+            .collect();
+        for name in &existing {
+            fs::create_dir(parent.path().join(name)).unwrap();
+        }
+
+        let endpoint = endpoint().with_ssh_program(parent.path().join("missing-ssh"));
+        assert!(matches!(
+            super::connect(&endpoint, parent.path()).await,
+            Err(RemoteEndpointError::SpawnSsh { .. })
+        ));
+        let remaining: BTreeSet<_> = fs::read_dir(parent.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(remaining, existing);
     }
 
     #[tokio::test]
