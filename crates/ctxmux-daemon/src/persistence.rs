@@ -3560,8 +3560,17 @@ fn actor_main(
                                 // both channels instead would cost idle wakeups,
                                 // which this daemon spent a round driving to zero.
                                 let now = Instant::now();
-                                let idle_retirement =
-                                    mutex_lock(&store.published_output).idle_retirement(now);
+                                // Idle reclamation must not delay archive reads
+                                // while a Native owner holds the output journal.
+                                let idle_retirement = match store.published_output.try_lock() {
+                                    Ok(mut output) => output.idle_retirement(now),
+                                    Err(std::sync::TryLockError::Poisoned(error)) => {
+                                        error.into_inner().idle_retirement(now)
+                                    }
+                                    Err(std::sync::TryLockError::WouldBlock) => {
+                                        Some(now + STORAGE_RETRY_INTERVAL)
+                                    }
+                                };
                                 // A Native reader could have deferred on that
                                 // same short lock. Wake it before parking here.
                                 if output_wake_requested.swap(false, Ordering::AcqRel)
