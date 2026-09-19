@@ -1373,6 +1373,98 @@ fn shell_spec(script: &str) -> RunSpec {
 #[path = "../src/persistence/replay_coordinates.rs"]
 mod replay_coordinates;
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replay_commit_boundary_recovers_a_retried_copy_and_accepts_new_output() {
+    let temp = TempDir::new().unwrap();
+    let state = temp.path().join("state");
+    let socket = temp.path().join("ctxmux.sock");
+    let key = CreateOperationKey::new("retried-replay-copy").unwrap();
+    let spec = shell_spec("printf prefixABCD");
+    let mut first = Daemon::start(socket.clone(), &state).await;
+    let original = first.client().runtime_info().await.unwrap();
+    let run = first
+        .client()
+        .start_with_operation_key(spec.clone(), key.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        wait_terminal(&first.client(), run.id)
+            .await
+            .durable_output_bytes,
+        Some(10)
+    );
+    first.kill_and_wait();
+
+    // Model a copied batch whose rollback left a duplicate before the
+    // committed retry. Only the indexed copy spans the last two groups.
+    {
+        let mut db = rusqlite::Connection::open(state.join("state.sqlite3")).unwrap();
+        let file: String = db
+            .query_row("SELECT replay_file FROM runtime_meta", [], |row| row.get(0))
+            .unwrap();
+        let slot: i64 = db
+            .query_row(
+                "SELECT owner_slot FROM replay_owners WHERE retained_run_id=?1",
+                [run.id.to_string()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let slot = u64::try_from(slot).unwrap();
+        let path = state.join("replay").join(&file);
+        assert_eq!(std::fs::read(&path).unwrap(), b"prefixABCD");
+        std::fs::write(&path, b"prefixABCDABCDtail").unwrap();
+        std::fs::File::open(path).unwrap().sync_all().unwrap();
+        let tx = db.transaction().unwrap();
+        tx.execute("DELETE FROM replay_groups", []).unwrap();
+        for (ordinal, start, physical, bytes) in [(1, 0, 0, 6), (2, 6, 10, 1), (3, 7, 11, 3)] {
+            let coordinates = replay_coordinates::encode(
+                physical,
+                [replay_coordinates::Extent { slot, start, bytes }],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO replay_groups(ordinal,data_file,physical_end,coordinates) VALUES (?1,?2,?3,?4)",
+                rusqlite::params![ordinal, &file, i64::try_from(physical + bytes).unwrap(), coordinates],
+            ).unwrap();
+        }
+        tx.commit().unwrap();
+    }
+    let mut second = Daemon::start(socket.clone(), &state).await;
+    let client = second.client();
+    let same = client
+        .start_with_operation_key(spec.clone(), key.clone())
+        .await
+        .unwrap();
+    assert_eq!(same.id, run.id);
+    assert_eq!(
+        replay_bytes(&client.attach(run.id, 0).await.unwrap().1.replay.chunks),
+        b"prefixABCD"
+    );
+    let other = client.start(shell_spec("printf neighbor")).await.unwrap();
+    assert_eq!(
+        wait_terminal(&client, other.id).await.durable_output_bytes,
+        Some(8)
+    );
+    second.kill_and_wait();
+    let third = Daemon::start(socket, &state).await;
+    let client = third.client();
+    let current = client.runtime_info().await.unwrap();
+    assert_eq!(current.runtime_id, original.runtime_id);
+    assert_ne!(current.daemon_instance_id, original.daemon_instance_id);
+    assert_eq!(
+        client.start_with_operation_key(spec, key).await.unwrap().id,
+        run.id
+    );
+    assert_eq!(
+        replay_bytes(&client.attach(run.id, 6).await.unwrap().1.replay.chunks),
+        b"ABCD"
+    );
+    assert_eq!(
+        replay_bytes(&client.attach(other.id, 0).await.unwrap().1.replay.chunks),
+        b"neighbor"
+    );
+}
+
 /// Construct fragmentation only in this stopped, test-owned historical Run.
 /// Its original public identity/spec remain canonical; startup must validate
 /// the same schema and exact replay geometry before any new public consumer.
