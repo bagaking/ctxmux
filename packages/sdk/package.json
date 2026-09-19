@@ -26,7 +26,7 @@
     "pretest": "npm run build",
     "test": "tsx --test test/index.test.ts test/integration.test.ts test/shell-integration.test.ts test/wrong-cases.test.ts test/parser-fuzz.test.ts test/terminal-checkpoint.test.ts test/native-service.test.ts test/foreground-transport.test.ts test/gap-observation.test.ts test/storage-observation.test.ts test/creation-observation.test.ts test/creation-retirement.test.ts",
     "pretest:e2e": "npm run build",
-    "test:e2e": "tsx --test test/activation.test.ts test/activation-observation.test.ts test/cli-readiness.test.ts test/client-parity.test.ts test/remote-endpoint.test.ts test/foreground-observation.test.ts test/gap-observation.e2e.test.ts test/creation-observation.e2e.test.ts test/creation-retirement.e2e.test.ts test/ordinary-input-range.e2e.test.ts test/input-channel.e2e.test.ts test/creation-failure.e2e.test.ts test/creation-recovery.e2e.test.ts test/storage-observation.e2e.test.ts test/terminal-read-position.e2e.test.ts",
+    "test:e2e": "tsx --test test/activation.test.ts test/activation-observation.test.ts test/cli-readiness.test.ts test/client-parity.test.ts test/remote-endpoint.test.ts test/foreground-observation.test.ts test/gap-observation.e2e.test.ts test/creation-observation.e2e.test.ts test/creation-retirement.e2e.test.ts test/ordinary-input-range.e2e.test.ts test/input-channel.e2e.test.ts test/creation-failure.e2e.test.ts test/creation-recovery.e2e.test.ts test/storage-observation.e2e.test.ts test/terminal-read-position.e2e.test.ts test/input-receipt.e2e.test.ts",
     "typecheck": "tsc -p tsconfig.json --noEmit"
   }
 }
