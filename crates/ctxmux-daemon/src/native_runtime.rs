@@ -4460,6 +4460,73 @@ mod tests {
     }
 
     #[test]
+    fn a_late_owner_wake_leaves_the_ready_peer_for_the_next_turn() {
+        let owner = NativeRunOwner::default();
+        let commands = borrow_owner_commands(&owner);
+        let (first, first_registration) = capture_actual_registration(
+            &owner,
+            &commands,
+            "stty raw -echo; printf FIRST; exec /bin/cat",
+        );
+        let (peer, peer_registration) = capture_actual_registration(
+            &owner,
+            &commands,
+            "stty raw -echo; printf PEER; exec /bin/cat",
+        );
+        let mut entries = [
+            first_registration.into_entry(),
+            peer_registration.into_entry(),
+        ];
+        let (wake, mut wake_reader) = super::OwnerWake::pair().unwrap();
+        let timeout = super::Timespec::try_from(Duration::from_secs(2)).unwrap();
+        for entry in &entries {
+            let mut fd = [super::PollFd::new(
+                &entry.output.as_ref().unwrap().reader,
+                super::PollFlags::IN,
+            )];
+            assert_eq!(super::poll(&mut fd, Some(&timeout)).unwrap(), 1);
+        }
+        let resources = crate::ResourceLimits::DEFAULT;
+        let mut ready = super::poll_outputs(
+            &mut entries,
+            &mut wake_reader,
+            &super::AtomicBool::new(true),
+            &super::OwnerDiagnostics::default(),
+            resources,
+        )
+        .unwrap();
+        assert!(!ready.lifecycle_due());
+        let control = entries[0].control.clone();
+        let mut fair_start = 0;
+        let mut stop = None;
+        super::read_ready_outputs(&mut entries, &mut ready, resources, &mut fair_start, || {
+            assert_eq!(first.info().latest_output_bytes, 5);
+            assert_eq!(peer.info().latest_output_bytes, 0);
+            stop = Some(control.begin_stop().expect("queue the original Stop"));
+            wake.wake();
+            super::consume_owner_wake(&mut wake_reader)
+        })
+        .unwrap();
+        assert!(stop.is_some());
+        assert!(ready.take_lifecycle_due());
+
+        let admission = super::CleanupAdmission::new(resources.cleanup_workers, wake);
+        let mut jobs = std::collections::VecDeque::new();
+        super::drive_lifecycle(&mut entries, &mut jobs, &admission);
+        assert!(matches!(jobs.front(), Some(super::WorkerJob::Cleanup(job))
+            if job.run_id == first.id && matches!(job.kind, super::CleanupKind::Stop(_))));
+        super::read_ready_outputs(&mut entries, &mut ready, resources, &mut fair_start, || {
+            Ok(false)
+        })
+        .unwrap();
+        assert_eq!(fair_start, 1);
+        assert_eq!(
+            ctxmux_client::replay_bytes(&peer.lock_owner(&peer.output).replay(0).chunks),
+            b"PEER"
+        );
+    }
+
+    #[test]
     fn ready_pty_keeps_an_elapsed_stop_deadline_due() {
         let owner = NativeRunOwner::default();
         let commands = borrow_owner_commands(&owner);
