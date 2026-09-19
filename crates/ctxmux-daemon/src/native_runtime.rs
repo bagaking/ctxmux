@@ -235,6 +235,8 @@ struct OwnerDiagnostics {
     #[cfg(test)]
     poll_error: Mutex<Option<Errno>>,
     #[cfg(test)]
+    before_output_retry: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
     before_completion: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
     retirement_hold: Mutex<Option<tests::RetirementHold>>,
@@ -1876,6 +1878,10 @@ fn poll_outputs(
     let mut wake = WakeReasons::default();
     let mut read_before_poll = None;
     if let Some(index) = retry {
+        #[cfg(test)]
+        if let Some(hook) = mutex_lock(&diagnostics.before_output_retry).take() {
+            hook();
+        }
         // Only one previously ready reader can use its regained turn early.
         // A pending control edge still runs before any new PTY work.
         wake = wake_reader.drain()?;
@@ -2635,6 +2641,9 @@ mod tests {
     #[test]
     fn full_wake_stream_keeps_the_endpoint_and_closed_peer_releases_it() {
         let (wake, mut reader) = super::OwnerWake::pair().unwrap();
+        wake.wake_output();
+        let output = reader.drain().unwrap();
+        assert!(output.notified && !output.control);
         {
             let owner = crate::read_lock(&wake.inner.socket);
             let mut writer = owner.as_ref().unwrap();
@@ -2649,6 +2658,10 @@ mod tests {
         }
         wake.wake();
         assert!(crate::read_lock(&wake.inner.socket).is_some());
+        let control = reader.drain().unwrap();
+        assert!(control.notified && control.control);
+        assert!(!reader.drain().unwrap().notified);
+        wake.wake_output();
         let mut byte = [0];
         reader.socket.read_exact(&mut byte).unwrap();
         assert_eq!(byte, [1]);
@@ -2659,6 +2672,99 @@ mod tests {
             scope.spawn(|| wake.wake());
         });
         assert!(crate::read_lock(&wake.inner.socket).is_none());
+    }
+
+    #[test]
+    fn output_wake_refreshes_a_peer_skipped_before_the_funded_read() {
+        let owner = NativeRunOwner::default();
+        let commands = borrow_owner_commands(&owner);
+        let (first, first_registration) = capture_actual_registration(
+            &owner,
+            &commands,
+            "stty raw -echo; printf FIRST; exec /bin/cat",
+        );
+        let (peer, peer_registration) = capture_actual_registration(
+            &owner,
+            &commands,
+            "stty raw -echo; printf PEER; exec /bin/cat",
+        );
+        let mut entries = [
+            first_registration.into_entry(),
+            peer_registration.into_entry(),
+        ];
+        let (wake, mut reader) = super::OwnerWake::pair().unwrap();
+        let timeout = super::Timespec::try_from(Duration::from_secs(2)).unwrap();
+        for entry in &entries {
+            let mut fd = [super::PollFd::new(
+                &entry.output.as_ref().unwrap().reader,
+                super::PollFlags::IN,
+            )];
+            assert_eq!(super::poll(&mut fd, Some(&timeout)).unwrap(), 1);
+            assert!(fd[0].revents().contains(super::PollFlags::IN));
+        }
+        entries[0].output.as_mut().unwrap().pause = Some(super::OutputPause::ReadableJournal);
+        entries[1].output.as_mut().unwrap().pause = Some(super::OutputPause::Pressure);
+        let held = first.lock_owner(&first.output);
+        let diagnostics = super::OwnerDiagnostics::default();
+        let signal_driven = super::AtomicBool::new(true);
+        let resources = crate::ResourceLimits::DEFAULT;
+        let mut descriptors = super::PollFdBuffer::default();
+        let mut poll_turn = |entries: &mut [_]| {
+            super::poll_outputs(
+                entries,
+                &mut reader,
+                &signal_driven,
+                &diagnostics,
+                resources,
+                &mut descriptors,
+                (Vec::new(), 0),
+            )
+            .unwrap()
+        };
+        std::thread::scope(|scope| {
+            let (acquired, locked) = mpsc::sync_channel(0);
+            let (release, released) = mpsc::sync_channel(0);
+            let (refunded, notified) = mpsc::sync_channel(0);
+            let release_wake = wake.clone();
+            let blocked_peer = Arc::clone(&peer);
+            scope.spawn(move || {
+                let held = blocked_peer.lock_owner(&blocked_peer.output);
+                acquired.send(()).unwrap();
+                released.recv().unwrap();
+                drop(held);
+                release_wake.wake_output();
+                refunded.send(()).unwrap();
+            });
+            locked.recv().unwrap();
+            *crate::mutex_lock(&diagnostics.before_output_retry) = Some(Box::new(move || {
+                release.send(()).unwrap();
+                notified.recv().unwrap();
+            }));
+            let (done, finished) = mpsc::channel();
+            let emergency_wake = wake.clone();
+            scope.spawn(move || {
+                // A lost refresh must fail this test instead of hanging it.
+                if finished.recv_timeout(Duration::from_secs(2)).is_err() {
+                    emergency_wake.wake();
+                }
+            });
+            let ready = poll_turn(&mut entries);
+            done.send(()).ok();
+            assert!(
+                !ready.lifecycle_due(),
+                "output refresh must not drive lifecycle"
+            );
+            assert_eq!(ready.entries, [(false, false); 2]);
+        });
+        let mut ready = poll_turn(&mut entries);
+        assert_eq!(ready.entries, [(false, false), (true, false)]);
+        super::read_ready_outputs(&mut entries, &mut ready, resources, &mut 0, || Ok(false))
+            .unwrap();
+        assert_eq!(
+            ctxmux_client::replay_bytes(&peer.lock_owner(&peer.output).replay(0).chunks),
+            b"PEER"
+        );
+        drop(held);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
