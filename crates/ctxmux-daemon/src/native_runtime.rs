@@ -1005,12 +1005,14 @@ fn owner_main(
                     run.native_entry_retired();
                 }
             }
+            // Reuse the storage only after this batch has finished.
             readiness = match poll_outputs(
                 &mut entries,
                 &mut wake_reader,
                 signal_driven,
                 diagnostics,
                 resources,
+                std::mem::take(&mut readiness.entries),
             ) {
                 Ok(readiness) => readiness,
                 Err(reason) => return reason,
@@ -1769,6 +1771,7 @@ fn poll_outputs(
     signal_driven: &AtomicBool,
     diagnostics: &OwnerDiagnostics,
     resources: crate::ResourceLimits,
+    mut ready: Vec<(bool, bool)>,
 ) -> Result<PollReadiness, NativeServiceFailure> {
     let mut input_files = Vec::new();
     for (index, entry) in entries.iter_mut().enumerate() {
@@ -1845,7 +1848,8 @@ fn poll_outputs(
     #[cfg(not(test))]
     let poll_result = poll(&mut poll_fds, timeout.as_ref());
     diagnostics.poll_returns.fetch_add(1, Ordering::AcqRel);
-    let mut ready = vec![(false, false); entries.len()];
+    ready.clear();
+    ready.resize(entries.len(), (false, false));
     let owner_woken = match poll_result {
         Ok(count) => {
             let woken = count == 0
@@ -4533,6 +4537,7 @@ mod tests {
             &super::AtomicBool::new(true),
             &super::OwnerDiagnostics::default(),
             resources,
+            Vec::new(),
         )
         .unwrap();
         assert!(!ready.lifecycle_due());
@@ -4608,6 +4613,7 @@ mod tests {
             &super::AtomicBool::new(true),
             &super::OwnerDiagnostics::default(),
             crate::ResourceLimits::DEFAULT,
+            Vec::new(),
         )
         .unwrap();
         assert!(
@@ -4707,6 +4713,7 @@ mod tests {
             &super::AtomicBool::new(true),
             &super::OwnerDiagnostics::default(),
             crate::ResourceLimits::DEFAULT,
+            Vec::new(),
         )
         .unwrap();
         super::read_ready_outputs(
