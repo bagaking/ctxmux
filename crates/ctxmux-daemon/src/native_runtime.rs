@@ -973,7 +973,8 @@ fn owner_main(
             }
             queue_ready_terminals(&mut entries, &mut queued, |reader| {
                 let mut readiness = [PollFd::new(reader, PollFlags::IN)];
-                poll(&mut readiness, Some(&Timespec::default()))
+                poll(&mut readiness, Some(&Timespec::default()))?;
+                Ok(readiness[0].revents())
             });
             dispatch_worker_jobs(
                 &mut queued,
@@ -1621,7 +1622,7 @@ fn set_lifecycle(entries: &mut [NativeEntry], run_id: RunId, lifecycle: Lifecycl
 fn queue_ready_terminals(
     entries: &mut [NativeEntry],
     queued: &mut VecDeque<WorkerJob>,
-    mut probe_output: impl FnMut(&File) -> rustix::io::Result<usize>,
+    mut probe_output: impl FnMut(&File) -> rustix::io::Result<PollFlags>,
 ) {
     for entry in entries {
         let drain_expired = entry
@@ -1633,33 +1634,46 @@ fn queue_ready_terminals(
             continue;
         }
         if drain_expired && let Some(output) = &entry.output {
-            // Only a successful check with no events proves an idle writer.
-            let quiet_now = probe_output(&output.reader).is_ok_and(|count| count == 0);
+            let events = probe_output(&output.reader);
             let Some(run) = entry.run.upgrade() else {
                 continue;
             };
-            let Ok(mut turn) = run.try_output_turn() else {
-                // Busy is not source loss. Only its actual guard release can
-                // wake this reader; do not publish Gap or drop unread bytes.
-                if let Some(terminal) = entry.terminal.as_mut() {
-                    terminal.deadline = Instant::now() + OUTPUT_DRAIN_TIMEOUT;
+            // Linux can sample readable data just before the slave sends its
+            // last bytes and closes. Recheck only an observed empty hangup so
+            // the same reader can report that tail after the close is visible.
+            // Darwin poll includes POLLIN at EOF and uses the admitted read.
+            let drained = cfg!(target_os = "linux")
+                && events == Ok(PollFlags::HUP)
+                && probe_output(&output.reader) == Ok(PollFlags::HUP);
+            if drained {
+                run.native_output_closed(None);
+                entry.output = None;
+            } else {
+                // Only a successful check with no events proves an idle writer.
+                let quiet_now = events.is_ok_and(|events| events.is_empty());
+                let Ok(mut turn) = run.try_output_turn() else {
+                    // Busy is not source loss. Only its actual guard release can
+                    // wake this reader; do not publish Gap or drop unread bytes.
+                    if let Some(terminal) = entry.terminal.as_mut() {
+                        terminal.deadline = Instant::now() + OUTPUT_DRAIN_TIMEOUT;
+                    }
+                    continue;
+                };
+                let durable_paused = turn.capacity() == 0;
+                if !quiet_now || durable_paused {
+                    if let Some(terminal) = entry.terminal.as_mut() {
+                        terminal.deadline = Instant::now() + OUTPUT_DRAIN_TIMEOUT;
+                    }
+                    continue;
                 }
-                continue;
-            };
-            let durable_paused = turn.capacity() == 0;
-            if !quiet_now || durable_paused {
-                if let Some(terminal) = entry.terminal.as_mut() {
-                    terminal.deadline = Instant::now() + OUTPUT_DRAIN_TIMEOUT;
-                }
-                continue;
+                let latest_output_bytes = turn.mark_source_gap();
+                run.publish_event(crate::RunEvent::Gap {
+                    latest_output_bytes,
+                    causes: ctxmux_protocol::OutputGapCauses::SOURCE_DISCONTINUITY,
+                });
+                drop(turn);
+                entry.output = None;
             }
-            let latest_output_bytes = turn.mark_source_gap();
-            run.publish_event(crate::RunEvent::Gap {
-                latest_output_bytes,
-                causes: ctxmux_protocol::OutputGapCauses::SOURCE_DISCONTINUITY,
-            });
-            drop(turn);
-            entry.output = None;
         }
         let Some(terminal) = entry.terminal.take() else {
             continue;
