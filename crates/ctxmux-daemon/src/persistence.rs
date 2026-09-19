@@ -41,7 +41,7 @@ mod replay_groups;
 mod replay_index;
 mod replay_write;
 
-const SCHEMA_VERSION: i64 = 9;
+const SCHEMA_VERSION: i64 = 11;
 const DELETE_EXACT_TERMINAL_RUN: &str =
     "DELETE FROM runs WHERE id=?1 AND creation_key=?2 COLLATE BINARY
      AND metadata_bytes=?3 AND state_kind!='running'
@@ -98,7 +98,7 @@ const GLOBAL_REPLAY_BYTES: u64 = 256 * 1024 * 1024;
 #[cfg(test)]
 const TEST_REPLAY_COMPACTION_TRIGGER_BYTES: u64 = 1024;
 pub(crate) const METADATA_BYTES: u64 = ResourceLimits::DEFAULT.metadata_bytes;
-const MAX_TRANSACTION_PAYLOAD_BYTES: usize = 1024 * 1024;
+use replay_coordinates::MAX_TRANSACTION_PAYLOAD_BYTES;
 /// Maximum collection time from the first Append, before any store transaction.
 /// An empty queue is common for small output streams; wait briefly for the next
 /// Append rather than syncing one tiny row per PTY read. The deadline never

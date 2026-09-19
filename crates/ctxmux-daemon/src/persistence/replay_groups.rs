@@ -64,14 +64,12 @@ impl Group {
     }
 
     pub(super) fn payload_bytes(&self) -> Result<u64, PersistenceError> {
-        let (start, _) = self.coordinates.split_first_chunk::<8>().ok_or_else(|| {
-            PersistenceError::Corrupt("replay group has no physical start".to_owned())
+        let (start, _) = replay_coordinates::split_start(&self.coordinates).map_err(|error| {
+            PersistenceError::Corrupt(format!("invalid replay group start: {error:?}"))
         })?;
-        self.physical_end
-            .checked_sub(u64::from_le_bytes(*start))
-            .ok_or_else(|| {
-                PersistenceError::Corrupt("replay group has an invalid physical range".to_owned())
-            })
+        self.physical_end.checked_sub(start).ok_or_else(|| {
+            PersistenceError::Corrupt("replay group has an invalid physical range".to_owned())
+        })
     }
 
     fn sql_end(&self) -> Result<i64, PersistenceError> {

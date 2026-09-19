@@ -2,6 +2,12 @@
 
 use std::collections::HashMap;
 
+use zstd::zstd_safe::{CParameter, find_frame_compressed_size, get_frame_content_size};
+
+// One ordinary append collects at most this many original PTY bytes.
+// The same group bound also funds compaction and limits coordinate decoding.
+pub(super) const MAX_TRANSACTION_PAYLOAD_BYTES: usize = 1024 * 1024;
+
 const SQLITE_MAX: u64 = u64::MAX >> 1;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -20,6 +26,7 @@ pub(super) struct Position {
 #[derive(Debug, Eq, PartialEq)]
 pub(super) enum InvalidCoordinates {
     Integer,
+    Frame,
     Range,
     InvalidSlot,
     UnknownSlot(u64),
@@ -36,7 +43,7 @@ pub(super) fn encode(
 ) -> Result<Vec<u8>, InvalidCoordinates> {
     let mut extents = extents.into_iter().peekable();
     let base = extents.peek().ok_or(InvalidCoordinates::Range)?.start;
-    let mut encoded = physical_start.to_le_bytes().to_vec();
+    let mut encoded = Vec::new();
     put_integer(&mut encoded, base);
     let mut physical = physical_start;
     let mut previous_slot = 0;
@@ -58,21 +65,67 @@ pub(super) fn encode(
         put_integer(&mut encoded, bytes);
         previous_slot = slot;
     }
+    encode_frame(physical_start, &encoded)
+}
+
+fn encode_frame(start: u64, data: &[u8]) -> Result<Vec<u8>, InvalidCoordinates> {
+    let frame_error = |_| InvalidCoordinates::Frame;
+    let mut compressor = zstd::bulk::Compressor::new(1).map_err(frame_error)?;
+    compressor
+        .set_parameter(CParameter::ChecksumFlag(true))
+        .map_err(frame_error)?;
+    let frame = compressor.compress(data).map_err(frame_error)?;
+    let mut encoded = Vec::with_capacity(8 + frame.len());
+    put_integer(&mut encoded, start);
+    encoded.extend_from_slice(&frame);
     Ok(encoded)
+}
+
+pub(super) fn split_start(mut encoded: &[u8]) -> Result<(u64, &[u8]), InvalidCoordinates> {
+    let start = take_integer(&mut encoded)?;
+    if start > SQLITE_MAX {
+        return Err(InvalidCoordinates::Range);
+    }
+    Ok((start, encoded))
+}
+
+fn decode_frame(frame: &[u8], payload_bytes: u64) -> Result<Vec<u8>, InvalidCoordinates> {
+    const LEB128_U64_BYTES: u64 = 10;
+    const INTEGERS_PER_EXTENT: u64 = 3;
+    // An extent carries at least one byte of Raw and at most three integers.
+    // One additional integer is the first logical start for the group.
+    if payload_bytes > MAX_TRANSACTION_PAYLOAD_BYTES as u64 {
+        return Err(InvalidCoordinates::Range);
+    }
+    let maximum = LEB128_U64_BYTES * (1 + INTEGERS_PER_EXTENT * payload_bytes);
+    if find_frame_compressed_size(frame) != Ok(frame.len()) {
+        return Err(InvalidCoordinates::Frame);
+    }
+    let size = get_frame_content_size(frame)
+        .map_err(|_| InvalidCoordinates::Frame)?
+        .filter(|&size| size > 0 && size <= maximum)
+        .ok_or(InvalidCoordinates::Frame)?;
+    let capacity = usize::try_from(size).map_err(|_| InvalidCoordinates::Frame)?;
+    let decoded = zstd::bulk::decompress(frame, capacity).map_err(|_| InvalidCoordinates::Frame)?;
+    if decoded.len() != capacity {
+        return Err(InvalidCoordinates::Frame);
+    }
+    Ok(decoded)
 }
 
 /// Decode against the exact SQL row end and the owner's existing slot bindings.
 /// The caller validates the resulting windows, Raw file, and publication state.
 pub(super) fn decode(
-    mut encoded: &[u8],
+    encoded: &[u8],
     physical_end: u64,
     mut known_slot: impl FnMut(u64) -> bool,
 ) -> Result<Vec<Position>, InvalidCoordinates> {
-    let (prefix, rest) = encoded
-        .split_first_chunk::<8>()
-        .ok_or(InvalidCoordinates::Integer)?;
-    encoded = rest;
-    let mut physical = u64::from_le_bytes(*prefix);
+    let (mut physical, rest) = split_start(encoded)?;
+    let bytes = physical_end
+        .checked_sub(physical)
+        .ok_or(InvalidCoordinates::Range)?;
+    let decoded = decode_frame(rest, bytes)?;
+    let mut encoded = decoded.as_slice();
     let base = take_integer(&mut encoded)?;
     if base > SQLITE_MAX {
         return Err(InvalidCoordinates::Range);
@@ -185,7 +238,10 @@ mod tests {
             extent(100, 96, 1),
         ];
         let encoded = encode(1_000, extents).unwrap();
-        assert_eq!(&encoded[8..], &[89, 200, 1, 0, 3, 2, 4, 2, 1, 4, 0, 1]);
+        assert_eq!(
+            decode_frame(split_start(&encoded).unwrap().1, 10).unwrap(),
+            [89, 200, 1, 0, 3, 2, 4, 2, 1, 4, 0, 1]
+        );
         let recovered = decode(&encoded, 1_010, |slot| matches!(slot, 100 | 101)).unwrap();
         let physical = [1_000, 1_003, 1_005, 1_009];
         let expected = extents
@@ -237,33 +293,28 @@ mod tests {
             Err(InvalidCoordinates::Range)
         );
 
-        let mut missing = 0_u64.to_le_bytes().to_vec();
-        missing.extend([0, 10]); // Base 0 and slot 5 without its first start.
+        // Base 0 and slot 5 without its first start.
+        let missing = encode_frame(0, &[0, 10]).unwrap();
         assert_eq!(
             decode(&missing, 1, |_| true),
             Err(InvalidCoordinates::Integer)
         );
+        assert_eq!(decode(&[], 1, |_| true), Err(InvalidCoordinates::Integer));
         assert_eq!(
-            decode(&missing[..7], 1, |_| true),
-            Err(InvalidCoordinates::Integer)
-        );
-        assert_eq!(
-            decode(&missing[..9], 1, |_| true),
-            Err(InvalidCoordinates::Range)
+            decode(&missing[..2], 1, |_| true),
+            Err(InvalidCoordinates::Frame)
         );
 
         for delta in [0, 1] {
             // First slot 0, then first slot underflow.
-            let mut bad_slot = 0_u64.to_le_bytes().to_vec();
-            bad_slot.extend([0, delta, 0, 1]);
+            let bad_slot = encode_frame(0, &[0, delta, 0, 1]).unwrap();
             assert_eq!(
                 decode(&bad_slot, 1, |_| true),
                 Err(InvalidCoordinates::InvalidSlot)
             );
         }
 
-        let mut overlong = 0_u64.to_le_bytes().to_vec();
-        overlong.extend([128, 0]); // Noncanonical base 0.
+        let overlong = encode_frame(0, &[128, 0]).unwrap(); // Noncanonical base 0.
         assert_eq!(
             decode(&overlong, 0, |_| true),
             Err(InvalidCoordinates::Integer)

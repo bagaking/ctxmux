@@ -1321,7 +1321,7 @@ same-owner `0600` database/WAL/SHM/lock/replay files, and a process-lifetime
 exclusive state lock. Exact schema version, SQLite integrity, typed JSON, a
 required native `RunSpec` satisfying the live-start semantic rules, lifecycle,
 lineage, cursor, contiguous chunk and byte-accounting invariants are
-validated against the schema-9 format envelope before the socket is published.
+validated against the schema-11 format envelope before the socket is published.
 Schema 8 stores the Runtime UUID and active replay generation in `runtime_meta`.
 The daemon syncs original output in a Raw file before committing its packed
 coordinates and owner bindings. A cold open validates those facts before
@@ -1520,7 +1520,7 @@ unrelated panic-hook behavior remains unchanged.
 
 ## Pre-stable format fence
 
-This candidate uses SQLite schema 9 and handoff schema 18. A deployment needs
+This candidate uses SQLite schema 11 and handoff schema 18. A deployment needs
 one exact source/binary/SDK contract and its declared recovery evidence.
 
 An existing store's format is validated before querying current-format columns
