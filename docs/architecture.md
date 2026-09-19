@@ -626,16 +626,23 @@ The important guarantees are behavioral, not implied by lock types.
   append/finalize waits hold the transition gate but no public read-path lock.
   The initial append is queued before the binding becomes observable; during a
   durable finalize, status/list/attach continue to see `Running` until the
-  receipt returns. Native child cleanup is admitted by `cleanup_workers` (default eight) and releases that slot when child cleanup completes; durable
-  terminal publication uses its own bounded finalizer budget instead of
-  occupying a cleanup slot. Replay sync and SQLite commit still precede visible
-  terminal state. Lifecycle removal may overtake queued appends after finalization;
+  receipt returns. Replay sync and SQLite commit still precede visible terminal
+  state. Lifecycle removal may overtake queued appends after finalization;
   an append whose durable Run row has been deleted is discarded. Whether a fast
   child exits before or after activation, exactly one owner finalizes the
   committed running row as terminal. Output
   observed after terminal publication may enter incarnation-local replay and
   the internal broadcast channel, but it is not durable and is not guaranteed
   to an attachment after that attachment receives its terminal event.
+- The Native owner starts separate cleanup and finalization worker groups before
+  serving. `cleanup_workers` and `finalize_workers` each default to eight threads
+  per daemon and take effect at startup. The PTY owner dispatches bounded work
+  and applies its results. A group holds its original slot until the result is
+  applied. Child cleanup requires its existing permit and terminal publication
+  uses the separate finalization group. During shutdown, an unread cleanup
+  result retains the original child authority when the child has not been
+  proved reaped. Unavailable owner state remains observable on the original
+  Run.
 - Input, resize, and stop from multiple clients are accepted concurrently and
   serialize only at their owned resources. The current-incarnation native
   facade fences live authority as `Open -> Stopping -> Closed`; durable
