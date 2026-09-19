@@ -622,6 +622,188 @@ setInterval(() => {}, 1_000);
 );
 
 test(
+  "live Attachment evidence keeps its Run when the public metadata changes",
+  { timeout: 15_000 },
+  async (context) => {
+    const { client } = await startTestDaemon(context);
+    const original = await client.start(defineRun("/bin/cat"));
+    const other = await client.start(defineRun("/bin/cat"));
+    const attachment = await client.attach(original.id);
+    context.after(() => attachment.close());
+
+    const registered = registerIntegration(
+      client,
+      syntheticProviderIntegration(),
+    );
+    const originalView = { ...original };
+    const originalObserver = registered.createObserver(originalView);
+    const otherObserver = registered.createObserver(other);
+    originalView.id = other.id;
+    attachment.snapshot.run.id = other.id;
+    assert.equal(attachment.snapshot.replay.chunks.length, 0);
+    await attachment.input("original-live-output\n");
+
+    const output = await nextOutputEvent(attachment);
+    assert.throws(
+      () => otherObserver.observe(output),
+      (error: unknown) =>
+        error instanceof IntegrationProvenanceError &&
+        error.reason === "wrong_source",
+    );
+    assert.equal(originalObserver.observe(output).length, 1);
+  },
+);
+
+test(
+  "Level B dispatch keeps the authorized parent and the validated plan",
+  { timeout: 15_000 },
+  async (context) => {
+    const { client } = await startTestDaemon(context);
+    const parent = await client.start(defineRun("/bin/cat"));
+    const other = await client.start(defineRun("/bin/cat"));
+    const attachment = await client.attach(parent.id);
+    context.after(() => attachment.close());
+    await attachment.input("parent-observation\n");
+    const output = await nextOutputEvent(attachment);
+    const provider = syntheticProviderIntegration();
+    const recipe = defineRun("/bin/echo", { args: ["exact-level-b"] });
+    const options = { detection: { executable: recipe.program } };
+
+    await context.test("a serialization downgrade creates no Run", async () => {
+      const registered = registerIntegration(client, {
+        ...provider,
+        planLevelBFork() {
+          return {
+            type: "level_b",
+            spec: recipe,
+            toJSON() {
+              return { type: "level_a" };
+            },
+          };
+        },
+      });
+      const [provenance] = registered.createObserver(parent).observe(output);
+      assert.ok(provenance);
+      const before = (await client.list()).map(({ id }) => id);
+      await assert.rejects(
+        registered.forkLevelB(parent, { provenance, recipe }, options),
+        (error: unknown) =>
+          error instanceof IntegrationMaterializationError &&
+          error.reason === "invalid_plan",
+      );
+      assert.deepEqual(
+        (await client.list()).map(({ id }) => id),
+        before,
+      );
+    });
+
+    await context.test(
+      "serialization cannot repair an invalid plan",
+      async () => {
+        const invalidSpec = { ...recipe, program: "" };
+        Object.defineProperty(invalidSpec, "toJSON", { value: () => recipe });
+        const registered = registerIntegration(client, {
+          ...provider,
+          planLevelBFork() {
+            return { type: "level_b", spec: invalidSpec };
+          },
+        });
+        const [provenance] = registered.createObserver(parent).observe(output);
+        assert.ok(provenance);
+        const before = (await client.list()).map(({ id }) => id);
+        await assert.rejects(
+          registered.forkLevelB(parent, { provenance, recipe }, options),
+          (error: unknown) =>
+            error instanceof IntegrationMaterializationError &&
+            error.reason === "invalid_plan",
+        );
+        assert.deepEqual(
+          (await client.list()).map(({ id }) => id),
+          before,
+        );
+      },
+    );
+
+    await context.test(
+      "a later plan mutation keeps the original wire payload",
+      async () => {
+        const providerPlan = {
+          type: "level_b" as "level_a" | "level_b",
+          spec: defineRun("/bin/echo", { args: [...recipe.args] }),
+        };
+        Object.defineProperty(providerPlan.spec, "toJSON", {
+          value: () => defineRun("/bin/echo", { args: ["replaced"] }),
+        });
+        const registered = registerIntegration(client, {
+          ...provider,
+          planLevelBFork() {
+            queueMicrotask(() => {
+              providerPlan.type = "level_a";
+              providerPlan.spec.args[0] = "changed-after-materialization";
+            });
+            return providerPlan as { type: "level_b"; spec: RunSpec };
+          },
+        });
+        const [provenance] = registered.createObserver(parent).observe(output);
+        assert.ok(provenance);
+        const child = await registered.forkLevelB(
+          parent,
+          { provenance, recipe },
+          options,
+        );
+        assert.equal(providerPlan.type, "level_a");
+        assert.deepEqual(child.lineage, {
+          parent: parent.id,
+          fidelity: "level_b",
+        });
+        assert.deepEqual(child.spec, recipe);
+        const childAttachment = await client.attach(child.id);
+        try {
+          await waitForOutput(
+            childAttachment,
+            replayBytes(childAttachment.snapshot.replay.chunks),
+            childAttachment.snapshot.replay.latest_output_bytes,
+            "exact-level-b",
+          );
+        } finally {
+          childAttachment.close();
+        }
+      },
+    );
+
+    await context.test(
+      "a mutable caller view cannot retarget the parent",
+      async () => {
+        const parentView = { ...parent };
+        const registered = registerIntegration(client, {
+          ...provider,
+          planLevelBFork(observedParent, config, detection) {
+            assert.equal(observedParent.id, parent.id);
+            return provider.planLevelBFork!(observedParent, config, detection);
+          },
+        });
+        const [provenance] = registered
+          .createObserver(parentView)
+          .observe(output);
+        assert.ok(provenance);
+        const pending = registered.forkLevelB(
+          parentView,
+          { provenance, recipe },
+          options,
+        );
+        parentView.id = other.id;
+        const child = await pending;
+        assert.deepEqual(child.lineage, {
+          parent: parent.id,
+          fidelity: "level_b",
+        });
+        assert.deepEqual(child.spec, recipe);
+      },
+    );
+  },
+);
+
+test(
   "TypeScript SDK imports one real tmux pane through the public read-only Run boundary",
   { timeout: 20_000 },
   async (context) => {
