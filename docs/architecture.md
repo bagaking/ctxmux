@@ -443,6 +443,8 @@ Each Run defaults to 1,024 queued input commands and 4 MiB of queued input;
 One Native reactor owns nonblocking PTY reads and writes. Per-Run FIFO input
 queues are byte-funded before admission; `input_turn_commands` and
 `input_turn_bytes` limit a fair turn, not a request or lifetime workload.
+The reactor keeps its poll allocation between turns. Each turn borrows the
+original descriptors and ends every borrow before recycling the storage.
 Actual writability resumes a blocked Run while other Runs keep progressing.
 There is no shared blocking input-worker pool or permanent per-Run input thread.
 Confirmed short writes remain attached to the original command and receipt.
