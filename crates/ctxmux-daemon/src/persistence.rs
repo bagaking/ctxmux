@@ -17516,9 +17516,10 @@ mod tests {
             let deadline = Instant::now() + Duration::from_secs(5);
             loop {
                 let observation = durable.storage_observation();
-                if observation.storage_failure.is_some() {
+                // The failure notice and the actor's requeued credits are
+                // independent observations of the same original append.
+                if observation.storage_failure.is_some() && observation.queued_append_commands > 0 {
                     assert!(observation.first_failure.is_none());
-                    assert!(observation.queued_append_commands > 0);
                     assert_eq!(observation.committed_output_bytes, start);
                     assert_eq!(observation.offered_output_bytes, start + 7);
                     break;
