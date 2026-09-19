@@ -1,19 +1,21 @@
 # Small-output persistence batching
 
 The schema-4 macOS deployment review identified duplicate index maintenance and
-small transactions. Current baseline `5ea86238571ce5a148162e69ee3dc36630865955`
+small transactions. The historical baseline `5ea86238571ce5a148162e69ee3dc36630865955`
 already uses schema 5: replay payloads are external files and `replay_chunks`
 has only `UNIQUE(run_id, start_byte)`, without the duplicate explicit index.
-This qualification changes the remaining cause: the actor formerly drained
-only already-queued Appends and committed immediately when the queue was empty.
+The original actor drained already-queued Appends and committed immediately
+when the queue was empty. The first batching change let spaced arrivals share a commit.
 
 ## Actor behavior
 
-The first collected Append starts a fixed 10 ms deadline. Later Appends can
-join across empty-queue intervals but never extend the deadline. The existing
-1 MiB payload ceiling also stops collection. Collection owns no store
-transaction, replay writer, per-Run worker or extra queue. An empty actor still
-blocks indefinitely; it has no periodic batching timer.
+The first collected Append starts a 10 ms window. If a second Append fits
+within the window and payload ceiling, collection can continue until 40 ms
+from the first Append. Both deadlines use the first arrival as their origin.
+The longer window amortizes replay and WAL writes when output keeps arriving.
+A solitary Append keeps the shorter wait. The existing 1 MiB payload ceiling
+applies to both. Collection holds queued output, and an idle actor waits
+for the next command.
 
 Barriers and shutdown end collection. Lifecycle wakeups end it too, and the
 collector checks the lifecycle lane before each dequeue because a wake can be
@@ -79,9 +81,8 @@ medians establish a storage or terminal latency bound.
 The exploratory 25/50 ms sweep records paced write accounting of 2.63/1.75 MB
 and observed durable p95 of 53/75 ms. Those single-pass samples predate the
 refused-wake correction and do not qualify lifecycle latency or provide a
-controlled latency ranking against the final executable. The selected 10 ms
-window is the shortest tested window with material savings; it bounds the added
-collection allowance while retaining the useful reduction. These results do not predict savings in the
+controlled latency ranking against the final executable. The original qualification
+selected 10 ms, the shortest tested window with material savings. These results do not predict savings in the
 older schema-4 deployment, and do not separate retention/checkpoint costs or
 qualify a large fleet, Linux storage, archival compression, or debug export.
 

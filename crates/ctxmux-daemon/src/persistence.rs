@@ -98,12 +98,12 @@ const GLOBAL_REPLAY_BYTES: u64 = 256 * 1024 * 1024;
 const TEST_REPLAY_COMPACTION_TRIGGER_BYTES: u64 = 1024;
 pub(crate) const METADATA_BYTES: u64 = ResourceLimits::DEFAULT.metadata_bytes;
 use replay_coordinates::MAX_TRANSACTION_PAYLOAD_BYTES;
-/// Maximum collection time from the first Append, before any store transaction.
-/// An empty queue is common for small output streams; wait briefly for the next
-/// Append rather than syncing one tiny row per PTY read. The deadline never
-/// slides, and a barrier, lifecycle wake or shutdown ends collection early.
-/// This bounds collection only: storage retries and sync can take longer.
+/// Give a solitary Append the original short wait for a second arrival.
 const APPEND_BATCH_WINDOW: Duration = Duration::from_millis(10);
+/// After a second Append fits, amortize Raw and WAL writes over a longer batch.
+/// Both windows start at the first Append and precede any store transaction.
+/// A barrier, lifecycle wake or shutdown can end collection earlier.
+const APPEND_BUSY_BATCH_WINDOW: Duration = Duration::from_millis(40);
 /// Depth of the actor's command queue.
 ///
 /// [`PersistentRun::append`] refuses a full queue before transfer. The native
@@ -3846,10 +3846,12 @@ fn actor_main(
                 test_hooks.lose_actor_if_armed(ActorLossPoint::BeforeAppend);
                 let mut batch = vec![(id, replay, durable_head)];
                 let mut payload = replay_payload(&batch[0].1);
-                let window = APPEND_BATCH_WINDOW;
+                let (initial_window, busy_window) = (APPEND_BATCH_WINDOW, APPEND_BUSY_BATCH_WINDOW);
                 #[cfg(test)]
-                let window = mutex_lock(&test_hooks.append_batch_window).unwrap_or(window);
-                let deadline = Instant::now() + window;
+                let (initial_window, busy_window) = mutex_lock(&test_hooks.append_batch_window)
+                    .map_or((initial_window, busy_window), |window| (window, window));
+                let started = Instant::now();
+                let mut deadline = started + initial_window;
                 while payload < MAX_TRANSACTION_PAYLOAD_BYTES {
                     // A lifecycle wake can be refused while the append queue
                     // is full. Check the lifecycle lane before each dequeue so
@@ -3915,6 +3917,9 @@ fn actor_main(
                                 queue_depth.fetch_sub(1, Ordering::AcqRel);
                             }
                             payload = payload.saturating_add(replay_payload(&replay));
+                            if batch.len() == 1 {
+                                deadline = started + busy_window;
+                            }
                             batch.push((id, replay, durable_head));
                         }
                         Ok(command) => {

@@ -835,8 +835,8 @@ at the reported geometry. A history saving gap alone does not change that live
 screen authority. Actual ordered-source discontinuity still yields an unknown
 continuation; an already absent model is not reconstructed by this distinction.
 
-Output persistence batches small Appends across empty-queue intervals for up to
-10 ms from the first collected Append, with an independent 1 MiB payload cap.
+Output persistence can [batch small Appends](architecture/small-output-persistence-batching.md)
+across empty-queue intervals before opening a store transaction.
 Live attachment delivery does not wait for that collection or commit. Lifecycle
 requests and durable barriers end collection early; terminal output and terminal
 state still commit before terminal publication. The collection window is not a

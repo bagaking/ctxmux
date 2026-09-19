@@ -56,9 +56,9 @@ proof of ctxmux recovery behavior.
 Freeze the existing operating policy in paired storage comparisons. In
 particular, compression must not gain its score by extending the durability
 collection window, waiting for a frame to fill, reducing live delivery or
-making fewer bytes durable. The existing 10 ms collection setting is a
-historical operating point, not a 10 ms end-to-end guarantee. Any policy change
-is a separately named experiment with user benefit and costs.
+making fewer bytes durable. The [collection policy](architecture/small-output-persistence-batching.md)
+bounds actor collection time. Measure end-to-end durability separately. Give any
+policy change its own experiment, including user benefit and costs.
 
 ## Measurements to add
 

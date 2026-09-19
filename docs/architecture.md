@@ -615,14 +615,11 @@ The important guarantees are behavioral, not implied by lock types.
   the existing replay path. The actor settles that suffix through the same
   disk batches and releases shared credit only after confirmed settlement.
   Shared pages vanish on host reboot.
-  The actor collects Appends for at most 10 ms from the first collected Append,
-  or until the existing 1 MiB payload ceiling. Subsequent arrivals do not reset
-  that deadline. Collection happens before opening a store transaction and can
-  span empty-queue intervals; it does not delay live output publication.
+  The actor [batches Appends](architecture/small-output-persistence-batching.md)
+  before opening a store transaction. Live output publication proceeds independently.
   Lifecycle wakeups, FIFO barriers, and shutdown end collection early. Payload
   sync and SQLite `FULL` commit still own durable cursor advancement; storage
-  stalls or retries can extend durable lag beyond the collection window. See
-  [small-output batching qualification](architecture/small-output-persistence-batching.md).
+  stalls or retries can extend durable lag beyond the collection window.
 - Persistence-capable activation, output recording, and native terminal
   publication serialize through one daemon-private per-Run transition gate,
   then acquire output, state, and persistence in that order for short snapshots.
