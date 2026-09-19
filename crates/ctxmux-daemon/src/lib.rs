@@ -6524,7 +6524,12 @@ impl Run {
             return Ok(None);
         };
         if matches!(view, AttachmentView::Terminal)
-            && !matches!(terminal, TerminalContinuation::BasicVt { .. })
+            && matches!(
+                terminal,
+                TerminalContinuation::Unknown {
+                    reason: TerminalCheckpointUnavailableReason::OriginUnknown,
+                }
+            )
         {
             let durable = self.lock_owner(&self.persistence).active().cloned();
             if let Some(durable) = durable
