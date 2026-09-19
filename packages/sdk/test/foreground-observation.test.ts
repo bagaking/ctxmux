@@ -8,7 +8,9 @@ import {
   CtxmuxClient,
   activateRuntime,
   defineRun,
+  RUNTIME_CAPABILITY_FOREGROUND_OBSERVATION,
   type Attachment,
+  type RunForegroundObservation,
   type RunInfo,
   type RuntimeActivation,
   type RuntimeResourceLimits,
@@ -20,6 +22,22 @@ if (binary === undefined)
     "CTXMUXD_BIN must bind the compiled private Runtime under test",
   );
 const facts: unknown[] = [];
+const nativeForeground = process.platform === "darwin";
+
+function checkForeground(observation: RunForegroundObservation, id: string) {
+  assert.equal(observation.runId, id);
+  if (nativeForeground) {
+    if (observation.outcome !== "observed")
+      assert.fail(JSON.stringify(observation));
+    return observation;
+  }
+  assert.deepEqual(observation, {
+    outcome: "unsupported",
+    runId: id,
+    reason: "capability-missing",
+  });
+  return undefined;
+}
 
 async function privateRuntime(policy: RuntimeResourceLimits = {}) {
   const directory = await mkdtemp(join(tmpdir(), "ctxmux-foreground-"));
@@ -36,6 +54,16 @@ async function privateRuntime(policy: RuntimeResourceLimits = {}) {
     });
     assert.equal(activation.spawned, true);
     assert.ok(activation.childPid !== undefined);
+    assert.equal(
+      activation.runtime.platform,
+      nativeForeground ? "macos" : process.platform,
+    );
+    assert.equal(
+      activation.runtime.capabilities[
+        RUNTIME_CAPABILITY_FOREGROUND_OBSERVATION
+      ],
+      nativeForeground ? 1 : undefined,
+    );
     return {
       activation,
       directory,
@@ -118,7 +146,7 @@ async function ackRun(owner: Awaited<ReturnType<typeof privateRuntime>>) {
 }
 
 test(
-  "real original PTY scope and exec generation survive SDK replacement and ordered input",
+  "foreground identity follows native support across SDK replacement and real exec",
   { timeout: 20000 },
   async () => {
     const owner = await privateRuntime();
@@ -146,48 +174,50 @@ test(
         runId: a.id,
       });
       assert.deepEqual(first.runtime, owner.activation.runtime);
-      assert.equal(first.observation.outcome, "observed");
-      if (first.observation.outcome !== "observed")
-        assert.fail(JSON.stringify(first));
-      assert.equal(first.observation.rootPid, a.pid);
-      assert.equal(first.observation.posixSessionId, a.pid);
-      assert.ok(first.observation.processes.length > 0);
-      assert.deepEqual(
-        first.observation.processes.map((p) => p.pid),
-        [a.pid],
-      );
-      const firstScope = first.observation;
-      assert.ok(
-        firstScope.processes.every(
-          (p) => p.sid === a.pid && p.pgid === firstScope.foregroundPgid,
-        ),
-      );
-      const image = first.observation.processes[0]!;
+      const firstScope = checkForeground(first.observation, a.id);
+      if (firstScope !== undefined) {
+        assert.equal(firstScope.rootPid, a.pid);
+        assert.equal(firstScope.posixSessionId, a.pid);
+        assert.deepEqual(
+          firstScope.processes.map((p) => p.pid),
+          [a.pid],
+        );
+        assert.ok(
+          firstScope.processes.every(
+            (p) => p.sid === a.pid && p.pgid === firstScope.foregroundPgid,
+          ),
+        );
+      }
       const replacement = new CtxmuxClient({
         socketPath: join(owner.directory, "r.sock"),
         expectedRuntimeIdentity: first.runtime,
       });
       const other = await replacement.observeForeground({ runId: b.run.id });
       assert.deepEqual(other.runtime, first.runtime);
-      assert.equal(other.observation.outcome, "observed");
-      if (other.observation.outcome !== "observed")
-        assert.fail(JSON.stringify(other));
-      assert.deepEqual(
-        other.observation.processes.map((p) => p.pid),
-        [b.run.pid],
-      );
+      const otherScope = checkForeground(other.observation, b.run.id);
+      if (otherScope !== undefined)
+        assert.deepEqual(
+          otherScope.processes.map((p) => p.pid),
+          [b.run.pid],
+        );
       await attachment.input("exec\n");
       await attachment.input("AFTER_EXEC\n");
       await readA("AFTER_EXEC");
       const exec = await replacement.observeForeground({ runId: a.id });
-      assert.equal(exec.observation.outcome, "observed");
-      if (exec.observation.outcome !== "observed")
-        assert.fail(JSON.stringify(exec));
-      const nextImage = exec.observation.processes[0]!;
-      assert.equal(nextImage.pid, image.pid);
-      assert.equal(nextImage.processIncarnation, image.processIncarnation);
-      assert.notEqual(nextImage.executionGeneration, image.executionGeneration);
-      assert.notEqual(nextImage.executableImage, image.executableImage);
+      assert.deepEqual(exec.runtime, first.runtime);
+      const nextScope = checkForeground(exec.observation, a.id);
+      if (nextScope !== undefined) {
+        assert.ok(firstScope);
+        const image = firstScope.processes[0]!;
+        const nextImage = nextScope.processes[0]!;
+        assert.equal(nextImage.pid, image.pid);
+        assert.equal(nextImage.processIncarnation, image.processIncarnation);
+        assert.notEqual(
+          nextImage.executionGeneration,
+          image.executionGeneration,
+        );
+        assert.notEqual(nextImage.executableImage, image.executableImage);
+      }
       await b.attachment.input("after\n");
       const afterBytes = await b.read("ACK:after");
       const afterA = await replacement.status(a.id);
@@ -198,7 +228,9 @@ test(
       assert.equal(afterB.state.type, "running");
       assert.ok(afterBytes.cursor > beforeBytes.cursor);
       facts.push({
-        scenario: "physical-scope-exec-two-SDK",
+        scenario: nativeForeground
+          ? "physical-scope-exec-two-SDK"
+          : "capability-missing-across-exec",
         daemonPid: owner.activation.childPid,
         first,
         other,
@@ -231,7 +263,14 @@ test(
       const observation = await owner.activation.client.observeForeground({
         runId: a.run.id,
       });
-      assert.equal(observation.observation.outcome, "unknown");
+      assert.deepEqual(observation.runtime, owner.activation.runtime);
+      if (nativeForeground) {
+        assert.deepEqual(observation.observation, {
+          outcome: "unknown",
+          runId: a.run.id,
+          reason: "budget-exhausted",
+        });
+      } else checkForeground(observation.observation, a.run.id);
       await a.attachment.input("pressure-a\n");
       await b.attachment.input("pressure-b\n");
       const bytesA = await a.read("ACK:pressure-a");
@@ -243,7 +282,9 @@ test(
       assert.equal(afterA.state.type, "running");
       assert.equal(afterB.state.type, "running");
       facts.push({
-        scenario: "real-OS-memory-pressure",
+        scenario: nativeForeground
+          ? "real-OS-memory-pressure"
+          : "capability-missing-before-memory-policy",
         daemonPid: owner.activation.childPid,
         observation,
         bytesA,
@@ -259,7 +300,7 @@ test(
 );
 
 test(
-  "actual multi-member foreground remains complete and another private Run stays responsive",
+  "an actual multi-member Run retains the foreground contract while its neighbor serves",
   { timeout: 15000 },
   async () => {
     const owner = await privateRuntime({
@@ -291,16 +332,16 @@ test(
         scenario: "real-multi-member-before-assertion",
         observation,
       });
-      assert.equal(observation.observation.outcome, "observed");
-      if (observation.observation.outcome !== "observed")
-        assert.fail(JSON.stringify(observation));
-      assert.equal(observation.observation.processes.length, 13);
-      assert.equal(
-        observation.observation.processes.filter(
-          (p) => p.executablePath === "/bin/sleep",
-        ).length,
-        12,
-      );
+      assert.deepEqual(observation.runtime, owner.activation.runtime);
+      const scope = checkForeground(observation.observation, run.id);
+      if (scope !== undefined) {
+        assert.equal(scope.processes.length, 13);
+        assert.equal(
+          scope.processes.filter((p) => p.executablePath === "/bin/sleep")
+            .length,
+          12,
+        );
+      }
       await a.input("deadline-a\n");
       await b.attachment.input("deadline-b\n");
       const bytesA = await readA("ACK:deadline-a");
@@ -312,7 +353,9 @@ test(
       assert.equal(afterA.state.type, "running");
       assert.equal(afterB.state.type, "running");
       facts.push({
-        scenario: "real-OS-multi-member",
+        scenario: nativeForeground
+          ? "real-OS-multi-member"
+          : "capability-missing-with-live-group",
         daemonPid: owner.activation.childPid,
         observation,
         bytesA,
@@ -334,7 +377,9 @@ test(
     const owner = await privateRuntime();
     const attachments: Attachment[] = [];
     const sockets = new Set<Socket>();
-    let actualObservation: unknown;
+    let actualObservation: RunForegroundObservation | undefined;
+    let heldHello: unknown;
+    let holdHello = !nativeForeground;
     let requestCount = 0;
     const sourceSocket = join(owner.directory, "r.sock");
     const proxySocket = join(owner.directory, "observation.sock");
@@ -370,7 +415,9 @@ test(
           const line = responseBuffer.slice(0, end);
           responseBuffer = responseBuffer.slice(end + 1);
           const frame = JSON.parse(line);
-          if (
+          if (frame.type === "hello" && holdHello) {
+            heldHello = frame.runtime;
+          } else if (
             frame.type === "response" &&
             frame.response.type === "foreground_observation"
           ) {
@@ -396,19 +443,21 @@ test(
         (error) =>
           error instanceof Error && /abort|closed/iu.test(error.message),
       );
-      assert.equal(
-        requestCount,
-        1,
-        "the exact native observation request crossed its original owner",
-      );
-      assert.ok(
-        actualObservation !== undefined,
-        "the actual Runtime observation reply was received then held by this test proxy",
-      );
-      assert.equal(
-        (actualObservation as { outcome: string }).outcome,
-        "observed",
-      );
+      if (nativeForeground) {
+        assert.equal(requestCount, 1);
+        assert.ok(actualObservation);
+        assert.equal(actualObservation.outcome, "observed");
+        assert.equal(actualObservation.runId, a.run.id);
+      } else {
+        assert.deepEqual(heldHello, owner.activation.runtime);
+        assert.equal(requestCount, 0);
+        holdHello = false;
+        const unsupported = await reader.observeForeground({ runId: a.run.id });
+        assert.deepEqual(unsupported.runtime, owner.activation.runtime);
+        checkForeground(unsupported.observation, a.run.id);
+        assert.equal(requestCount, 0);
+        assert.equal(actualObservation, undefined);
+      }
       await a.attachment.input("wire-a\n");
       await b.attachment.input("wire-b\n");
       const bytesA = await a.read("ACK:wire-a");
@@ -420,10 +469,13 @@ test(
       assert.equal(afterA.state.type, "running");
       assert.equal(afterB.state.type, "running");
       facts.push({
-        scenario: "actual-Runtime-SDK-local-read-timeout",
+        scenario: nativeForeground
+          ? "actual-Runtime-SDK-local-read-timeout"
+          : "actual-Runtime-Hello-timeout-before-dispatch",
         daemonPid: owner.activation.childPid,
         requestCount,
         actualObservation,
+        heldHello,
         bytesA,
         bytesB,
         afterA,
