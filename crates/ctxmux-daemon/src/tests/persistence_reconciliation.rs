@@ -165,6 +165,10 @@ fn unknown_output_cold_reader() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(
+    clippy::too_many_lines,
+    reason = "both COMMIT outcomes use the same original public Run binding through restart"
+)]
 async fn public_unknown_remove_resolves_the_original_binding() {
     use ctxmux_protocol::{StorageFailureStage, StorageTransactionOutcome};
 

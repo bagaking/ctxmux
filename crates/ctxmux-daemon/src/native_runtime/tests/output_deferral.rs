@@ -96,6 +96,10 @@ fn unrelated_unlock_preserves_transition_deferral() {
 }
 
 #[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one physical PTY fixture verifies shared-journal backpressure, service, and exact bytes"
+)]
 fn shared_journal_wait_keeps_service_and_original_pty_bytes() {
     use super::super::{
         OwnerDiagnostics, OwnerWake, consume_owner_wake, poll_outputs, read_ready_outputs,

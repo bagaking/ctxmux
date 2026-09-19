@@ -4568,7 +4568,7 @@ mod tests {
             false,
         );
         let first = control.begin_input(b"a".to_vec()).unwrap();
-        let stale = control
+        let mismatched_input = control
             .begin_recoverable_input(
                 InputOperationKey::new("stale-cursor").unwrap(),
                 0,
@@ -4579,7 +4579,7 @@ mod tests {
         first.resolve().await.unwrap();
         control.progress_input(1, 1);
         assert_eq!(
-            stale.resolve().await.unwrap_err().error.code,
+            mismatched_input.resolve().await.unwrap_err().error.code,
             ErrorCode::InputCursorMismatch
         );
         {

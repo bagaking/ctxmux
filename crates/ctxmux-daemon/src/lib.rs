@@ -5367,7 +5367,11 @@ impl Run {
     /// Returns `Err` when the inherited descriptor cannot be duplicated, the pid
     /// cannot be adopted, or the daemon-wide owner rejects registration.
     #[cfg_attr(not(test), allow(dead_code))]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        reason = "readoption keeps original PTY, child, and Run registration in one ownership sequence"
+    )]
     fn readopt(
         recovered: RecoveredRun,
         persistence: PersistentRun,
