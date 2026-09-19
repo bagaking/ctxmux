@@ -620,3 +620,115 @@ async fn rollback_and_original_terminal_share_the_same_shutdown_handoff() {
         "confirmed rollback must release its private owners at the same fence: {outstanding:?}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shutdown_cleanup_before_creation_rollback_releases_original_reader() {
+    use ctxmux_protocol::StorageTransactionOutcome;
+    use rustix::{
+        event::PollFlags,
+        process::{Pid, Signal, kill_process},
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let marker = dir.path().join("private.pid");
+    let (store, recovered) = Persistence::open(&state).unwrap();
+    let (hook, mut spawned) = crate::tests::creation::creation_hook(
+        crate::CreationHookPoint::AfterSpawnWithRunHold,
+        false,
+    );
+    let server = InProcessServer::start(Arc::new(RunManager {
+        creation_hook: Some(hook.clone()),
+        ..RunManager::persistent(store.clone(), recovered)
+    }));
+    let owner = &server.manager.native_runs;
+    let original = finalization::start_shell(&server.client).await;
+    let original_cleanup = park_cleanup(owner, original.id);
+    finalization::input(&server.client, &original, b"original\n").await;
+    assert_eq!(
+        tokio::time::timeout(LIMIT, original_cleanup.reached)
+            .await
+            .unwrap()
+            .unwrap()
+            .0,
+        EXIT
+    );
+    wait_for_durable_eof(&server.client, &original).await;
+
+    hook.arm();
+    store.fail_next_start_before_commit();
+    let private_request = tokio::spawn(start_marked_private(server.client.clone(), marker.clone()));
+    tokio::time::timeout(LIMIT, spawned.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let private = mutex_lock(&hook.captured_runs)[0].clone();
+    wait_for_marker(&marker, private.pid).await;
+    let private_cleanup = park_cleanup(owner, private.id);
+    let child_pid = Pid::from_raw(private.pid.unwrap().try_into().unwrap()).unwrap();
+    kill_process(child_pid, Signal::TERM).unwrap();
+    let private_exit = tokio::time::timeout(LIMIT, private_cleanup.reached)
+        .await
+        .unwrap()
+        .unwrap()
+        .0;
+    assert!(private.child_reaped());
+    assert!(private.output_publication.get().is_none());
+    let (report, at_fence) = tokio::sync::oneshot::channel();
+    *mutex_lock(&owner.inner.diagnostics.terminal_fence_snapshot) = Some(FenceObserver {
+        run_id: private.id,
+        report,
+    });
+    fence_live_owner(owner, Fence::BrokenWakePeer);
+    await_owner_retirement(owner).await;
+    let snapshot = at_fence.await.unwrap();
+    assert!(
+        snapshot.cleaning
+            && snapshot
+                .reader_flags
+                .unwrap()
+                .contains(PollFlags::IN | PollFlags::HUP)
+    );
+    private_cleanup.release.send(()).unwrap();
+    assert!(!private_cleanup.delivered.recv_timeout(LIMIT).unwrap());
+    assert!(private.output_publication.get().is_none());
+
+    hook.release();
+    original_cleanup.release.send(()).unwrap();
+    assert!(!original_cleanup.delivered.recv_timeout(LIMIT).unwrap());
+    let error = tokio::time::timeout(LIMIT, private_request)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        matches!(error, ctxmux_client::ClientError::Protocol{storage_failure:Some(ref s),..} if s.transaction_outcome==StorageTransactionOutcome::NotCommitted)
+    );
+    assert!(matches!(
+        private.output_publication.get(),
+        Some(crate::OutputPublication::RolledBack)
+    ));
+    wait_for_exit(&server.client, original.id).await;
+    expect_original_raw(&server.client, &original, RAW).await;
+    let online = server.client.status(original.id).await.unwrap();
+    assert_eq!((online.pid, online.state), (original.pid, EXIT));
+    let rolled_back = private.id;
+    drop(private);
+    hook.release_captured_runs();
+    let outstanding = server
+        .manager
+        .unpublished_cleanups
+        .wait_until(Instant::now() + Duration::from_millis(100));
+    server.abort_and_wait().await;
+    store.assert_exclusive_owner();
+    drop(store);
+    check_cold_recovery(&state, &original, rolled_back);
+    eprintln!(
+        "cleanup completed before rollback: private={rolled_back}/{child_pid:?} exit={private_exit:?} fence={snapshot:?} outstanding={outstanding:?} original={}/{:?} cold_exit=37 raw={RAW:?} no_gap=true",
+        original.id, original.pid
+    );
+    assert!(
+        outstanding.is_empty(),
+        "confirmed late rollback must release its original private reader: {outstanding:?}"
+    );
+}
