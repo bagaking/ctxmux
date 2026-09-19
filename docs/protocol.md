@@ -1143,9 +1143,11 @@ write, while later attachment commands receive an explicit retryable
 setup failure, or all-owner preflight failure restores normal admission. After
 extraction, ownership has been relinquished to the pending exec and a handoff
 or ownership error is fail-stop; recoverable publication conditions are described
-below. The schema-v19 handoff manifest carries the complete established
-resource policy, live owners and retained terminal Input receipts. It and every
-carried descriptor are validated, and serialized manifest/control funding is
+below. The schema-v20 handoff manifest carries the complete established
+resource policy, live owners, last acknowledged resize revisions and retained
+terminal Input receipts. A missing or invalid terminal seed leaves the
+acknowledged revision intact for reattachment and subsequent resizes. The
+manifest and every carried descriptor are validated, and manifest/control funding is
 preflighted before extraction. Input payload and complete diagnostics use the
 original aggregate control owner; there are no handoff-only transfer quotas.
 An encoded-file budget refusal preserves original Runs and exact applied/unknown
@@ -1166,7 +1168,7 @@ across exec; ordinary listener republish does not break their accepted streams.
 
 The handoff token declares compatibility with the manifest and durable format.
 The outgoing daemon checks the selected target's `--version` for
-`ctxmux.daemon-handoff.v19` before extracting any Run owner. The public protocol
+`ctxmux.daemon-handoff.v20` before extracting any Run owner. The public protocol
 has its own generation. Applying an upgrade to a user Runtime requires live
 qualification for both exact images. Memory-only `SIGHUP` performs no upgrade.
 
@@ -1308,7 +1310,7 @@ The effective per-Run and shared raw budgets, database/WAL policy and VT limits
 come from the current owner's policy, including handoff-preserved values.
 Database policy is the serving connection's effective SQLite page ceiling, not
 sampled occupancy. Default disk quotas are omitted or `null`; explicit positive
-quotas remain supported by daemon/SDK activation and private schema-v19 handoff.
+quotas remain supported by daemon/SDK activation and private schema-v20 handoff.
 Default replay numbers are the most recently sampled filesystem-funded allowance,
 not reserved bytes or a configured permanent ceiling. Unfunded or unknown
 filesystem observation can yield zero new-write allowance without asserting zero
@@ -1532,7 +1534,7 @@ unrelated panic-hook behavior remains unchanged.
 
 ## Pre-stable format fence
 
-This candidate uses SQLite schema 12 and handoff schema 19. A deployment needs
+This candidate uses SQLite schema 12 and handoff schema 20. A deployment needs
 one exact source/binary/SDK contract and its declared recovery evidence.
 
 An existing store's format is validated before querying current-format columns

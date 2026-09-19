@@ -369,7 +369,7 @@ output owner.
    relinquished.
 4. Extraction is the point of no return. The old native owner stops its reader,
    relinquishes exactly one child/control owner per Run, flushes the durable
-   output barrier, writes the schema-v19 manifest, clears close-on-exec only on
+   output barrier, writes the schema-v20 manifest, clears close-on-exec only on
    the manifest, listener, state lock, and PTY masters, then calls `execve`.
 5. The incoming image reuses the Runtime ID, daemon instance, listener and state
    lock, reconciles only non-handed-off running rows, re-adopts the live masters
@@ -380,6 +380,14 @@ output owner.
    their own output cursor. Handoff/ownership failure after extraction is fail-stop,
    never a partial return to service; recoverable endpoint publication follows the
    [publication owner contract](#socket-publication-and-identity).
+
+For a native terminal whose checkpoint tail has left the hot replay cache, the
+incoming image keeps the seed and ordered resizes when the original bytes are
+still retained. The live Run rebuilds its parser one replay page at a time
+after readoption. PTY admission and neighboring Runs do not wait for that
+disk-backed tail. Terminal attachments can consume the same seed, resize events
+and original replay while reconstruction is in progress. A missing range or
+invalid checkpoint affects the derived terminal of its own Run.
 
 The preflight contains faults already observable in the original store. It is
 not an incoming-image rollback mechanism: cold and incoming recovery still run
@@ -897,7 +905,7 @@ the audit reader registers. The serving loop waits for the worker's actual
 before/after-extraction result before the original publication owner may repair
 the endpoint. It never replaces an already prepared listener or uses runtime
 shutdown to cancel an optional upgrade; accepted streams and durable service
-remain owned by the original Runtime. The required schema-v19
+remain owned by the original Runtime. The required schema-v20
 manifest carries both the descriptor and original pathname device/inode. An
 incoming image cannot adopt guard authority from a foreign pathname, even if
 that listener belongs to the same PID. A missing name is republished while the
