@@ -1094,16 +1094,26 @@ mod tests {
 
     #[test]
     fn an_unverifiable_exec_target_is_refused() {
-        // /bin/echo answers --version with something that names no schema. The
-        // probe must refuse it: an image that cannot say what it accepts cannot
-        // be trusted with every live Run.
-        let error = verify_exec_target(Path::new("/bin/echo")).unwrap_err();
-        assert!(
-            error.contains("declares no directional handoff contract"),
-            "unexpected refusal: {error}"
-        );
-        // A target that cannot even be run is likewise a refusal, not a panic.
-        assert!(verify_exec_target(Path::new("/nonexistent/ctxmuxd")).is_err());
+        use std::os::unix::fs::PermissionsExt;
+
+        // System echo implementations disagree on the shape of --version.
+        // Probe successful executables with both missing and malformed contracts.
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("ctxmuxd");
+        assert!(verify_exec_target(&target).is_err());
+        for (suffix, reason) in [
+            ("", "declares no directional handoff contract"),
+            ("not-json\n", "declares an invalid handoff contract"),
+        ] {
+            std::fs::write(
+                &target,
+                format!("#!/bin/sh\n[ \"$1\" = --version ] || exit 1\nprintf '%s' 'ctxmuxd 0.1.0\n{suffix}'\n"),
+            )
+            .unwrap();
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let error = verify_exec_target(&target).unwrap_err();
+            assert!(error.contains(reason), "unexpected refusal: {error}");
+        }
     }
 
     #[test]
