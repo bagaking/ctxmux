@@ -372,6 +372,47 @@ impl TerminalModel {
         }
     }
 
+    /// Check the same original reader fence for a cold restore and a hot read.
+    /// A hot read borrows only the unseen geometry, never the checkpoint body.
+    pub(crate) fn pending_resizes(
+        &self,
+        id: RunId,
+        first: u64,
+        latest: u64,
+        position: TerminalReadPosition,
+    ) -> Option<&[TerminalResize]> {
+        let saved = self.checkpoint.as_ref()?;
+        if !self.geometry_valid
+            || saved.checkpoint.run_id != id
+            || saved.checkpoint.through_byte < first
+        {
+            return None;
+        }
+        let retained = self.read_seed?;
+        if position.seed_id != retained
+            || !(saved.checkpoint.through_byte..=latest).contains(&position.through_byte)
+            || !(saved.checkpoint.resize_revision..=self.resize_revision)
+                .contains(&position.resize_revision)
+        {
+            return None;
+        }
+        let split = saved
+            .resizes
+            .partition_point(|resize| resize.resize_revision <= position.resize_revision);
+        if split
+            .checked_sub(1)
+            .and_then(|i| saved.resizes.get(i))
+            .is_some_and(|resize| resize.through_byte > position.through_byte)
+            || saved
+                .resizes
+                .get(split)
+                .is_some_and(|resize| resize.through_byte < position.through_byte)
+        {
+            return None;
+        }
+        Some(&saved.resizes[split..])
+    }
+
     pub(crate) fn read_continuation(
         &mut self,
         id: RunId,
@@ -395,28 +436,7 @@ impl TerminalModel {
         }
         let position = match requested {
             Some(position) => {
-                let retained = self.read_seed?;
-                if position.seed_id != retained
-                    || !(saved.checkpoint.through_byte..=latest).contains(&position.through_byte)
-                    || !(saved.checkpoint.resize_revision..=self.resize_revision)
-                        .contains(&position.resize_revision)
-                {
-                    return None;
-                }
-                let split = saved
-                    .resizes
-                    .partition_point(|resize| resize.resize_revision <= position.resize_revision);
-                if split
-                    .checked_sub(1)
-                    .and_then(|i| saved.resizes.get(i))
-                    .is_some_and(|resize| resize.through_byte > position.through_byte)
-                    || saved
-                        .resizes
-                        .get(split)
-                        .is_some_and(|resize| resize.through_byte < position.through_byte)
-                {
-                    return None;
-                }
+                self.pending_resizes(id, first, latest, position)?;
                 position
             }
             None => TerminalReadPosition {
