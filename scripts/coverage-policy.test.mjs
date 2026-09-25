@@ -829,7 +829,11 @@ test("checked-in policy fixes every current product owner and floor", () => {
   assert.deepEqual(checkedInventory.errors, []);
   assert.deepEqual(checkedIn.floors, policy.floors);
   assert.deepEqual(
-    checkedIn.groups.map(({ id, language, floor_class }) => [id, language, floor_class]),
+    checkedIn.groups.map(({ id, language, floor_class }) => [
+      id,
+      language,
+      floor_class,
+    ]),
     [
       ["rust-runtime-and-clients", "rust", "runtime"],
       ["rust-persistence", "rust", "runtime"],
@@ -871,6 +875,12 @@ test("checked-in policy fixes every current product owner and floor", () => {
         category: "test_only",
         language: "rust",
         glob: "crates/ctxmux-daemon/src/native_runtime/tests/**",
+      },
+      {
+        id: "rust-native-control-pressure-tests",
+        category: "test_only",
+        language: "rust",
+        glob: "crates/ctxmux-daemon/src/native_control/pressure_tests.rs",
       },
       {
         id: "rust-hot-replay-private-tests",

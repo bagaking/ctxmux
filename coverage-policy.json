@@ -42,6 +42,14 @@
         "evidence": ".github/ci-evidence-map.json#daemon-native-runtime-owner"
       },
       {
+        "id": "rust-native-control-pressure-tests",
+        "category": "test_only",
+        "language": "rust",
+        "glob": "crates/ctxmux-daemon/src/native_control/pressure_tests.rs",
+        "reason": "native_control includes this socket and child-process suite only under cfg(test).",
+        "evidence": ".github/ci-evidence-map.json#native-control-pressure-contracts"
+      },
+      {
         "id": "rust-hot-replay-private-tests",
         "category": "test_only",
         "language": "rust",
