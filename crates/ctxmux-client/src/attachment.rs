@@ -746,6 +746,12 @@ enum LocalObservationState {
     LostMarkerDelivered,
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum ObservationEnd {
+    Discontinuity,
+    Terminal,
+}
+
 struct EventInboxState {
     queue: VecDeque<RunEvent>,
     queued_bytes: usize,
@@ -753,8 +759,7 @@ struct EventInboxState {
     pending_gap: Option<(u64, OutputGapCauses)>,
     local_observation: LocalObservationState,
     terminal: Option<RunEvent>,
-    saw_terminal: bool,
-    saw_observation_discontinuity: bool,
+    observation_end: Option<ObservationEnd>,
     closed: bool,
     error: Option<ClientError>,
 }
@@ -774,8 +779,7 @@ impl EventInbox {
                 pending_gap: None,
                 local_observation: LocalObservationState::Available,
                 terminal: None,
-                saw_terminal: false,
-                saw_observation_discontinuity: false,
+                observation_end: None,
                 closed: false,
                 error: None,
             }),
@@ -906,26 +910,26 @@ impl EventInbox {
         if state.closed && state.local_observation == LocalObservationState::Available {
             return Err("daemon sent an event after attachment termination");
         }
-        if state.saw_terminal {
+        // Fence new commands before publishing the event. The reader still
+        // owns pending results even if the local view has already overflowed.
+        if state.observation_end == Some(ObservationEnd::Terminal) {
             return Err("daemon sent an event after terminal lifecycle");
         }
-        if state.saw_observation_discontinuity
-            && !matches!(
-                &event,
-                RunEvent::Exited { .. } | RunEvent::Interrupted { .. }
-            )
-        {
-            return Err("daemon sent a non-terminal event after observation discontinuity");
-        }
-
-        if state.local_observation != LocalObservationState::Available {
-            // Keep validating lifecycle even when this view cannot retain its
-            // observations. Local pressure never makes malformed wire valid.
-            match event {
-                RunEvent::Exited { .. } | RunEvent::Interrupted { .. } => state.saw_terminal = true,
-                RunEvent::ObservationDiscontinuity => state.saw_observation_discontinuity = true,
-                _ => {}
+        let end = match &event {
+            RunEvent::Exited { .. } | RunEvent::Interrupted { .. } => {
+                Some(ObservationEnd::Terminal)
             }
+            _ if state.observation_end.is_some() => {
+                return Err("daemon sent a non-terminal event after observation discontinuity");
+            }
+            RunEvent::ObservationDiscontinuity => Some(ObservationEnd::Discontinuity),
+            _ => None,
+        };
+        if end.is_some() {
+            state.observation_end = end;
+            self.observation_unavailable.store(true, Ordering::Release);
+        }
+        if state.local_observation != LocalObservationState::Available {
             return Ok(());
         }
 
@@ -967,9 +971,6 @@ impl EventInbox {
             | RunEvent::Tmux { .. }
             | RunEvent::ObservationDiscontinuity
             | RunEvent::Resized { .. }) => {
-                if matches!(&event, RunEvent::ObservationDiscontinuity) {
-                    state.saw_observation_discontinuity = true;
-                }
                 let bytes = event_bytes(&event);
                 let required_slots = 1 + usize::from(state.pending_gap.is_some());
                 if state
@@ -1008,7 +1009,6 @@ impl EventInbox {
     }
 
     fn retain_terminal(&self, state: &mut EventInboxState, terminal: RunEvent) {
-        state.saw_terminal = true;
         let envelope = event_envelope_payload_bytes(&terminal);
         if state.pending_gap.is_none()
             && state.terminal.is_none()
@@ -1033,8 +1033,7 @@ impl EventInbox {
     }
 
     fn accepts_clean_eof(&self) -> bool {
-        let state = lock(&self.state);
-        state.saw_terminal || state.saw_observation_discontinuity
+        lock(&self.state).observation_end.is_some()
     }
 
     fn close(&self, error: Option<ClientError>) {
@@ -1250,6 +1249,63 @@ mod tests {
     use futures_util::SinkExt;
     use tokio::{net::UnixStream, time::timeout};
     use tokio_util::codec::{Framed, LinesCodec};
+
+    #[tokio::test]
+    async fn observation_end_fences_new_controls_while_the_original_input_settles() {
+        use ctxmux_protocol::AppliedInputRange;
+        let (client, server) = UnixStream::pair().unwrap();
+        let attachment = Attachment::from_wire_with_event_limits(
+            Framed::new(client, LinesCodec::new()),
+            AttachmentEventLimits::default(),
+        );
+        let mut wire = Framed::new(server, LinesCodec::new());
+        let mut input = std::pin::pin!(attachment.input(b"abc".to_vec()));
+        let line = tokio::select! {
+            line = wire.next() => line.unwrap().unwrap(),
+            result = &mut input => panic!("input settled before its result: {result:?}"),
+        };
+        let ClientFrame::Input { command_id, data } = decode_frame(&line).unwrap() else {
+            panic!("expected the original input");
+        };
+        assert_eq!(data, b"abc");
+        let range = AppliedInputRange {
+            start_byte: 5,
+            end_byte: 8,
+        };
+        wire.send(
+            encode_frame(&ServerFrame::Event {
+                event: RunEvent::ObservationDiscontinuity,
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            attachment.next_event().await.unwrap(),
+            Some(RunEvent::ObservationDiscontinuity)
+        );
+        tokio::select! {
+            biased;
+            result = attachment.interrupt() => {
+                assert_eq!(result.unwrap_err().control_disposition(), Some(CommandDisposition::NotApplied));
+            }
+            frame = wire.next() => panic!("new control crossed the observation boundary: {frame:?}"),
+        }
+        wire.send(
+            encode_frame(&ServerFrame::CommandResult {
+                command_id,
+                outcome: ControlOutcome::Accepted {
+                    receipt: ControlReceipt::Input { range },
+                },
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        drop(wire);
+        assert_eq!(input.await.unwrap().receipt.range, range);
+        assert_eq!(attachment.next_event().await.unwrap(), None);
+    }
 
     #[tokio::test]
     async fn ordinary_input_public_attachment_preserves_reverse_receipt_order() {

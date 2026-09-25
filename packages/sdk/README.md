@@ -598,6 +598,11 @@ loss may be coalesced into an explicit `gap`. A cursor-free
 and other non-output events are never disguised as replayable byte loss, and
 terminal lifecycle gets an independent reserved slot.
 
+When the reader receives an observation discontinuity or terminal event,
+the attachment rejects new controls locally as `not_applied` before assigning
+a command ID. It keeps reading results for commands already sent. A `gap`
+alone leaves controls available. The separate input channel is unaffected.
+
 A rejected command can confirm at most the number of bytes in that Input.
 Other commands cannot confirm input bytes, even zero. An impossible prefix
 invalidates the result. The SDK closes that connection and marks unresolved

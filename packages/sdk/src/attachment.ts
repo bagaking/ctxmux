@@ -15,7 +15,6 @@ import { MAX_FRAME_BYTES } from "./generated/constants.js";
 import type { AttachedSnapshot } from "./generated/AttachedSnapshot.js";
 import type { AttachmentCommandId } from "./generated/AttachmentCommandId.js";
 import type { ClientFrame } from "./generated/ClientFrame.js";
-import type { ControlReceipt } from "./generated/ControlReceipt.js";
 import type { ErrorCode } from "./generated/ErrorCode.js";
 import type { RunEvent } from "./generated/RunEvent.js";
 import type { RunId } from "./generated/RunId.js";
@@ -164,8 +163,7 @@ export class Attachment {
   #eventWaiter: EventWaiter | undefined;
   #pendingOutputGap: QueuedEvent | undefined;
   #terminalEvent: QueuedEvent | undefined;
-  #terminalSeen = false;
-  #observationDiscontinuitySeen = false;
+  #observationEnd: "terminal" | "discontinuity" | undefined;
   #eventStreamEnded = false;
   #eventError: Error | undefined;
   #detachAcknowledgementResolve: (() => void) | undefined;
@@ -213,15 +211,15 @@ export class Attachment {
   public input(
     data: ByteInput,
   ): Promise<AttachmentControlAccepted<InputReceipt>> {
-    if (this.#viewError !== undefined)
-      return Promise.reject(this.#viewControlError());
+    const error = this.#controlError();
+    if (error !== undefined) return Promise.reject(error);
     let payload: number[];
     try {
       payload = bytes(data);
     } catch (error) {
       return Promise.reject(error);
     }
-    return this.#command<InputReceipt>(
+    return this.#commands.issue<InputReceipt>(
       "input",
       payload.length,
       (commandId) => ({
@@ -235,7 +233,7 @@ export class Attachment {
   public resize(
     size: TerminalSize,
   ): Promise<AttachmentControlAccepted<ResizeReceipt>> {
-    return this.#command<ResizeReceipt>("resize", 0, (commandId) => ({
+    return this.#command<ResizeReceipt>("resize", (commandId) => ({
       type: "resize",
       command_id: commandId,
       size,
@@ -245,7 +243,7 @@ export class Attachment {
   public stop(
     operation: RecoverableStopOperation,
   ): Promise<AttachmentControlAccepted<StopReceipt>> {
-    return this.#command<StopReceipt>("stop", 0, (commandId) => ({
+    return this.#command<StopReceipt>("stop", (commandId) => ({
       type: "stop",
       command_id: commandId,
       operation: encodeRecoverableStop(operation),
@@ -253,7 +251,7 @@ export class Attachment {
   }
 
   public interrupt(): Promise<AttachmentControlAccepted<SignalReceipt>> {
-    return this.#command<SignalReceipt>("signal", 0, (commandId) => ({
+    return this.#command<SignalReceipt>("signal", (commandId) => ({
       type: "signal",
       command_id: commandId,
       signal: "interrupt",
@@ -357,23 +355,13 @@ export class Attachment {
     await acknowledgement;
   }
 
-  #command<R extends ControlReceipt>(
+  #command<R extends ResizeReceipt | StopReceipt | SignalReceipt>(
     kind: R["type"],
-    inputBytes: number,
     frame: (commandId: AttachmentCommandId) => ClientFrame,
   ): Promise<AttachmentControlAccepted<R>> {
-    if (this.#viewError !== undefined)
-      return Promise.reject(this.#viewControlError());
-    if (this.#state !== "open") {
-      return Promise.reject(
-        new Error(
-          this.#state === "detaching"
-            ? "attachment is detaching"
-            : "attachment is closed",
-        ),
-      );
-    }
-    return this.#commands.issue<R>(kind, inputBytes, frame);
+    const error = this.#controlError();
+    if (error !== undefined) return Promise.reject(error);
+    return this.#commands.issue<R>(kind, 0, frame);
   }
 
   async #receivePump(): Promise<void> {
@@ -423,7 +411,7 @@ export class Attachment {
             terminalError instanceof SyntaxError
             ? "internal"
             : "io",
-          (this.#terminalSeen || this.#observationDiscontinuitySeen) &&
+          this.#observationEnd !== undefined &&
             terminalError instanceof WireClosedError,
         );
       }
@@ -433,23 +421,23 @@ export class Attachment {
   #offerEvent(event: RunEvent): boolean {
     rememberRunEventSource(event, this.#runId);
     const terminal = event.type === "exited" || event.type === "interrupted";
-    if (this.#terminalSeen) {
+    if (this.#observationEnd === "terminal") {
       this.#protocolViolation(
         "attachment delivered an event after terminal state",
         "$frame.event",
       );
       return false;
     }
-    if (!terminal && this.#observationDiscontinuitySeen) {
+    if (!terminal && this.#observationEnd === "discontinuity") {
       this.#protocolViolation(
         "attachment delivered a non-terminal event after observation discontinuity",
         "$frame.event",
       );
       return false;
     }
-    if (terminal) this.#terminalSeen = true;
+    if (terminal) this.#observationEnd = "terminal";
     if (event.type === "observation_discontinuity")
-      this.#observationDiscontinuitySeen = true;
+      this.#observationEnd = "discontinuity";
     if (event.type === "output")
       this.#receivedOutputHeadByte = Math.max(
         this.#receivedOutputHeadByte ?? 0,
@@ -680,12 +668,29 @@ export class Attachment {
     this.#viewError.recordDrop(event);
     this.#finishEvents();
   }
-  #viewControlError(): CtxmuxCommandError {
-    return new CtxmuxCommandError(
-      "control_backpressure",
-      "attachment observation unavailable locally; detach and reattach before new control",
-      "not_applied",
-    );
+  #controlError(): CtxmuxCommandError | undefined {
+    if (
+      this.#viewError !== undefined ||
+      this.#observationEnd === "discontinuity"
+    ) {
+      return new CtxmuxCommandError(
+        this.#viewError === undefined
+          ? "backend_unavailable"
+          : "control_backpressure",
+        "attachment observation unavailable, reattach before new control",
+        "not_applied",
+      );
+    }
+    if (this.#state !== "open" || this.#observationEnd === "terminal") {
+      return new CtxmuxCommandError(
+        "io",
+        this.#state === "detaching"
+          ? "attachment is detaching"
+          : "attachment is closed",
+        "not_applied",
+      );
+    }
+    return undefined;
   }
 
   #protocolViolation(message: string, path: string): void {

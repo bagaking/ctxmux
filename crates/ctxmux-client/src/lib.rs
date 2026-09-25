@@ -230,7 +230,7 @@ impl ClientError {
 /// Why an Attachment no longer admits commands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum AttachmentUnavailableReason {
-    /// Local observation pressure fenced new controls; admitted results drain.
+    /// The view lost observation or reached its final event. Issued results still drain.
     #[error("observation is unavailable; detach and reattach for a new boundary")]
     ObservationUnavailable,
     /// A clean detach has started.

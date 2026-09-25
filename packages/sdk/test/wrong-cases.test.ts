@@ -3127,6 +3127,65 @@ test("SDK-02 reports configured metadata pressure without pretending a wire viol
   attachment.close();
 });
 
+test("observation end fences new controls while the original input settles", async (context) => {
+  const release = deferred<void>();
+  const afterEnd = deferred<unknown>();
+  const daemon = await mockDaemon(context, async (socket) => {
+    const peer = new MockPeer(socket);
+    await peer.handshake();
+    await peer.receive();
+    peer.send({ type: "attached", snapshot: attachedHeader() });
+    assert.deepEqual(await peer.receive(), {
+      type: "input",
+      command_id: 1,
+      data: [65],
+    });
+    peer.send({ type: "event", event: { type: "observation_discontinuity" } });
+    await release.promise;
+    peer.send({
+      type: "command_result",
+      command_id: 1,
+      outcome: {
+        type: "accepted",
+        receipt: { type: "input", range: { start_byte: 5, end_byte: 6 } },
+      },
+    });
+    socket.end();
+    afterEnd.resolve(await peer.receiveOptional());
+  });
+  const attachment = await new CtxmuxClient({
+    socketPath: daemon.socketPath,
+  }).attach(RUN_ID);
+  const input = attachment.input("A");
+  assert.deepEqual(await attachment.nextEvent(), {
+    type: "observation_discontinuity",
+  });
+  const checks = [
+    attachment.input("B"),
+    attachment.resize({ cols: 90, rows: 25 }),
+    attachment.interrupt(),
+    attachment.stop(stopOperation()),
+  ].map((command) =>
+    assert.rejects(
+      command,
+      (error) =>
+        error instanceof CtxmuxCommandError &&
+        error.code === "backend_unavailable" &&
+        error.disposition === "not_applied" &&
+        error.commandId === undefined,
+    ),
+  );
+  release.resolve();
+  await Promise.all(checks);
+  assert.deepEqual((await input).receipt.range, { start_byte: 5, end_byte: 6 });
+  assert.equal(await attachment.nextEvent(), undefined);
+  assert.equal(
+    await afterEnd.promise,
+    undefined,
+    "a new control crossed the observation boundary",
+  );
+});
+
 test("SDK-02 treats observation discontinuity EOF as a clean attachment end", async (context) => {
   const daemon = await mockDaemon(context, async (socket) => {
     const peer = new MockPeer(socket);
