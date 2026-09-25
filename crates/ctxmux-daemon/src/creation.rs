@@ -1550,6 +1550,7 @@ impl ArchiveQueue {
 
 struct RegistryState {
     runs: HashMap<RunId, RegistryEntry>,
+    has_parked_archive: bool,
     closed: HashMap<RunId, ClosedRunReceipts>,
     terminal_pending: Arc<Mutex<ArchiveQueue>>,
     creation_runs: HashMap<CreateOperationKey, RunId>,
@@ -1593,6 +1594,7 @@ impl Default for RegistryState {
     fn default() -> Self {
         Self {
             runs: HashMap::new(),
+            has_parked_archive: false,
             closed: HashMap::new(),
             terminal_pending: Arc::new(Mutex::new(ArchiveQueue::default())),
             creation_runs: HashMap::new(),
@@ -3011,7 +3013,26 @@ impl RunRegistry {
         after: Option<RunId>,
         limit: usize,
     ) -> (Vec<RunSummary>, bool) {
+        Self::resident_page(&read_lock(&self.state), after, limit)
+    }
+
+    /// For a catalogue without startup history, all retained Runs are resident
+    /// until the first archive is parked. Check coverage and take the page under
+    /// the same read lock so that parking cannot open a hole in the page.
+    pub(crate) fn page_before_first_archive(
+        &self,
+        after: Option<RunId>,
+        limit: usize,
+    ) -> Option<(Vec<RunSummary>, bool)> {
         let state = read_lock(&self.state);
+        (!state.has_parked_archive).then(|| Self::resident_page(&state, after, limit))
+    }
+
+    fn resident_page(
+        state: &RegistryState,
+        after: Option<RunId>,
+        limit: usize,
+    ) -> (Vec<RunSummary>, bool) {
         // Gather the ids strictly greater than the cursor, then select the
         // smallest `limit + 1` of them. `select_nth_unstable` is linear and
         // avoids sorting the entire keyspace when the fleet dwarfs one page; the
@@ -3400,6 +3421,9 @@ fn discard_idle_archive(state: &mut RegistryState, id: RunId) -> Option<Registry
         );
         debug_assert!(previous.is_none());
     }
+    // A parked Run remains in the durable catalogue even without a receipt.
+    // Do not infer complete coverage again from cache hits or later removals.
+    state.has_parked_archive = true;
     Some(remove_registry_entry(state, id))
 }
 

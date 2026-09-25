@@ -774,6 +774,7 @@ pub(crate) struct EffectiveStoragePolicy {
 
 struct PersistenceInner {
     resources: ResourceLimits,
+    startup_archive_present: bool,
     published_output: Arc<Mutex<crate::published_output::PublishedOutput>>,
     recovered_output_heads: Mutex<HashMap<RunId, RecoveredOutputHead>>,
     effective_storage: Arc<Mutex<EffectiveStoragePolicy>>,
@@ -2050,6 +2051,10 @@ impl Persistence {
         self.inner.resources
     }
 
+    pub(crate) fn startup_archive_present(&self) -> bool {
+        self.inner.startup_archive_present
+    }
+
     pub(crate) fn open_with_run_owners(
         state_dir: PathBuf,
         resources: ResourceLimits,
@@ -2321,7 +2326,10 @@ impl Persistence {
             runtime_id,
             epoch,
             state_lock,
-            recovered,
+            StartupRuns {
+                recovered,
+                archive_present,
+            },
             effective_storage,
             published_output,
             recovered_output_heads,
@@ -2338,6 +2346,7 @@ impl Persistence {
         };
         let persistence = Self {
             inner: Arc::new(PersistenceInner {
+                startup_archive_present: archive_present,
                 published_output,
                 recovered_output_heads: Mutex::new(recovered_output_heads),
                 effective_storage,
@@ -3274,6 +3283,13 @@ enum StageCompletion {
     CommitUnknown(PersistenceError),
 }
 
+struct StartupRuns {
+    recovered: Vec<RecoveredRun>,
+    // The validated catalogue can contain terminal rows outside the selected
+    // live and output owners, even when `recovered` is empty.
+    archive_present: bool,
+}
+
 /// The persistence actor's startup handshake payload: the serving epoch, the
 /// raw fd its state lock is held on (surfaced for exec-in-place handoff), and
 /// the reconciled recovered Runs.
@@ -3282,7 +3298,7 @@ type ActorInit = Result<
         RuntimeId,
         String,
         Arc<StateLockGuard>,
-        Vec<RecoveredRun>,
+        StartupRuns,
         Arc<Mutex<EffectiveStoragePolicy>>,
         Arc<Mutex<crate::published_output::PublishedOutput>>,
         HashMap<RunId, RecoveredOutputHead>,
@@ -5716,6 +5732,7 @@ impl StateStore {
         test_hooks: Arc<PersistenceTestHooks>,
     ) -> Result<(Self, Vec<RecoveredRun>), PersistenceError> {
         Self::open_selected(state_dir, admission_limits, handoff, None, test_hooks)
+            .map(|(store, runs)| (store, runs.recovered))
     }
 
     #[allow(clippy::too_many_lines)]
@@ -5725,7 +5742,7 @@ impl StateStore {
         mut handoff: Option<HandoffHint>,
         receipt_owners: Option<HashSet<RunId>>,
         #[cfg(test)] test_hooks: Arc<PersistenceTestHooks>,
-    ) -> Result<(Self, Vec<RecoveredRun>), PersistenceError> {
+    ) -> Result<(Self, StartupRuns), PersistenceError> {
         prepare_state_dir(state_dir)?;
         let replay_dir = state_dir.join(REPLAY_DIR);
         prepare_replay_dir(&replay_dir)?;
@@ -5960,7 +5977,7 @@ impl StateStore {
             admission_limits.resources,
         )?;
         store.normalize_startup()?;
-        store.validate_normalized_startup(validated_data_version)?;
+        let archive_present = store.validate_normalized_startup(validated_data_version)?;
         store.prepare_published_output_recovery()?;
         let mut resources = store.admission_limits.resources;
         let pending_bytes: u64 = store
@@ -6025,7 +6042,13 @@ impl StateStore {
             }
         }
         store.validate_files()?;
-        Ok((store, recovered))
+        Ok((
+            store,
+            StartupRuns {
+                recovered,
+                archive_present,
+            },
+        ))
     }
 
     fn prepare_published_output_recovery(&mut self) -> Result<(), PersistenceError> {
@@ -6482,7 +6505,7 @@ impl StateStore {
     fn validate_normalized_startup(
         &self,
         validated_data_version: i64,
-    ) -> Result<(), PersistenceError> {
+    ) -> Result<bool, PersistenceError> {
         self.connection
             .execute_batch("BEGIN IMMEDIATE")
             .map_err(|error| PersistenceError::database_at(&self.connection, error))?;
@@ -6497,13 +6520,13 @@ impl StateStore {
         })();
         let rollback = self.rollback_original_transaction();
         match (result, rollback) {
-            (Ok(()), Ok(())) => Ok(()),
-            (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
+            (Ok(archive_present), Ok(())) => Ok(archive_present),
+            (Err(error), Ok(())) | (Ok(_), Err(error)) => Err(error),
             (Err(error), Err(rollback_error)) => Err(combine_errors(&error, &rollback_error)),
         }
     }
 
-    fn validate_operational_state(&self) -> Result<(), PersistenceError> {
+    fn validate_operational_state(&self) -> Result<bool, PersistenceError> {
         let (records, metadata, running): (i64, i64, i64) = self
             .connection
             .query_row(
@@ -6531,7 +6554,9 @@ impl StateStore {
                 "startup normalization did not reach the operational state".to_owned(),
             ));
         }
-        Ok(())
+        // Only adopted live owners remain running after normalization. An
+        // orphaned running row is already interrupted and belongs to history.
+        Ok(records != running)
     }
 
     fn read_run(

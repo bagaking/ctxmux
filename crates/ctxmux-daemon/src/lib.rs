@@ -4169,17 +4169,25 @@ impl RunManager {
             return Ok(self.list(after, limit));
         };
         let limit = clamp_list_limit(limit);
-        let durable = persistence
-            .archived_summaries(after, limit + 1)
-            .await
-            .map_err(|error| persistence_protocol_error(&error))?;
-        let (resident, _) = self.registry.list_summaries_after(after, limit + 1);
-        let mut rows = std::collections::BTreeMap::new();
-        for run in durable.into_iter().chain(resident) {
-            rows.insert(run.id, run);
-        }
-        let has_more = rows.len() > limit;
-        let runs: Vec<_> = rows.into_values().take(limit).collect();
+        // A complete resident page must not wait behind an unrelated durable
+        // finalize. Once history may be cold, only the store can complete it.
+        let (runs, has_more) = if !persistence.startup_archive_present()
+            && let Some(page) = self.registry.page_before_first_archive(after, limit)
+        {
+            page
+        } else {
+            let durable = persistence
+                .archived_summaries(after, limit + 1)
+                .await
+                .map_err(|error| persistence_protocol_error(&error))?;
+            let (resident, _) = self.registry.list_summaries_after(after, limit + 1);
+            let mut rows = std::collections::BTreeMap::new();
+            for run in durable.into_iter().chain(resident) {
+                rows.insert(run.id, run);
+            }
+            let has_more = rows.len() > limit;
+            (rows.into_values().take(limit).collect(), has_more)
+        };
         let next_cursor = has_more.then(|| runs.last().map(|run| run.id)).flatten();
         Ok((runs, next_cursor))
     }
