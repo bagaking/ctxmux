@@ -25,6 +25,9 @@ pub const RUNTIME_CAPABILITY_NATIVE_LIST_LIVE: &str = "native.list_live";
 pub const RUNTIME_CAPABILITY_NATIVE_START: &str = "native.start";
 pub const RUNTIME_CAPABILITY_NATIVE_TERMINAL_READ_POSITION: &str = "native.terminal_read_position";
 
+/// One-shot bounded output and retained-screen reads, without live attachment.
+pub const RUNTIME_CAPABILITY_OUTPUT_PAGE: &str = "output.page";
+
 /// Opt in to Native ownership for supported live terminal queries.
 pub const RUNTIME_CAPABILITY_NATIVE_TERMINAL_REPLIES: &str = "native.terminal_replies";
 /// Identity profiles supported by the current Native reply endpoint.
@@ -1772,10 +1775,107 @@ pub struct TerminalReadPosition {
     pub resize_revision: u64,
 }
 
+/// One contiguous page of an exact output interval, without a subscription.
+/// A truncated page never advances a reader or substitutes a later range.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct OutputPage {
+    pub id: RunId,
+    pub after_byte: u64,
+    /// Immutable requested upper bound, or the sampled head for a hot reader.
+    pub through_byte: u64,
+    /// Retention floor of the serving replay window, independent of the upper bound.
+    pub first_available_byte: u64,
+    pub latest_output_bytes: u64,
+    pub truncated: bool,
+    /// None for an empty interval or a gap. Otherwise continue at `end_byte`.
+    pub chunk: Option<OutputChunk>,
+    /// Only a hot read carries geometry. It never includes a seed.
+    pub terminal: Option<TerminalDelta>,
+}
+
+impl OutputPage {
+    /// Validate correlation, payload continuity and geometry before advancing a reader.
+    #[must_use]
+    pub fn valid_for(
+        &self,
+        id: RunId,
+        after: u64,
+        through: Option<u64>,
+        position: Option<TerminalReadPosition>,
+    ) -> bool {
+        if self.id != id
+            || self.after_byte != after
+            || through.is_some() == position.is_some()
+            || self.through_byte != through.unwrap_or(self.latest_output_bytes)
+            || after > self.through_byte
+            || self.first_available_byte > self.latest_output_bytes
+        {
+            return false;
+        }
+        if self.truncated {
+            return position.is_none() && self.chunk.is_none() && self.terminal.is_none();
+        }
+        if self.first_available_byte > after || self.through_byte > self.latest_output_bytes {
+            return false;
+        }
+        let end = match &self.chunk {
+            Some(chunk)
+                if chunk.start_byte == after
+                    && chunk.end_byte <= self.through_byte
+                    && chunk.end_byte > after
+                    && chunk.end_byte - after == chunk.data.len() as u64 =>
+            {
+                chunk.end_byte
+            }
+            None if after == self.through_byte => after,
+            _ => return false,
+        };
+        let Some(delta) = &self.terminal else {
+            return position.is_none();
+        };
+        if Some(delta.position) != position || delta.position.through_byte != after {
+            return false;
+        }
+        let mut next = delta.position;
+        for resize in &delta.resizes {
+            if next.resize_revision.checked_add(1) != Some(resize.resize_revision)
+                || !(next.through_byte..=end).contains(&resize.through_byte)
+                || resize.size.rows == 0
+                || resize.size.cols == 0
+            {
+                return false;
+            }
+            next.through_byte = resize.through_byte;
+            next.resize_revision = resize.resize_revision;
+        }
+        next.through_byte = end;
+        delta.next_position == next
+    }
+}
+
+/// Geometry to apply interleaved with the original bytes, including both fences.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct TerminalDelta {
+    pub position: TerminalReadPosition,
+    pub next_position: TerminalReadPosition,
+    pub resizes: Vec<TerminalResize>,
+}
+
 /// Initial request sent after one successful connection handshake.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Request {
+    /// Read one original byte page without attaching.
+    ReadOutputRange {
+        id: RunId,
+        after_byte: u64,
+        through_byte: u64,
+    },
+    /// Advance an already materialized terminal, without restoring its seed.
+    ReadTerminalDelta {
+        id: RunId,
+        position: TerminalReadPosition,
+    },
     /// Seal one exact creation key, without stopping any retained Run.
     RetireCreation { operation_key: CreateOperationKey },
     /// Read an existing retirement fence without repeating retirement.
@@ -1967,6 +2067,8 @@ pub enum ControlOutcome {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Response {
+    /// One-shot original bytes and optional retained-screen progress.
+    OutputPage { page: OutputPage },
     /// Read-only result correlated to the original Input address.
     InputReceipt {
         key: InputReceiptKey,

@@ -8,6 +8,7 @@ import type { CreationRetirementObservation } from "./CreationRetirementObservat
 import type { DiagnosticsSnapshot } from "./DiagnosticsSnapshot.js";
 import type { InputReceiptKey } from "./InputReceiptKey.js";
 import type { InputReceiptObservation } from "./InputReceiptObservation.js";
+import type { OutputPage } from "./OutputPage.js";
 import type { RunForegroundObservation } from "./RunForegroundObservation.js";
 import type { RunId } from "./RunId.js";
 import type { RunInfo } from "./RunInfo.js";
@@ -20,6 +21,7 @@ import type { TmuxPaneInfo } from "./TmuxPaneInfo.js";
  * Result of one request or the control phase of one composite attachment.
  */
 export type Response =
+  | { type: "output_page"; page: OutputPage }
   | {
       type: "input_receipt";
       key: InputReceiptKey;

@@ -8,12 +8,20 @@ import type { RecoverableStop } from "./RecoverableStop.js";
 import type { RunId } from "./RunId.js";
 import type { RunSignal } from "./RunSignal.js";
 import type { RunSpec } from "./RunSpec.js";
+import type { TerminalReadPosition } from "./TerminalReadPosition.js";
 import type { TerminalSize } from "./TerminalSize.js";
 
 /**
  * Initial request sent after one successful connection handshake.
  */
 export type Request =
+  | {
+      type: "read_output_range";
+      id: RunId;
+      after_byte: number;
+      through_byte: number;
+    }
+  | { type: "read_terminal_delta"; id: RunId; position: TerminalReadPosition }
   | { type: "retire_creation"; operation_key: CreateOperationKey }
   | { type: "observe_creation_retirement"; operation_key: CreateOperationKey }
   | { type: "observe_creation"; operation_key: CreateOperationKey }

@@ -51,6 +51,7 @@ mod qualification_stats;
 pub mod resources;
 mod retention;
 pub use resources::{ResourceConfig, ResourceLimits};
+mod output_page;
 mod run_spec;
 mod short_command;
 mod terminal_checkpoint;
@@ -2567,6 +2568,10 @@ impl RunManager {
             (RUNTIME_CAPABILITY_NATIVE_START.to_owned(), 1),
             (
                 ctxmux_protocol::RUNTIME_CAPABILITY_NATIVE_LIST_LIVE.to_owned(),
+                1,
+            ),
+            (
+                ctxmux_protocol::RUNTIME_CAPABILITY_OUTPUT_PAGE.to_owned(),
                 1,
             ),
             (
@@ -8428,7 +8433,7 @@ impl OutputLog {
         let latest_output_bytes = through.min(self.latest_output_bytes());
         let first_available_byte = self.first_available_byte().min(latest_output_bytes);
         let first = after_byte.max(first_available_byte);
-        let last = latest_output_bytes.min(first.saturating_add(64 * 1024));
+        let last = latest_output_bytes.min(first.saturating_add(persistence::REPLAY_PAGE_BYTES));
         let mut replay = OutputReplay {
             chunks: Vec::new(),
             first_available_byte,
@@ -8447,6 +8452,8 @@ impl OutputLog {
             let start = chunk.start_byte.max(first);
             let end = chunk.end_byte.min(last);
             if start < end {
+                #[cfg(test)]
+                output_page::COPIED_BYTES.with(|count| count.set(count.get() + end - start));
                 replay.chunks.push(OutputChunk {
                     start_byte: start,
                     end_byte: end,
@@ -8934,6 +8941,22 @@ async fn execute_request(
     foreground_bytes: &mut Option<crate::resources::BytePermit>,
 ) -> Result<Response, ProtocolError> {
     match request {
+        Request::ReadOutputRange {
+            id,
+            after_byte,
+            through_byte,
+        } => {
+            let (run, _archive) = manager.pin_for_read(id).await?;
+            Ok(Response::OutputPage {
+                page: run.read_output_range(after_byte, through_byte).await?,
+            })
+        }
+        Request::ReadTerminalDelta { id, position } => {
+            let (run, _archive) = manager.pin_for_read(id).await?;
+            Ok(Response::OutputPage {
+                page: run.lock_owner(&run.output).terminal_delta(id, position)?,
+            })
+        }
         Request::RetireCreation { operation_key } => Ok(Response::CreationRetirement {
             retirement: manager.retire_creation(operation_key).await?,
         }),
