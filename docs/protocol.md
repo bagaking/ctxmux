@@ -49,7 +49,10 @@ outside Native ownership.
 
 ## Connection state
 
-Every connection begins with `ClientFrame::Hello`. The daemon requires an exact
+A peer may probe the socket by connecting and closing without sending any bytes.
+The daemon sends no reply. This probe establishes no Runtime identity.
+
+The first frame must be `ClientFrame::Hello`. The daemon requires an exact
 match with its wire generation. The Rust client and TypeScript SDK send their
 protocol package’s `PROTOCOL_VERSION`. On mismatch the daemon returns
 `version_mismatch` and closes the connection.

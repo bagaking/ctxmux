@@ -8782,7 +8782,7 @@ async fn handle_connection(
             .await?;
         }
         Some(ClientFrame::Hello { hello }) => {
-            send(
+            return send(
                 &mut wire,
                 &ServerFrame::Error {
                     error: ProtocolError::new(
@@ -8794,12 +8794,12 @@ async fn handle_connection(
                     ),
                 },
             )
-            .await?;
-            return Ok(());
+            .await;
         }
+        // LinesCodec also reports EOF for a lone buffered carriage return.
+        None if wire.read_buffer().is_empty() => return Ok(()),
         _ => {
-            send(&mut wire, &invalid_request("first frame must be hello")).await?;
-            return Ok(());
+            return send(&mut wire, &invalid_request("first frame must be hello")).await;
         }
     }
 
@@ -8807,8 +8807,7 @@ async fn handle_connection(
         return Ok(());
     };
     let ClientFrame::Request { request } = frame else {
-        send(&mut wire, &invalid_request("expected request after hello")).await?;
-        return Ok(());
+        return send(&mut wire, &invalid_request("expected request after hello")).await;
     };
 
     let request_permit = match manager.upgrade_requests.admit() {
@@ -9424,6 +9423,41 @@ mod tests {
             applied_input_bytes: Some(0),
             current_size: Some(TerminalSize { cols: 80, rows: 24 }),
             native_service: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn only_empty_disconnects_before_hello_are_silent() {
+        use super::{ConnectionError, handle_connection};
+        use ctxmux_protocol::{ClientFrame, ClientHello, encode_frame};
+        use tokio::io::AsyncWriteExt;
+
+        async fn disconnect(bytes: &[u8]) -> Result<(), ConnectionError> {
+            let (server, mut peer) = tokio::net::UnixStream::pair().unwrap();
+            peer.write_all(bytes).await.unwrap();
+            drop(peer);
+            handle_connection(server, Arc::new(RunManager::default())).await
+        }
+
+        disconnect(b"").await.unwrap();
+        for bad in [b"\n", b"{"] {
+            assert!(matches!(
+                disconnect(bad).await,
+                Err(ConnectionError::Frame(_))
+            ));
+        }
+        let hello = encode_frame(&ClientFrame::Hello {
+            hello: ClientHello {
+                protocol: super::PROTOCOL_VERSION,
+            },
+        })
+        .unwrap();
+        // Both an error reply and a Hello reply must surface write failures.
+        for bytes in [b"\r".as_slice(), hello.as_bytes()] {
+            assert!(matches!(
+                disconnect(bytes).await,
+                Err(ConnectionError::Transport(_))
+            ));
         }
     }
 
