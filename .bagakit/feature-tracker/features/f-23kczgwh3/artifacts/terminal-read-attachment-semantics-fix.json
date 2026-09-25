@@ -1,0 +1,41 @@
+{
+  "schema": "ctxmux.terminal-read-attachment-semantics-fix.v1",
+  "status": "local_fix_pending_external_recheck",
+  "base_commit": "3914ffc0f8e4093806c3e262619e21482f1aa24b",
+  "trigger": {
+    "source": "AgentMux integration",
+    "known_good": "8dd279db",
+    "regressed_candidate": "3914ffc0",
+    "failure": "attachTerminalRead at saved and advanced positions returned an empty replay and lost the required TAIL during cold reconstruction"
+  },
+  "repair": {
+    "daemon": "attachTerminalRead keeps the original complete seed and ordered tail reconstruction semantics",
+    "rust_sdk": "read_terminal trims only the returned snapshot after the verified checkpoint read position",
+    "typescript_sdk": "readTerminal snapshots the requested position before await and trims from snapshot.terminal.checkpoint.read_position",
+    "transport_claim": "readTerminal reduces consumer delivery bytes only. It does not claim fewer seed or replay bytes were sent over the wire"
+  },
+  "validation": [
+    {
+      "command": "npm run build --workspace @ctxmux/sdk",
+      "result": "pass"
+    },
+    {
+      "command": "npx prettier --check packages/sdk/src/client.ts packages/sdk/src/index.ts packages/sdk/test/terminal-read-position.e2e.test.ts",
+      "result": "pass"
+    },
+    {
+      "command": "packages/sdk/test/terminal-read-position.e2e.test.ts",
+      "result": "regression assertion added",
+      "assertion": "readTerminal(savedPosition) returns replayTail and advances to the verified latest byte"
+    },
+    {
+      "command": "cargo check -p ctxmux-client -p ctxmux-daemon --tests",
+      "result": "blocked",
+      "reason": "host ENOSPC while writing Rust incremental artifacts"
+    }
+  ],
+  "farm": {
+    "state": "paused_before_source_submission",
+    "required_next_check": "external AgentMux integration and Farm candidate comparison from the repaired source commit"
+  }
+}

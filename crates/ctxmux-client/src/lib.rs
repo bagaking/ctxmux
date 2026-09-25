@@ -1288,8 +1288,11 @@ impl Client {
         id: RunId,
         position: Option<TerminalReadPosition>,
     ) -> Result<TerminalReadResult, ClientError> {
-        let (attachment, snapshot) = self.attach_terminal_read(id, position).await?;
+        let (attachment, mut snapshot) = self.attach_terminal_read(id, position).await?;
         let next_position = Self::terminal_read_next_position(&snapshot);
+        if let Some(position) = position {
+            Self::trim_terminal_read_replay(&mut snapshot, position.through_byte);
+        }
         attachment.close();
         Ok(TerminalReadResult {
             snapshot,
@@ -1347,29 +1350,13 @@ impl Client {
                         truncated: header.replay.truncated,
                     },
                 };
-                match view {
-                    ctxmux_protocol::AttachmentView::TerminalRead {
-                        position: Some(position),
-                    } => {
-                        receive_replay_from_position(
-                            &mut wire,
-                            after_byte,
-                            position.through_byte,
-                            &mut snapshot,
-                            self.terminal_seed_limits,
-                        )
-                        .await?;
-                    }
-                    _ => {
-                        receive_replay(
-                            &mut wire,
-                            after_byte,
-                            &mut snapshot,
-                            self.terminal_seed_limits,
-                        )
-                        .await?;
-                    }
-                }
+                receive_replay(
+                    &mut wire,
+                    after_byte,
+                    &mut snapshot,
+                    self.terminal_seed_limits,
+                )
+                .await?;
                 if let ctxmux_protocol::AttachmentView::TerminalRead { position } = view {
                     Self::validate_terminal_read_snapshot(id, position, &snapshot)?;
                 }
@@ -1427,6 +1414,28 @@ impl Client {
             through_byte: snapshot.replay.latest_output_bytes,
             resize_revision: snapshot.resize_revision,
         })
+    }
+
+    fn trim_terminal_read_replay(snapshot: &mut AttachedSnapshot, after_byte: u64) {
+        snapshot.replay.chunks = snapshot
+            .replay
+            .chunks
+            .drain(..)
+            .filter_map(|chunk| {
+                if chunk.end_byte <= after_byte {
+                    return None;
+                }
+                if chunk.start_byte >= after_byte {
+                    return Some(chunk);
+                }
+                let offset = usize::try_from(after_byte - chunk.start_byte).ok()?;
+                Some(OutputChunk {
+                    start_byte: after_byte,
+                    end_byte: chunk.end_byte,
+                    data: chunk.data.get(offset..)?.to_vec(),
+                })
+            })
+            .collect();
     }
 
     /// Open an exact native Run input wire without replay or event observation.
@@ -1879,7 +1888,6 @@ fn decode_signal_receipt(
 async fn receive_terminal_seed<S>(
     wire: &mut S,
     after_byte: u64,
-    terminal_after_byte: Option<u64>,
     snapshot: &mut AttachedSnapshot,
     limits: TerminalSeedLimits,
 ) -> Result<u64, ClientError>
@@ -1957,7 +1965,7 @@ where
                 }
             }
         }
-        terminal_after_byte.unwrap_or(checkpoint.through_byte)
+        checkpoint.through_byte
     } else {
         after_byte
     };
@@ -1973,41 +1981,7 @@ async fn receive_replay<S>(
 where
     S: futures_util::Stream<Item = Result<String, LinesCodecError>> + Unpin,
 {
-    receive_replay_with_terminal_position(wire, after_byte, None, snapshot, limits).await
-}
-
-async fn receive_replay_from_position<S>(
-    wire: &mut S,
-    after_byte: u64,
-    terminal_after_byte: u64,
-    snapshot: &mut AttachedSnapshot,
-    limits: TerminalSeedLimits,
-) -> Result<(), ClientError>
-where
-    S: futures_util::Stream<Item = Result<String, LinesCodecError>> + Unpin,
-{
-    receive_replay_with_terminal_position(
-        wire,
-        after_byte,
-        Some(terminal_after_byte),
-        snapshot,
-        limits,
-    )
-    .await
-}
-
-async fn receive_replay_with_terminal_position<S>(
-    wire: &mut S,
-    after_byte: u64,
-    terminal_after_byte: Option<u64>,
-    snapshot: &mut AttachedSnapshot,
-    limits: TerminalSeedLimits,
-) -> Result<(), ClientError>
-where
-    S: futures_util::Stream<Item = Result<String, LinesCodecError>> + Unpin,
-{
-    let after_byte =
-        receive_terminal_seed(wire, after_byte, terminal_after_byte, snapshot, limits).await?;
+    let after_byte = receive_terminal_seed(wire, after_byte, snapshot, limits).await?;
     if snapshot
         .replay
         .chunks

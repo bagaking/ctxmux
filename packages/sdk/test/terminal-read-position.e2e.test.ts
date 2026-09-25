@@ -187,6 +187,14 @@ test(
         })),
       );
       await expectTail(exact, oldCut, replayTail);
+      const polled = await reopened.readTerminal(original.id, saved);
+      assert.deepEqual(
+        Buffer.concat(
+          polled.snapshot.replay.chunks.map((chunk) => Buffer.from(chunk.data)),
+        ),
+        replayTail,
+      );
+      assert.equal(polled.position?.through_byte, oldCut + replayTail.length);
       const between = { ...saved, resize_revision: saved.resize_revision + 1 };
       const after = { ...saved, resize_revision: saved.resize_revision + 2 };
       for (const position of [between, after]) {

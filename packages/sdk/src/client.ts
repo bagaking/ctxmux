@@ -968,7 +968,9 @@ export class CtxmuxClient {
     id: RunId,
     position?: TerminalReadPosition,
   ): Promise<TerminalReadResult> {
-    const attachment = await this.attachTerminalRead(id, position);
+    const requestedPosition =
+      position === undefined ? undefined : { ...position };
+    const attachment = await this.attachTerminalRead(id, requestedPosition);
     const snapshot = attachment.snapshot;
     let nextPosition: TerminalReadPosition | undefined;
     if (
@@ -982,6 +984,24 @@ export class CtxmuxClient {
         through_byte: snapshot.replay.latest_output_bytes,
         resize_revision: snapshot.resize_revision,
       };
+    }
+    const appliedPosition =
+      snapshot.terminal.type === "basic_vt"
+        ? snapshot.terminal.checkpoint.read_position
+        : undefined;
+    if (requestedPosition !== undefined && appliedPosition !== undefined) {
+      snapshot.replay.chunks = snapshot.replay.chunks.flatMap((chunk) => {
+        if (chunk.end_byte <= appliedPosition.through_byte) return [];
+        if (chunk.start_byte >= appliedPosition.through_byte) return [chunk];
+        const offset = appliedPosition.through_byte - chunk.start_byte;
+        return [
+          {
+            ...chunk,
+            start_byte: appliedPosition.through_byte,
+            data: chunk.data.slice(offset),
+          },
+        ];
+      });
     }
     attachment.close();
     return nextPosition === undefined
@@ -1052,7 +1072,6 @@ export class CtxmuxClient {
         afterByte,
         frame.snapshot,
         this.#terminalSeedRestoreBytes,
-        terminalRead?.position?.through_byte,
       );
       return new Attachment(
         wire,
@@ -1464,7 +1483,6 @@ async function receiveReplay(
   afterByte: number,
   header: Extract<ServerFrame, { readonly type: "attached" }>["snapshot"],
   restoreByteLimit: number,
-  terminalAfterByte?: number,
 ): Promise<AttachedSnapshot> {
   let replay = { ...header.replay };
   let run = { ...header.run };
@@ -1507,7 +1525,7 @@ async function receiveReplay(
       terminalRestore.set(frame.data, offset);
       offset += frame.data.length;
     }
-    afterByte = terminalAfterByte ?? checkpoint.through_byte;
+    afterByte = checkpoint.through_byte;
   }
   const chunks: AttachedSnapshot["replay"]["chunks"] = [];
   if (afterByte >= header.replay.latest_output_bytes) {
