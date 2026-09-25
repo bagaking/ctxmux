@@ -15,6 +15,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import subprocess
 import tempfile
@@ -27,7 +28,6 @@ import uuid
 
 from metrics import ByteOracle, expected_burst, summarize
 
-PROTOCOL = 25
 FRAME_BYTES = 1024 * 1024  # Public protocol structural frame budget.
 VT_SAVE = b"\x1b[2J\x1b[24;80H\x1b7\xe4\xb8\xade\xcc\x81"
 VT_RESTORE = b"\x1b8\x1b[0mX\r\n"
@@ -156,8 +156,9 @@ class Ledger:
 
 
 class Protocol:
-    def __init__(self, socket, identity=None, trace=None):
+    def __init__(self, socket, generation, identity=None, trace=None):
         self.socket = socket
+        self.generation = generation
         self.identity = identity
         self.trace = trace
 
@@ -168,11 +169,12 @@ class Protocol:
     async def connect(self):
         reader, writer = await asyncio.open_unix_connection(str(self.socket), limit=FRAME_BYTES + 1)
         try:
-            sent = await self.send(writer, {"type": "hello", "hello": {"protocol": PROTOCOL}})
-            await self.record("sent", {"type": "hello", "hello": {"protocol": PROTOCOL}}, submitted_monotonic=sent)
+            frame = {"type": "hello", "hello": {"protocol": self.generation}}
+            sent = await self.send(writer, frame)
+            await self.record("sent", frame, submitted_monotonic=sent)
             hello = await self.read(reader)
             await self.record("received", hello)
-            if hello["type"] != "hello" or hello["runtime"]["protocolGeneration"] != PROTOCOL:
+            if hello["type"] != "hello" or hello["runtime"]["protocolGeneration"] != self.generation:
                 raise RuntimeError("invalid Hello: " + repr(hello))
             if self.identity is not None and hello["runtime"]["daemonInstanceId"] != self.identity["daemonInstanceId"]:
                 raise RuntimeError("daemon incarnation changed")
@@ -438,7 +440,7 @@ class Runtime:
         # Lossless compression retains every frame. Compression cost belongs
         # to the generator and remains in the resource measurements.
         self.frames = await FrameSink().open(self.directory / f"frames-{self.epoch}.private.jsonl.gz")
-        self.protocol = Protocol(self.socket, trace=self.frames)
+        self.protocol = Protocol(self.socket, self.args.protocol, trace=self.frames)
         async def ready():
             while True:
                 if self.process.returncode is not None:
@@ -902,7 +904,8 @@ async def scene(runtime):
     # Recoverable input response lost by the caller, then rejoin with same key.
     status = (await runtime.protocol.request({"type": "status", "id": run["id"]}))["run"]
     operation = {"daemon_instance": runtime.identity["daemonInstanceId"], "operation_key": str(uuid.uuid4()),
-                 "id": run["id"], "expected_byte": status["applied_input_bytes"], "data": list(b"P 3\n")}
+                 "id": run["id"], "expected_byte": status["applied_input_bytes"],
+                 "cursor_policy": "exact", "data": list(b"P 3\n")}
     a.oracle.expect(b"P interactive 3\n")
     reader, writer, _ = await runtime.protocol.connect()
     await runtime.protocol.send(writer, {"type": "request", "request": {"type": "recoverable_input", "operation": operation}})
@@ -911,8 +914,12 @@ async def scene(runtime):
     recovered = await runtime.ledger.measure("recoverable_input", runtime.protocol.request({"type": "recoverable_input", "operation": operation}))
     await a.wait_bytes()
     repeated = await runtime.protocol.request({"type": "recoverable_input", "operation": operation})
-    if recovered["range"] != repeated["range"] or recovered["range"]["end_byte"] - recovered["range"]["start_byte"] != 4:
-        raise AssertionError("recovered input range changed")
+    start = operation["expected_byte"]
+    expected = {"start_byte": start, "end_byte": start + len(operation["data"])}
+    for response in (recovered, repeated):
+        if (response["type"] != "input_applied" or response["run"]["id"] != run["id"]
+                or response["range"] != expected or response["run"]["applied_input_bytes"] != expected["end_byte"]):
+            raise AssertionError("recoverable input did not settle once at the requested cursor")
     # A real blocked writer must be observed before testing its neighbor.
     blocked, held = await runtime.start("blocked", True)
     held.oracle.expect(b"H blocked\n")
@@ -1124,6 +1131,11 @@ async def persistent_recovery(runtime, views):
 
 
 async def campaign(args):
+    banner = subprocess.check_output([args.cli, "--version"], text=True).strip()
+    match = re.fullmatch(r"ctxmux \S+ \(protocol ([1-9][0-9]*)\)", banner)
+    if not match:
+        raise ValueError(f"cannot read CLI protocol generation from {banner!r}")
+    args.protocol = int(match[1])
     args.output.mkdir(parents=True, exist_ok=False)
     nofile_before = resource.getrlimit(resource.RLIMIT_NOFILE)
     nofile_raise_error = None

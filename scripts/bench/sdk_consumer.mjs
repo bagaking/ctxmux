@@ -140,11 +140,19 @@ try {
     operationKey: "bench-sdk-input",
     runId: b.id,
     expectedByte: 0,
+    cursorPolicy: "exact",
     data: "P 9\n",
   };
   const one = await slow.recoverableInput(input);
   const two = await client.recoverableInput(input);
-  assert.deepEqual(one.range, two.range);
+  const end = input.expectedByte + Buffer.byteLength(input.data);
+  assert.deepEqual(one.receipt, {
+    start_byte: input.expectedByte,
+    end_byte: end,
+  });
+  assert.deepEqual(two.receipt, one.receipt);
+  assert.equal(two.run.id, b.id);
+  assert.equal(two.run.applied_input_bytes, end);
   const previousB = expectedB.length;
   expectedB = Buffer.concat([expectedB, Buffer.from("P sdkB 9\n")]);
   await readThrough(goodB, expectedB, previousB);
