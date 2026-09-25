@@ -115,6 +115,12 @@ ceiling or independent 4 MiB per-Run history ceiling. Host FD/PTY availability,
 metadata funding and other owner budgets still constrain admission. Actual
 storage pressure can prevent new writes even below an explicit history quota.
 
+The advanced `control_state_bytes` setting funds two independent pools.
+Input and terminal replies share one pool. Stop, Resize and Signal share
+the other. Each defaults to 128 MiB on demand, so combined admission can
+reach 256 MiB. A full Input pool cannot consume Stop capacity. A full
+lifecycle pool can still refuse a new Stop before it takes effect.
+
 Resource settings apply **when a daemon starts**. `--resource-limits` overrides
 `CTXMUX_RESOURCE_LIMITS`; omitted fields use defaults. Connecting to an existing
 daemon does not reconfigure it, and a planned exec carries its established

@@ -20,8 +20,14 @@ The [source audit](../../reviews/runtime-defense-and-configuration-audit.md)
 records every field family and the unfinished architectural repairs. No
 historical evidence is rewritten by the implementation continuation.
 `handoff_input_bytes` and `handoff_diagnostic_bytes` have been deleted: retained
-Input payloads and complete Input/Stop diagnostics already follow the aggregate
-`control_state_bytes` owner. The encoded `handoff_bytes` budget remains separate
+Input payloads and complete diagnostics follow their original control pools.
+`control_state_bytes` applies independently to Input (including terminal
+replies) and lifecycle commands (Stop, Resize and Signal). Splitting the
+former shared allowance would reduce the largest admissible Input workload.
+Keeping the full limit in each pool isolates Stop from Input pressure and
+allows twice the former combined admission charge when both are busy.
+There is no upfront allocation. Already incurred diagnostic costs can exceed
+admission limits and constrain further work in their own pool. The encoded `handoff_bytes` budget remains separate
 for staging and incoming decoding, with refusal before ownership extraction.
 Missing snapshot fields and obsolete startup names receive no compatibility
 fallback; ordinary startup omissions still resolve the documented defaults.
@@ -91,7 +97,7 @@ null remain distinct without reparsing the original JSON.
 | `durable_run_output_bytes`          | follows disk aggregate             | Optional independent per-Run disk quota; omitted quota follows `durable_replay_bytes`, with a monotone lifetime head              |
 | `database_bytes`                    | null                               | Optional operator page quota; otherwise the actual SQLite engine ceiling                                                          |
 | `wal_checkpoint_bytes`              | 8 MiB                              | Maximum staged transaction page charge and committed baseline checkpoint trigger                                                  |
-| `control_state_bytes`               | 128 MiB                            | Shared Input payload/result and Stop receipt leases; refusal before effects, duplicate lookup before new admission                |
+| `control_state_bytes`               | 128 MiB per pool                   | Independent Input and lifecycle pools. Duplicates precede admission. Pressure refuses new effects within that pool.               |
 | `handoff_bytes`                     | 256 MiB                            | Serialized manifest admission before relinquishing native ownership                                                               |
 | `creation_workers`                  | 8                                  | Concurrent launch/physical-overlap owners; awaited admission, host FD reserve follows this policy                                 |
 | `foreground_observation_workers`    | max(1, available logical CPUs / 4) | Read-only OS observation jobs; separate from Input/Stop capacity. This is a width heuristic, not CPU reservation.                 |
