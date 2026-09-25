@@ -1026,8 +1026,9 @@ impl Client {
     ) -> Result<ControlAccepted<InputReceipt>, ClientError> {
         let expected_bytes = data.len();
         decode_short_control(
-            id,
             self.control_request(Request::Input { id, data }).await?,
+            id,
+            Some(expected_bytes),
             |receipt| decode_input_receipt(receipt, expected_bytes),
         )
     }
@@ -1048,7 +1049,8 @@ impl Client {
         let expected_byte = operation.expected_byte;
         let expected_run = operation.id;
         let cursor_policy = operation.cursor_policy;
-        let expected_length = u64::try_from(operation.data.len()).map_err(|_| {
+        let expected_bytes = operation.data.len();
+        let expected_length = u64::try_from(expected_bytes).map_err(|_| {
             control_not_applied(ClientError::ProtocolContractViolation(
                 "recoverable Input payload length does not fit u64",
             ))
@@ -1079,7 +1081,7 @@ impl Client {
                 ),
             )),
             Response::ControlRejected { failure } => {
-                validate_input_failure_prefix(&failure)
+                validate_input_failure_prefix(&failure, Some(expected_bytes))
                     .map_err(ClientError::ProtocolContractViolation)
                     .map_err(control_request_unknown)?;
                 Err(ClientError::ControlRejected { failure })
@@ -1102,8 +1104,9 @@ impl Client {
         size: TerminalSize,
     ) -> Result<ControlAccepted<ResizeReceipt>, ClientError> {
         decode_short_control(
-            id,
             self.control_request(Request::Resize { id, size }).await?,
+            id,
+            None,
             decode_resize_receipt,
         )
     }
@@ -1119,12 +1122,13 @@ impl Client {
         id: RunId,
     ) -> Result<ControlAccepted<SignalReceipt>, ClientError> {
         decode_short_control(
-            id,
             self.control_request(Request::Signal {
                 id,
                 signal: RunSignal::Interrupt,
             })
             .await?,
+            id,
+            None,
             |receipt| decode_signal_receipt(receipt, RunSignal::Interrupt),
         )
     }
@@ -1172,7 +1176,7 @@ impl Client {
                 )));
             }
         };
-        decode_short_control(id, response, decode_stop_receipt)
+        decode_short_control(response, id, None, decode_stop_receipt)
     }
 
     /// Apply or recover one caller-retained complete-session Stop operation.
@@ -1189,9 +1193,11 @@ impl Client {
         &self,
         operation: RecoverableStop,
     ) -> Result<ControlAccepted<StopReceipt>, ClientError> {
+        let expected_run = operation.id;
         decode_short_control(
-            operation.id,
             self.control_request(Request::Stop { operation }).await?,
+            expected_run,
+            None,
             decode_stop_receipt,
         )
     }
@@ -1362,13 +1368,13 @@ impl Client {
         let first = receive(&mut wire).await.map_err(control_request_unknown)?;
         match first {
             ServerFrame::Response { response } => {
-                let error = match decode_short_control(expected_run, response, decode_stop_receipt)
-                {
-                    Err(error) => error,
-                    Ok(_) => control_request_unknown(ClientError::UnexpectedFrame(
-                        "attach recoverable Stop accepted without an attachment snapshot",
-                    )),
-                };
+                let error =
+                    match decode_short_control(response, expected_run, None, decode_stop_receipt) {
+                        Err(error) => error,
+                        Ok(_) => control_request_unknown(ClientError::UnexpectedFrame(
+                            "attach recoverable Stop accepted without an attachment snapshot",
+                        )),
+                    };
                 Err(error)
             }
             ServerFrame::Attached { snapshot: header } => {
@@ -1411,7 +1417,7 @@ impl Client {
                         )));
                     }
                 };
-                let stop = decode_recoverable_stop_attachment_response(expected_run, response)?;
+                let stop = decode_recoverable_stop_attachment_response(response, expected_run)?;
                 if snapshot.run.id != expected_run {
                     return Err(control_request_unknown(
                         ClientError::ProtocolContractViolation(
@@ -1580,21 +1586,22 @@ fn require_capability(
 }
 
 fn decode_short_control<R>(
-    expected_run: RunId,
     response: Response,
+    expected_run: RunId,
+    expected_input_bytes: Option<usize>,
     decode_receipt: impl FnOnce(&ControlReceipt) -> Result<R, ClientError>,
 ) -> Result<ControlAccepted<R>, ClientError> {
     match response {
-        Response::ControlAccepted { run, .. } if run.id != expected_run => {
-            Err(control_request_unknown(
-                ClientError::ProtocolContractViolation("control response named a different Run"),
-            ))
+        Response::ControlAccepted { run, receipt } if run.id == expected_run => {
+            decode_receipt(&receipt)
+                .map(|receipt| ControlAccepted { run, receipt })
+                .map_err(control_request_unknown)
         }
-        Response::ControlAccepted { run, receipt } => decode_receipt(&receipt)
-            .map(|receipt| ControlAccepted { run, receipt })
-            .map_err(control_request_unknown),
+        Response::ControlAccepted { .. } => Err(control_request_unknown(
+            ClientError::ProtocolContractViolation("control response named a different Run"),
+        )),
         Response::ControlRejected { failure } => {
-            validate_control_failure(&failure)
+            validate_control_failure(&failure, expected_input_bytes)
                 .map_err(ClientError::ProtocolContractViolation)
                 .map_err(control_request_unknown)?;
             Err(ClientError::ControlRejected { failure })
@@ -1606,12 +1613,12 @@ fn decode_short_control<R>(
 }
 
 fn decode_recoverable_stop_attachment_response(
-    expected_run: RunId,
     response: Response,
+    expected_run: RunId,
 ) -> Result<ControlAccepted<StopReceipt>, ClientError> {
     match response {
         accepted @ Response::ControlAccepted { .. } => {
-            decode_short_control(expected_run, accepted, decode_stop_receipt)
+            decode_short_control(accepted, expected_run, None, decode_stop_receipt)
         }
         Response::ControlRejected { .. } => Err(control_request_unknown(
             ClientError::ProtocolContractViolation(
@@ -1640,8 +1647,11 @@ fn control_not_applied(source: ClientError) -> ClientError {
     }
 }
 
-fn validate_control_failure(failure: &ControlFailure) -> Result<(), &'static str> {
-    validate_input_failure_prefix(failure)?;
+fn validate_control_failure(
+    failure: &ControlFailure,
+    expected_input_bytes: Option<usize>,
+) -> Result<(), &'static str> {
+    validate_input_failure_prefix(failure, expected_input_bytes)?;
     if failure.error.code == ctxmux_protocol::ErrorCode::ControlBackpressure
         && failure.disposition != CommandDisposition::NotApplied
     {
@@ -1652,7 +1662,16 @@ fn validate_control_failure(failure: &ControlFailure) -> Result<(), &'static str
 
 // A recoverable Input ledger lookup may report unknown under backpressure.
 // Both that lookup and ordinary live control retain this prefix invariant.
-fn validate_input_failure_prefix(failure: &ControlFailure) -> Result<(), &'static str> {
+fn validate_input_failure_prefix(
+    failure: &ControlFailure,
+    expected_input_bytes: Option<usize>,
+) -> Result<(), &'static str> {
+    if failure
+        .confirmed_input_bytes
+        .is_some_and(|confirmed| expected_input_bytes.is_none_or(|expected| confirmed > expected))
+    {
+        return Err("confirmed input prefix does not fit its original request");
+    }
     if failure.disposition == CommandDisposition::NotApplied
         && failure.confirmed_input_bytes.is_some_and(|bytes| bytes > 0)
     {
@@ -2263,7 +2282,6 @@ mod runtime_tests {
     #[test]
     fn recoverable_stop_attachment_rejects_a_late_control_rejection_as_unknown() {
         let error = super::decode_recoverable_stop_attachment_response(
-            ctxmux_protocol::RunId::new(),
             Response::ControlRejected {
                 failure: ControlFailure {
                     confirmed_input_bytes: None,
@@ -2271,6 +2289,7 @@ mod runtime_tests {
                     disposition: CommandDisposition::NotApplied,
                 },
             },
+            ctxmux_protocol::RunId::new(),
         )
         .expect_err("Attached followed by ControlRejected must violate the composite contract");
         assert!(matches!(

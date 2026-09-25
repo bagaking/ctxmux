@@ -591,18 +591,11 @@ impl AttachmentShared {
                     PendingResolution::Accepted(pending.kind.validate(&receipt)?)
                 }
                 ControlOutcome::Rejected { failure } => {
-                    validate_control_failure(&failure)?;
-                    if let Some(confirmed) = failure.confirmed_input_bytes {
-                        match pending.kind {
-                            PendingKind::Input { expected_bytes }
-                                if confirmed <= expected_bytes => {}
-                            _ => {
-                                return Err(
-                                    "confirmed input prefix exceeds its original input request",
-                                );
-                            }
-                        }
-                    }
+                    let expected_input_bytes = match pending.kind {
+                        PendingKind::Input { expected_bytes } => Some(expected_bytes),
+                        PendingKind::Resize | PendingKind::Signal(_) | PendingKind::Stop => None,
+                    };
+                    validate_control_failure(&failure, expected_input_bytes)?;
                     PendingResolution::Rejected(failure)
                 }
             };

@@ -10,7 +10,7 @@ import {
 import {
   asError,
   bytes,
-  commandError,
+  shortCommandError,
   CtxmuxCommandError,
   CtxmuxProtocolError,
   decodeInputReceipt,
@@ -763,8 +763,11 @@ export class CtxmuxClient {
       id,
       data: payload,
     });
-    return decodeShortControl(id, response, (receipt) =>
-      decodeInputReceipt(receipt, payload.length),
+    return decodeShortControl(
+      id,
+      response,
+      (receipt) => decodeInputReceipt(receipt, payload.length),
+      payload.length,
     );
   }
 
@@ -832,7 +835,7 @@ export class CtxmuxClient {
       },
     });
     if (response.type === "control_rejected") {
-      throw commandError(response.failure);
+      throw shortCommandError(response.failure, payload.length);
     }
     if (response.type !== "input_applied") {
       throw new CtxmuxCommandError(

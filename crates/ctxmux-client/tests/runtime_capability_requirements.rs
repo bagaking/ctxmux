@@ -359,6 +359,42 @@ async fn matching_response_kinds_cannot_substitute_another_run() {
     }
 }
 
+#[tokio::test]
+async fn a_rejected_command_can_only_confirm_its_own_input_prefix() {
+    use ctxmux_protocol::{ControlFailure, ErrorCode, ProtocolError};
+
+    let id = RunId::new();
+    for (payload, confirmed) in [(Some(vec![1, 2]), 1), (Some(vec![1]), 2), (None, 0)] {
+        let failure = ControlFailure {
+            error: ProtocolError::new(ErrorCode::Io, "partial input"),
+            disposition: CommandDisposition::Unknown,
+            confirmed_input_bytes: Some(confirmed),
+        };
+        let (_directory, socket, peer) = mock_reply(
+            runtime_identity(),
+            Some(Response::ControlRejected { failure }),
+        );
+        let client = Client::new(socket);
+        let error = match payload {
+            Some(data) => client.input(id, data).await.unwrap_err(),
+            None => client.interrupt(id).await.unwrap_err(),
+        };
+        assert!(matches!(
+            peer.await.unwrap(),
+            Some(ClientFrame::Request { .. })
+        ));
+        if confirmed == 1 {
+            assert!(matches!(error, ClientError::ControlRejected { failure }
+                if failure.confirmed_input_bytes == Some(1)));
+        } else {
+            assert!(
+                matches!(error, ClientError::ControlRequestUnknown { source }
+                if matches!(*source, ClientError::ProtocolContractViolation(_)))
+            );
+        }
+    }
+}
+
 fn required_client(socket: &PathBuf, capability: &str, version: u64) -> Client {
     let requirements: RuntimeCapabilityRequirements =
         BTreeMap::from([(capability.to_owned(), version)]);

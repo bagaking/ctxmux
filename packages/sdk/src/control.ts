@@ -99,9 +99,10 @@ export function decodeShortControl<R extends ControlReceipt>(
   expectedRun: RunId,
   response: Response,
   decode: (receipt: ControlReceipt) => R,
+  inputBytes: number | null = null,
 ): ControlAccepted<R> {
   if (response.type === "control_rejected") {
-    throw commandError(response.failure);
+    throw shortCommandError(response.failure, inputBytes);
   }
   if (response.type !== "control_accepted") {
     throw new CtxmuxCommandError(
@@ -184,10 +185,34 @@ function invalidReceipt(expected: string): CtxmuxInvalidFrameError {
   return new CtxmuxInvalidFrameError("$frame.response.receipt", expected);
 }
 
-export function commandError(
+export function shortCommandError(
   failure: ControlFailure,
+  inputBytes: number | null,
+): CtxmuxCommandError {
+  try {
+    return decodeRejection(failure, inputBytes);
+  } catch (error) {
+    return new CtxmuxCommandError(
+      "internal",
+      asError(error).message,
+      "unknown",
+    );
+  }
+}
+
+export function decodeRejection(
+  failure: ControlFailure,
+  inputBytes: number | null,
   commandId?: AttachmentCommandId,
 ): CtxmuxCommandError {
+  const confirmed = failure.confirmed_input_bytes;
+  if (confirmed !== null && (inputBytes === null || confirmed > inputBytes)) {
+    const field = commandId === undefined ? "response" : "outcome";
+    throw new CtxmuxInvalidFrameError(
+      `$frame.${field}.failure.confirmed_input_bytes`,
+      "a confirmed prefix of the original Input",
+    );
+  }
   return new CtxmuxCommandError(
     failure.error.code,
     failure.error.message,

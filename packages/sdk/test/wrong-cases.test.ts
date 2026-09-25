@@ -1936,6 +1936,108 @@ test("T-013 correlates out-of-order attachment controls with typed receipts", as
   attachment.close();
 });
 
+test("a short rejection can only confirm its own input prefix", async (context) => {
+  const daemon = await mockDaemon(context, async (socket) => {
+    const peer = new MockPeer(socket);
+    await peer.handshake();
+    const { request } = (await peer.receive()) as { request: { type: string } };
+    peer.send({
+      type: "response",
+      response: {
+        type: "control_rejected",
+        failure: {
+          error: { code: "io", message: "unknown effect" },
+          disposition: "unknown",
+          confirmed_input_bytes:
+            request.type === "attach_recoverable_stop" ? 0 : 2,
+        },
+      },
+    });
+  });
+  const client = new CtxmuxClient({ socketPath: daemon.socketPath });
+  for (const send of [
+    () => client.input(RUN_ID, "x"),
+    () =>
+      client.recoverableInput({
+        daemonInstance: DAEMON_INSTANCE,
+        operationKey: inputOperationKey("prefix"),
+        runId: RUN_ID,
+        expectedByte: 0,
+        cursorPolicy: "exact",
+        data: "x",
+      }),
+    () => client.attachRecoverableStop(stopOperation()),
+  ]) {
+    await assert.rejects(send(), {
+      name: "CtxmuxCommandError",
+      code: "internal",
+      disposition: "unknown",
+      confirmedInputBytes: null,
+    });
+  }
+});
+
+for (const mode of [
+  "input channel",
+  "attachment input",
+  "attachment resize",
+] as const) {
+  test(`invalid rejection prefix invalidates outstanding commands on ${mode}`, async (context) => {
+    const daemon = await mockDaemon(context, async (socket) => {
+      const peer = new MockPeer(socket);
+      await peer.handshake();
+      await peer.receive();
+      peer.send(
+        mode === "input channel"
+          ? { type: "input_opened", run: runInfo() }
+          : { type: "attached", snapshot: attachedHeader() },
+      );
+      await peer.receive();
+      await peer.receive();
+      await peer.receive();
+      const reject = (command_id: number, confirmed_input_bytes: number) =>
+        peer.send({
+          type: "command_result",
+          command_id,
+          outcome: {
+            type: "rejected",
+            failure: {
+              error: { code: "io", message: "partial write" },
+              disposition: "unknown",
+              confirmed_input_bytes,
+            },
+          },
+        });
+      reject(2, 2);
+      reject(1, mode === "attachment resize" ? 0 : 2);
+      socket.end();
+    });
+    const client = new CtxmuxClient({ socketPath: daemon.socketPath });
+    const channel =
+      mode === "input channel"
+        ? await client.openInput(RUN_ID)
+        : await client.attach(RUN_ID);
+    const first =
+      "resize" in channel && mode === "attachment resize"
+        ? channel.resize({ cols: 90, rows: 25 })
+        : channel.input("x");
+    const results = await Promise.allSettled([
+      first,
+      channel.input("界"),
+      channel.input("z"),
+    ]);
+    for (const [index, result] of results.entries()) {
+      assert.equal(result.status, "rejected");
+      const error: unknown = result.reason;
+      assert.ok(error instanceof CtxmuxCommandError);
+      assert.equal(error.commandId, index + 1);
+      assert.equal(error.disposition, "unknown");
+      assert.equal(error.confirmedInputBytes, index === 1 ? 2 : null);
+      assert.equal(error.code, index === 1 ? "io" : "internal");
+    }
+  });
+}
+
 test("T-013 makes every pending command unknown on a correlated receipt violation", async (context) => {
   const daemon = await mockDaemon(context, async (socket) => {
     const peer = new MockPeer(socket);

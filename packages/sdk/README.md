@@ -598,6 +598,11 @@ loss may be coalesced into an explicit `gap`. A cursor-free
 and other non-output events are never disguised as replayable byte loss, and
 terminal lifecycle gets an independent reserved slot.
 
+A rejected command can confirm at most the number of bytes in that Input.
+Other commands cannot confirm input bytes, even zero. An impossible prefix
+invalidates the result. The SDK closes that connection and marks unresolved
+commands `unknown`, preserving earlier valid results. It never replays input.
+
 ## Protocol source of truth
 
 Types under `src/generated` are generated from `ctxmux-protocol` with `ts-rs`.

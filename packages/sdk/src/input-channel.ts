@@ -89,7 +89,7 @@ export class InputChannel {
       while (!this.#ended) {
         const frame = validateServerFrame(await this.#wire.receive());
         if (frame.type === "command_result") {
-          if (!this.#commands.settle(frame.command_id, frame.outcome)) return;
+          this.#commands.settle(frame.command_id, frame.outcome);
         } else if (frame.type === "error") {
           this.#end(protocolError(frame.error), frame.error.code);
           return;

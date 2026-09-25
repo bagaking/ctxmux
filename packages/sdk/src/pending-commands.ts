@@ -1,6 +1,6 @@
 import {
   asError,
-  commandError,
+  decodeRejection,
   CtxmuxCommandError,
   decodeReceipt,
   type AttachmentControlAccepted,
@@ -9,7 +9,7 @@ import type { AttachmentCommandId } from "./generated/AttachmentCommandId.js";
 import type { ClientFrame } from "./generated/ClientFrame.js";
 import type { ControlReceipt } from "./generated/ControlReceipt.js";
 import type { ErrorCode } from "./generated/ErrorCode.js";
-import type { ServerFrame } from "./generated/ServerFrame.js";
+import type { ControlOutcome } from "./generated/ControlOutcome.js";
 import { MAX_FRAME_BYTES } from "./generated/constants.js";
 import { encodeJsonLine } from "./wire.js";
 import { CtxmuxInvalidFrameError } from "./validation.js";
@@ -136,40 +136,27 @@ export class PendingCommands {
     }
   }
 
-  public settle(
-    commandId: AttachmentCommandId,
-    outcome: Extract<
-      ServerFrame,
-      { readonly type: "command_result" }
-    >["outcome"],
-  ): boolean {
+  public settle(commandId: AttachmentCommandId, outcome: ControlOutcome): void {
     const pending = this.#pending.get(commandId);
     if (pending === undefined) {
-      this.#protocolViolation(
-        "command result ID is unknown or already completed",
-        "$frame.command_result.command_id",
+      throw new CtxmuxInvalidFrameError(
+        "$frame.command_id",
+        "an unresolved command ID",
       );
-      return false;
     }
-    if (outcome.type === "rejected") {
-      this.#removePending(commandId, pending);
-      pending.reject(commandError(outcome.failure, commandId));
-      return true;
-    }
-    let receipt: ControlReceipt;
-    try {
-      receipt = decodeReceipt(
-        pending.kind,
-        outcome.receipt,
-        pending.inputBytes,
-      );
-    } catch (error) {
-      this.#protocolViolation(asError(error).message, "$frame.command_result");
-      return false;
-    }
+    // Validate before releasing the slot. A malformed result must leave this
+    // command with its peers for the receive loop to close as unknown.
+    const result =
+      outcome.type === "accepted"
+        ? decodeReceipt(pending.kind, outcome.receipt, pending.inputBytes)
+        : decodeRejection(
+            outcome.failure,
+            pending.kind === "input" ? pending.inputBytes : null,
+            commandId,
+          );
     this.#removePending(commandId, pending);
-    pending.resolve(receipt);
-    return true;
+    if (result instanceof CtxmuxCommandError) pending.reject(result);
+    else pending.resolve(result);
   }
 
   #removePending(
@@ -274,9 +261,6 @@ export class PendingCommands {
   }
   #notApplied(message: string, code: ErrorCode = "io"): CtxmuxCommandError {
     return new CtxmuxCommandError(code, message, "not_applied");
-  }
-  #protocolViolation(message: string, path: string): void {
-    this.#fail(new CtxmuxInvalidFrameError(path, message), "internal");
   }
 }
 

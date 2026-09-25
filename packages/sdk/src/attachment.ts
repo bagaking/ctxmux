@@ -387,9 +387,7 @@ export class Attachment {
             }
             break;
           case "command_result":
-            if (!this.#commands.settle(frame.command_id, frame.outcome)) {
-              return;
-            }
+            this.#commands.settle(frame.command_id, frame.outcome);
             break;
           case "detached":
             if (this.#state !== "detaching" || this.#commands.size !== 0) {
