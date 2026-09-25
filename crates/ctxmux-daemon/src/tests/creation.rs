@@ -1501,6 +1501,84 @@ fn finish_terminal_before_binding(run: Arc<Run>, state: &RunState, tail: &[u8]) 
     drop(reopened);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn list_includes_a_cold_orphan_after_startup_normalization() {
+    let temp = tempfile::tempdir().unwrap();
+    let state_dir = temp.path().join("state");
+    let id = RunId::new();
+    {
+        // Leave only a committed running row. Cold startup must convert it to
+        // interrupted before deciding whether the resident directory suffices.
+        let (persistence, _) = Persistence::open(&state_dir).unwrap();
+        let spec = short_lived_spec();
+        let start = crate::MaterializedCreation {
+            request: CreationRequest::Start { spec: spec.clone() },
+            spec,
+            lineage: None,
+        };
+        let key = CreateOperationKey::new("cold-orphan").unwrap();
+        let committed = persistence
+            .insert_start(&key, &start.persistence_start_info(id))
+            .unwrap();
+        assert!(committed.post_commit_error.is_none());
+    }
+    let (persistence, recovered) =
+        Persistence::open_with_run_owners(state_dir, ResourceLimits::DEFAULT, None, HashSet::new())
+            .unwrap();
+    assert!(recovered.is_empty(), "cold history has no resident owner");
+    let server = InProcessServer::start(Arc::new(RunManager::persistent(persistence, recovered)));
+    let page = server.client.list_page(None, Some(1)).await.unwrap();
+    assert_eq!(page.runs.len(), 1);
+    assert_eq!(page.runs[0].id, id);
+    assert_eq!(
+        page.runs[0].state,
+        RunState::Interrupted {
+            reason: InterruptionReason::DaemonRestart,
+        }
+    );
+    assert_eq!(page.next_cursor, None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn list_pages_keep_a_parked_terminal_run_and_a_live_run() {
+    let temp = tempfile::tempdir().unwrap();
+    let (persistence, recovered) = Persistence::open(temp.path().join("state")).unwrap();
+    let server = InProcessServer::start(Arc::new(RunManager::persistent(persistence, recovered)));
+    let live = server.client.start(long_running_spec()).await.unwrap();
+    let finished = server.client.start(short_lived_spec()).await.unwrap();
+    wait_for_exit(&server.client, finished.id).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while server.manager.registry.info(finished.id).is_some() {
+            server.manager.registry.park_terminal_runs();
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the terminal Run leaves the resident directory");
+
+    let first = server.client.list_page(None, Some(1)).await.unwrap();
+    assert_eq!(first.runs.len(), 1);
+    assert_eq!(first.next_cursor, Some(first.runs[0].id));
+    let last = server
+        .client
+        .list_page(first.next_cursor, Some(1))
+        .await
+        .unwrap();
+    assert_eq!(last.runs.len(), 1);
+    assert_eq!(last.next_cursor, None);
+    let mut expected = [(live.id, RunState::Running), (finished.id, clean_exit())];
+    expected.sort_unstable_by_key(|(id, _)| *id);
+    for (run, (id, state)) in first.runs.iter().chain(&last.runs).zip(expected) {
+        assert_eq!(run.id, id);
+        assert_eq!(run.state, state);
+    }
+    server
+        .client
+        .stop(fresh_stop(&server.client, live.id).await)
+        .await
+        .unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[allow(
     clippy::too_many_lines,
@@ -1918,6 +1996,21 @@ async fn assert_finalize_reads_responsive(
             .state
             .is_running()
     );
+    assert_eq!(listed.len(), 3);
+    let mut cursor = None;
+    for (index, expected) in listed.iter().enumerate() {
+        let page = tokio::time::timeout(
+            Duration::from_secs(1),
+            server.client.list_page(cursor, Some(1)),
+        )
+        .await
+        .expect("resident pagination remains responsive during finalize")
+        .unwrap();
+        assert_eq!(page.runs.len(), 1);
+        assert_eq!(page.runs[0].id, expected.id);
+        cursor = page.next_cursor;
+        assert_eq!(cursor, (index + 1 < listed.len()).then_some(expected.id));
+    }
     let (attachment, snapshot) = tokio::time::timeout(
         Duration::from_secs(1),
         server.client.attach(run_id, initial_head),
