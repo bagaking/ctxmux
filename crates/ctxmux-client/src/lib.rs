@@ -21,13 +21,13 @@ use ctxmux_protocol::{
     AppliedInputRange, AttachedSnapshot, AttachmentCommandId, ClientFrame, ClientHello,
     CommandDisposition, ControlFailure, ControlReceipt, CreateOperationKey, DaemonInstanceId,
     ForkFidelity, ForkPlan, FrameError, InputReceiptKey, InputReceiptObservation, MAX_FRAME_BYTES,
-    NATIVE_TERMINAL_REPLY_VERSION, OutputChunk, OutputReplay, PROTOCOL_VERSION, ProtocolError,
-    RUNTIME_CAPABILITY_NATIVE_RECOVERABLE_STOP, RUNTIME_CAPABILITY_NATIVE_TERMINAL_READ_POSITION,
-    RUNTIME_CAPABILITY_NATIVE_TERMINAL_REPLIES, RecoverableInput, RecoverableStop, Request,
-    Response, RunEvent, RunId, RunInfo, RunSignal, RunSpec, RunSummary,
-    RuntimeCapabilityVersionError, RuntimeIdentity, ServerFrame, StopDisposition, StopOperationKey,
-    TerminalReadPosition, TerminalSize, TmuxPaneInfo, decode_frame, encode_frame,
-    validate_runtime_capability_version,
+    NATIVE_TERMINAL_REPLY_VERSION, OutputChunk, OutputPage, OutputReplay, PROTOCOL_VERSION,
+    ProtocolError, RUNTIME_CAPABILITY_NATIVE_RECOVERABLE_STOP,
+    RUNTIME_CAPABILITY_NATIVE_TERMINAL_READ_POSITION, RUNTIME_CAPABILITY_NATIVE_TERMINAL_REPLIES,
+    RecoverableInput, RecoverableStop, Request, Response, RunEvent, RunId, RunInfo, RunSignal,
+    RunSpec, RunSummary, RuntimeCapabilityVersionError, RuntimeIdentity, ServerFrame,
+    StopDisposition, StopOperationKey, TerminalReadPosition, TerminalSize, TmuxPaneInfo,
+    decode_frame, encode_frame, validate_runtime_capability_version,
 };
 use futures_util::{SinkExt, StreamExt};
 use thiserror::Error;
@@ -1260,6 +1260,58 @@ impl Client {
             .await
     }
 
+    /// Read one exact original byte page without subscribing. Continue a
+    /// non-truncated partial result at the chunk end with the same upper bound.
+    /// # Errors
+    /// Returns capability, transport, protocol or mismatched page errors.
+    pub async fn read_output_range(
+        &self,
+        id: RunId,
+        after_byte: u64,
+        through_byte: u64,
+    ) -> Result<OutputPage, ClientError> {
+        match self
+            .request(Request::ReadOutputRange {
+                id,
+                after_byte,
+                through_byte,
+            })
+            .await?
+        {
+            Response::OutputPage { page }
+                if page.valid_for(id, after_byte, Some(through_byte), None) =>
+            {
+                Ok(page)
+            }
+            _ => Err(ClientError::UnexpectedFrame(
+                "expected exact output interval",
+            )),
+        }
+    }
+
+    /// Advance a retained screen without subscribing or downloading its seed.
+    /// # Errors
+    /// Returns capability, transport, protocol, expired position or mismatched page errors.
+    pub async fn read_terminal_delta(
+        &self,
+        id: RunId,
+        position: TerminalReadPosition,
+    ) -> Result<OutputPage, ClientError> {
+        match self
+            .request(Request::ReadTerminalDelta { id, position })
+            .await?
+        {
+            Response::OutputPage { page }
+                if page.valid_for(id, position.through_byte, None, Some(position)) =>
+            {
+                Ok(page)
+            }
+            _ => Err(ClientError::UnexpectedFrame(
+                "expected exact terminal delta",
+            )),
+        }
+    }
+
     /// Attach a terminal reader at the current owner head or an exact saved
     /// read position.
     ///
@@ -1582,6 +1634,12 @@ impl Client {
 
     async fn request(&self, request: Request) -> Result<Response, ClientError> {
         let (mut wire, runtime) = self.connect_for_dispatch().await?;
+        if matches!(
+            request,
+            Request::ReadTerminalDelta { .. } | Request::ReadOutputRange { .. }
+        ) {
+            require_capability(&runtime, ctxmux_protocol::RUNTIME_CAPABILITY_OUTPUT_PAGE, 1)?;
+        }
         // Only Start and materialized forks choose a new terminal owner.
         if let Request::Start { spec, .. }
         | Request::Fork {
