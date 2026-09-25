@@ -1265,6 +1265,10 @@ impl Client {
     ///
     /// This remains a live attachment. Use [`Self::read_terminal`] when the
     /// consumer wants one bounded poll and no retained live event stream.
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] if the capability is missing, the original
+    /// position cannot be restored, or the attachment fails validation or I/O.
     pub async fn attach_terminal_read(
         &self,
         id: RunId,
@@ -1283,6 +1287,10 @@ impl Client {
     /// The returned replay is ordered raw output after the requested position.
     /// A `None` `next_position` explicitly means the replay was truncated, so
     /// the caller must handle that fact before advancing its cursor.
+    ///
+    /// # Errors
+    /// Propagates errors from [`Self::attach_terminal_read`]. A failed poll
+    /// leaves the caller's applied position unchanged.
     pub async fn read_terminal(
         &self,
         id: RunId,
