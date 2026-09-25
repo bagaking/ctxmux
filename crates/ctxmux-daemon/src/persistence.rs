@@ -10795,13 +10795,36 @@ fn source_gap_fact(state_json: &str, head: u64) -> Result<Option<u64>, Persisten
 
 // Pages are transport work units, not a limit on retained or lifetime output.
 // 64 KiB leaves room for worst-case JSON byte-array inflation under the 1 MiB frame.
-const REPLAY_PAGE_BYTES: u64 = 64 * 1024;
+pub(super) const REPLAY_PAGE_BYTES: u64 = 64 * 1024;
+
+#[cfg(test)]
+#[test]
+fn exact_replay_extent_ends_at_the_requested_file_offset() {
+    use std::os::unix::fs::OpenOptionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let name = "exact.bin";
+    let file = File::options()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(root.path().join(name))
+        .unwrap();
+    for tail in [0, 8192, 900_000] {
+        file.set_len(20 + tail).unwrap();
+        let mut reader = ReplayRangeReader::new(root.path());
+        reader.append(name, 16, 16, 20).unwrap();
+        assert_eq!(reader.chunks[0].data, [0; 4]);
+        let (_, file, _) = reader.opened.as_mut().unwrap();
+        assert_eq!(file.stream_position().unwrap(), 20);
+        eprintln!("packed suffix={tail} file_range=16..20 read_bytes=4");
+    }
+}
 
 /// Reads raw slices named by a committed index. Reuse one descriptor while
 /// consecutive extents share a generation.
 struct ReplayRangeReader<'a> {
     directory: &'a Path,
-    opened: Option<(String, BufReader<File>, u64)>,
+    opened: Option<(String, File, u64)>,
     chunks: Vec<OutputChunk>,
 }
 
@@ -10827,9 +10850,8 @@ impl<'a> ReplayRangeReader<'a> {
             validate_state_file(&path)?;
             self.opened = Some((
                 name.to_owned(),
-                BufReader::new(
-                    File::open(&path).map_err(|source| PersistenceError::io(path, source))?,
-                ),
+                // A buffered read could fetch the next Run's bytes or an unrelated tail.
+                File::open(&path).map_err(|source| PersistenceError::io(path, source))?,
                 u64::MAX,
             ));
         }

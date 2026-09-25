@@ -82,7 +82,17 @@ impl PackedReplay {
                 ))
             })?;
         let mut reader = ReplayRangeReader::new(replay_dir);
-        for range in ranges {
+        // Merge adjacent physical reads within the exact requested interval.
+        // This also keeps successive tiny writes from becoming one syscall each.
+        let mut ranges = ranges.peekable();
+        while let Some(mut range) = ranges.next() {
+            while let Some(next) = ranges.next_if(|next| {
+                next.ordinal == range.ordinal
+                    && next.physical == range.physical + range.bytes
+                    && next.start == range.start + range.bytes
+            }) {
+                range.bytes += next.bytes;
+            }
             let file = self.group_files.get(&range.ordinal).ok_or_else(|| {
                 PersistenceError::Corrupt(format!("replay group {} has no file", range.ordinal))
             })?;
