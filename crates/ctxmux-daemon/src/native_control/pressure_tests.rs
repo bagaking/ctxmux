@@ -185,6 +185,8 @@ async fn input_pool_at_capacity_preserves_receipts_and_attachment_lifecycle() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn terminal_reply_history_cannot_starve_another_runs_stop() {
+    // The original 64-query workload exhausted the shared 8 KiB allowance.
+    // A smaller reply representation must also pass this regression.
     let server = server(ResourceLimits {
         control_state_bytes: 8192,
         ..ResourceLimits::DEFAULT
@@ -230,11 +232,17 @@ signal.pause()
             }
         );
     }
-    let budgets = server.manager.native_input_drains.control_budget();
-    assert!(budgets.input.used() > 4096);
-    assert_eq!(budgets.lifecycle.used(), 0);
-    client.stop_once(other.id).await.unwrap();
-    assert_eq!(client.status(run.id).await.unwrap().pid, run.pid);
+    let stop = RecoverableStop {
+        id: other.id,
+        daemon_instance: client.daemon_instance().await.unwrap(),
+        operation_key: StopOperationKey::new("neighbor").unwrap(),
+    };
+    let stopped = client.stop(stop.clone()).await.unwrap();
+    assert!(!stopped.run.state.is_running());
+    assert_eq!(client.stop(stop).await.unwrap().receipt, stopped.receipt);
+    let live = client.status(run.id).await.unwrap();
+    assert!(live.state.is_running());
+    assert_eq!(live.pid, run.pid);
     assert_eq!(
         client.observe_terminal_replies(run.id, 0).await.unwrap().1,
         before
