@@ -195,6 +195,16 @@ test(
         replayTail,
       );
       assert.equal(polled.position?.through_byte, oldCut + replayTail.length);
+      assert.ok(polled.position);
+      const advanced = await reopened.attachTerminalRead(
+        original.id,
+        polled.position,
+      );
+      views.push(advanced);
+      await expectTail(advanced, oldCut, replayTail);
+      const empty = await reopened.readTerminal(original.id, polled.position);
+      assert.deepEqual(empty.snapshot.replay.chunks, []);
+      assert.deepEqual(empty.position, polled.position);
       const between = { ...saved, resize_revision: saved.resize_revision + 1 };
       const after = { ...saved, resize_revision: saved.resize_revision + 2 };
       for (const position of [between, after]) {
@@ -242,6 +252,23 @@ test(
         await readLive(joined, liveHead, liveHead + afterJoin.length),
         afterJoin,
       );
+      const mutable = { ...polled.position };
+      const pending = reopened.readTerminal(original.id, mutable);
+      mutable.through_byte = liveHead + afterJoin.length;
+      const increment = await pending;
+      assert.equal(
+        increment.snapshot.replay.chunks[0]?.start_byte,
+        polled.position.through_byte,
+      );
+      assert.deepEqual(
+        Buffer.concat(
+          increment.snapshot.replay.chunks.map((chunk) =>
+            Buffer.from(chunk.data),
+          ),
+        ),
+        Buffer.concat([live, afterJoin]),
+      );
+      assert.equal(increment.position?.through_byte, mutable.through_byte);
 
       await client.input(original.id, "evict\n");
       const newHead = liveHead + afterJoin.length + hotBytes + 1;

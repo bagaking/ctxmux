@@ -1,8 +1,9 @@
 //! Actual public attachment through a private native PTY, not an emulator-only gate.
 use ctxmux_client::{Client, replay_bytes};
 use ctxmux_protocol::{
-    AppliedInputRange, AttachedSnapshot, RunEvent, RunId, RunSpec, TerminalContinuation,
-    TerminalReplyOutcome, TerminalReplyProfile, TerminalReplyReceipt, TerminalSize,
+    AppliedInputRange, AttachedSnapshot, RunEvent, RunId, RunInfo, RunSpec, TerminalContinuation,
+    TerminalReadPosition, TerminalReplyOutcome, TerminalReplyProfile, TerminalReplyReceipt,
+    TerminalSize,
 };
 use futures_util::future::join_all;
 use std::{
@@ -748,27 +749,15 @@ fn original_bytes(snapshot: &AttachedSnapshot) -> Vec<u8> {
         .collect()
 }
 
-#[tokio::test]
-async fn on_demand_terminal_reads_preserve_order_identity_and_single_reply_owner() {
-    const RUNS: usize = 4;
-    let daemon = Daemon::new(false).await;
-    let mut runs = Vec::with_capacity(RUNS);
-    for _ in 0..RUNS {
-        runs.push(
-            daemon
-                .client
-                .start(on_demand_reader_spec())
-                .await
-                .expect("start high-frequency lowercase PTY"),
-        );
-    }
-
-    let query_head = (256 * b"lowercase-stream-".len() + b"\x1b[5n".len()) as u64;
-    let marker_head = query_head + b"REPLY_SEEN".len() as u64;
+async fn capture_read_positions(
+    daemon: &Daemon,
+    runs: &[RunInfo],
+    marker_head: u64,
+) -> Vec<TerminalReadPosition> {
     timeout(Duration::from_secs(10), async {
         loop {
             let mut settled = true;
-            for run in &runs {
+            for run in runs {
                 let status = daemon.client.status(run.id).await.unwrap();
                 let (_, replies) = daemon
                     .client
@@ -776,7 +765,7 @@ async fn on_demand_terminal_reads_preserve_order_identity_and_single_reply_owner
                     .await
                     .unwrap();
                 settled &= status.latest_output_bytes == marker_head
-                    && replies.through_output_byte >= query_head
+                    && replies.through_output_byte == marker_head
                     && replies.replies.len() == 1
                     && matches!(
                         replies.replies[0].outcome,
@@ -800,10 +789,7 @@ async fn on_demand_terminal_reads_preserve_order_identity_and_single_reply_owner
     .into_iter()
     .map(|result| result.expect("initial on-demand terminal read"))
     .collect::<Vec<_>>();
-    let mut positions = Vec::with_capacity(RUNS);
-    let mut initial_bytes = 0_usize;
-    let mut initial_deliveries = 0_usize;
-    let mut max_reader_memory = 0_usize;
+    let mut positions = Vec::with_capacity(runs.len());
     for (run, result) in runs.iter().zip(&initial) {
         assert_eq!(result.snapshot.run.id, run.id);
         assert_eq!(result.snapshot.run.pid, run.pid);
@@ -814,12 +800,11 @@ async fn on_demand_terminal_reads_preserve_order_identity_and_single_reply_owner
             .expect("continuous initial read has a next position");
         assert_eq!(position.through_byte, marker_head);
         positions.push(position);
-        initial_bytes += original_bytes(&result.snapshot).len();
-        initial_deliveries += result.snapshot.replay.chunks.len();
-        max_reader_memory = max_reader_memory
-            .max(result.snapshot.terminal_restore.len() + original_bytes(&result.snapshot).len());
     }
+    positions
+}
 
+async fn echo_after_read(daemon: &Daemon, runs: &[RunInfo], echoed_head: u64) {
     let writes = join_all(
         runs.iter()
             .map(|run| daemon.client.input(run.id, b"slow!".to_vec())),
@@ -828,15 +813,17 @@ async fn on_demand_terminal_reads_preserve_order_identity_and_single_reply_owner
     for write in writes {
         let write = write.expect("write original manual input");
         assert_eq!(
-            write.receipt.range.end_byte - write.receipt.range.start_byte,
-            5
+            write.receipt.range,
+            AppliedInputRange {
+                start_byte: 4,
+                end_byte: 9
+            }
         );
     }
-    let echoed_head = marker_head + b"ECHO:slow".len() as u64;
     timeout(Duration::from_secs(5), async {
         loop {
             let mut all_at_head = true;
-            for run in &runs {
+            for run in runs {
                 all_at_head &= daemon
                     .client
                     .status(run.id)
@@ -853,7 +840,14 @@ async fn on_demand_terminal_reads_preserve_order_identity_and_single_reply_owner
     })
     .await
     .expect("all original Runs echo the manual input");
+}
 
+async fn check_positioned_replay(
+    daemon: &Daemon,
+    runs: &[RunInfo],
+    positions: &[TerminalReadPosition],
+    echoed_head: u64,
+) {
     let slow = join_all(
         runs.iter()
             .zip(positions.iter().copied())
@@ -863,10 +857,6 @@ async fn on_demand_terminal_reads_preserve_order_identity_and_single_reply_owner
     .into_iter()
     .map(|result| result.expect("slow reader catches up by cursor"))
     .collect::<Vec<_>>();
-    let slow_deliveries = slow
-        .iter()
-        .map(|result| result.snapshot.replay.chunks.len())
-        .sum::<usize>();
     for (run, result) in runs.iter().zip(&slow) {
         assert_eq!(result.snapshot.run.id, run.id);
         assert!(!result.snapshot.replay.truncated);
@@ -875,8 +865,6 @@ async fn on_demand_terminal_reads_preserve_order_identity_and_single_reply_owner
             .next_position
             .expect("continuous catch-up has a next position");
         assert_eq!(next.through_byte, echoed_head);
-        max_reader_memory = max_reader_memory
-            .max(result.snapshot.terminal_restore.len() + original_bytes(&result.snapshot).len());
     }
 
     let repeated = daemon
@@ -885,7 +873,6 @@ async fn on_demand_terminal_reads_preserve_order_identity_and_single_reply_owner
         .await
         .expect("switch back and replay from the old cursor");
     assert_eq!(original_bytes(&repeated.snapshot), b"ECHO:slow");
-    let repeated_deliveries = repeated.snapshot.replay.chunks.len();
     assert_eq!(
         repeated
             .next_position
@@ -902,7 +889,6 @@ async fn on_demand_terminal_reads_preserve_order_identity_and_single_reply_owner
         .await
         .expect("read from the caught-up cursor");
     assert!(original_bytes(&caught_up.snapshot).is_empty());
-    let caught_up_deliveries = caught_up.snapshot.replay.chunks.len();
     assert_eq!(
         caught_up
             .next_position
@@ -910,6 +896,40 @@ async fn on_demand_terminal_reads_preserve_order_identity_and_single_reply_owner
             .through_byte,
         echoed_head
     );
+
+    let (live, reconstruction) = daemon
+        .client
+        .attach_terminal_read(runs[0].id, caught_up.next_position)
+        .await
+        .unwrap();
+    assert_eq!(original_bytes(&reconstruction), b"ECHO:slow");
+    assert_eq!(
+        reconstruction.replay.chunks[0].start_byte,
+        positions[0].through_byte
+    );
+    assert!(
+        restore(&reconstruction)
+            .screen()
+            .contents()
+            .contains("ECHO:slow")
+    );
+    live.detach().await.unwrap();
+}
+
+#[tokio::test]
+async fn on_demand_terminal_reads_preserve_order_identity_and_single_reply_owner() {
+    let daemon = Daemon::new(false).await;
+    let runs = join_all((0..4).map(|_| daemon.client.start(on_demand_reader_spec())))
+        .await
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    let query_head = (256 * b"lowercase-stream-".len() + b"\x1b[5n".len()) as u64;
+    let marker_head = query_head + b"REPLY_SEEN".len() as u64;
+    let positions = capture_read_positions(&daemon, &runs, marker_head).await;
+    let echoed_head = marker_head + b"ECHO:slow".len() as u64;
+    echo_after_read(&daemon, &runs, echoed_head).await;
+    check_positioned_replay(&daemon, &runs, &positions, echoed_head).await;
 
     timeout(Duration::from_secs(5), async {
         loop {
@@ -925,24 +945,15 @@ async fn on_demand_terminal_reads_preserve_order_identity_and_single_reply_owner
     })
     .await
     .expect("on-demand readers leave no retained live attachment");
-    let (_, final_replies) = daemon
-        .client
-        .observe_terminal_replies(runs[0].id, 0)
-        .await
-        .unwrap();
-    assert_eq!(final_replies.replies.len(), 1);
-    assert_eq!(final_replies.applied_input_bytes, 9);
-    assert_eq!(final_replies.replies[0].query_end_byte, query_head);
-    eprintln!(
-        "terminal-read metrics runs={RUNS} source_bytes={} delivered_bytes={} polls={} deliveries={} backlog=0 replies={} max_snapshot_bytes={max_reader_memory}",
-        echoed_head,
-        initial_bytes + (RUNS * b"ECHO:slow".len()) + b"ECHO:slow".len(),
-        RUNS * 2 + 2,
-        initial_deliveries + slow_deliveries + repeated_deliveries + caught_up_deliveries,
-        RUNS,
-    );
-
     for run in runs {
+        let (_, final_replies) = daemon
+            .client
+            .observe_terminal_replies(run.id, 0)
+            .await
+            .unwrap();
+        assert_eq!(final_replies.replies.len(), 1);
+        assert_eq!(final_replies.applied_input_bytes, 9);
+        assert_eq!(final_replies.replies[0].query_end_byte, query_head);
         assert_eq!(daemon.client.status(run.id).await.unwrap().pid, run.pid);
         daemon.stop_run(run.id).await;
     }
