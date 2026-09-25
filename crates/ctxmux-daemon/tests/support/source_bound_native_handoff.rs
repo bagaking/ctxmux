@@ -197,6 +197,29 @@ async fn handoff_output(
 
 const HANDOFF_INPUT: &[u8] = b"schema-retains-owner\n";
 
+// Make the old v22 collision observable. READY proves the child received
+// the entire DSR reply before we submit a write at logical cursor zero.
+fn replying_shell() -> RunSpec {
+    let mut spec = interactive_shell();
+    spec.terminal_replies = Some(ctxmux_protocol::TerminalReplyProfile::NativeDsrDa);
+    spec.args[1].insert_str(
+        0,
+        r#"stty raw -echo || exit 1
+printf '\033[5n'
+test "$(dd bs=1 count=4 2>/dev/null)" = "$(printf '\033[0n')" || exit 1
+"#,
+    );
+    spec
+}
+
+async fn assert_shifted_receipt(client: &Client, operation: &RecoverableInput) {
+    let accepted = client.recoverable_input(operation.clone()).await.unwrap();
+    assert_eq!(accepted.run.id, operation.id);
+    assert_eq!(accepted.receipt.start_byte, 4);
+    assert_eq!(accepted.receipt.end_byte, 5);
+    assert_eq!(accepted.run.applied_input_bytes, Some(5));
+}
+
 async fn handoff_attach(
     daemon: &TestDaemon,
     runtime: &ctxmux_protocol::RuntimeIdentity,
@@ -263,16 +286,74 @@ async fn handoff_outcome(
     }
 }
 
+struct HandoffRunProbe {
+    run: ctxmux_protocol::RunInfo,
+    wire: HandoffWire,
+    cursor: u64,
+    shifted: Option<RecoverableInput>,
+}
+
+async fn start_handoff_run(
+    daemon: &TestDaemon,
+    original: &ctxmux_protocol::RuntimeIdentity,
+    index: usize,
+) -> HandoffRunProbe {
+    let replies = original.protocol_generation == PROTOCOL_VERSION && index == 0;
+    let (_, started) = handoff_request(
+        daemon,
+        original,
+        Request::Start {
+            operation_key: CreateOperationKey::new(format!("schema-run-{index}")).unwrap(),
+            spec: if replies {
+                replying_shell()
+            } else {
+                interactive_shell()
+            },
+        },
+    )
+    .await;
+    let ServerFrame::Response {
+        response: ctxmux_protocol::Response::Started { run },
+    } = started
+    else {
+        panic!("start: {started:?}")
+    };
+    let mut wire = handoff_attach(daemon, original, run.id, 0).await;
+    let mut cursor = 0;
+    handoff_output(&mut wire, &mut cursor, b"READY", None).await;
+    let shifted = replies.then(|| RecoverableInput {
+        daemon_instance: original.daemon_instance_id,
+        operation_key: InputOperationKey::new("shifted-by-reply").unwrap(),
+        id: run.id,
+        expected_byte: 0,
+        cursor_policy: ctxmux_protocol::InputCursorPolicy::AllowTerminalReplies,
+        data: b"X".to_vec(),
+    });
+    if let Some(operation) = &shifted {
+        assert_shifted_receipt(&daemon.client, operation).await;
+    }
+    HandoffRunProbe {
+        run,
+        wire,
+        cursor,
+        shifted,
+    }
+}
+
 async fn check_handoff_run(
     daemon: &TestDaemon,
     runtime: &ctxmux_protocol::RuntimeIdentity,
-    run: ctxmux_protocol::RunInfo,
-    mut wire: HandoffWire,
-    mut cursor: u64,
+    probe: HandoffRunProbe,
     adopted: bool,
 ) {
     use ctxmux_protocol::{ControlReceipt, Response};
 
+    let HandoffRunProbe {
+        run,
+        mut wire,
+        mut cursor,
+        shifted,
+    } = probe;
     let (_, status) = handoff_request(daemon, runtime, Request::Status { id: run.id }).await;
     assert!(
         matches!(status, ServerFrame::Response { response: Response::Status { run: current } }
@@ -281,6 +362,9 @@ async fn check_handoff_run(
     assert!(process_exists(run.pid.unwrap()));
     if adopted {
         wire = handoff_attach(daemon, runtime, run.id, cursor).await;
+    }
+    if let Some(operation) = &shifted {
+        assert_shifted_receipt(&daemon.client, operation).await;
     }
     wire.send(
         encode_frame(&ClientFrame::Input {
@@ -291,19 +375,18 @@ async fn check_handoff_run(
     )
     .await
     .unwrap();
+    let (start, needle) = if shifted.is_some() {
+        (5, b"OUT:Xschema-retains-owner".as_slice())
+    } else {
+        (0, b"OUT:schema-retains-owner".as_slice())
+    };
     // The original v9 image used protocol 22, before physical ranges.
     let receipt = if runtime.protocol_generation == 22 {
         serde_json::json!({"type": "input", "written_bytes": HANDOFF_INPUT.len()})
     } else {
-        serde_json::json!({"type": "input", "range": {"start_byte": 0, "end_byte": HANDOFF_INPUT.len()}})
+        serde_json::json!({"type": "input", "range": {"start_byte": start, "end_byte": start + HANDOFF_INPUT.len()}})
     };
-    handoff_output(
-        &mut wire,
-        &mut cursor,
-        b"OUT:schema-retains-owner",
-        Some(receipt),
-    )
-    .await;
+    handoff_output(&mut wire, &mut cursor, needle, Some(receipt)).await;
     let (_, stopped) = handoff_request(
         daemon,
         runtime,
@@ -332,7 +415,6 @@ async fn qualify_handoff(
     target: &HandoffImage,
     expected: HandoffExpectation,
 ) {
-    use ctxmux_protocol::Response;
     let permit = daemon_spawn_permit().await;
     let directory = Arc::new(tempfile::tempdir().unwrap());
     let route = directory.path().join("native-route");
@@ -373,25 +455,7 @@ async fn qualify_handoff(
     let original_pid = daemon.child.id();
     let mut runs = Vec::new();
     for index in 0..2 {
-        let (_, started) = handoff_request(
-            &daemon,
-            &original,
-            Request::Start {
-                operation_key: CreateOperationKey::new(format!("schema-run-{index}")).unwrap(),
-                spec: interactive_shell(),
-            },
-        )
-        .await;
-        let ServerFrame::Response {
-            response: Response::Started { run },
-        } = started
-        else {
-            panic!("start: {started:?}")
-        };
-        let mut wire = handoff_attach(&daemon, &original, run.id, 0).await;
-        let mut cursor = 0;
-        handoff_output(&mut wire, &mut cursor, b"READY", None).await;
-        runs.push((run, wire, cursor));
+        runs.push(start_handoff_run(&daemon, &original, index).await);
     }
     let replacement = directory.path().join("next-image");
     copy_fixture_image(next, &replacement);
@@ -400,13 +464,11 @@ async fn qualify_handoff(
     let runtime = handoff_outcome(&daemon, source, target, original, &expected).await;
     assert_eq!(daemon.child.id(), original_pid);
     assert!(daemon.child.try_wait().unwrap().is_none());
-    for (run, wire, cursor) in runs {
+    for run in runs {
         check_handoff_run(
             &daemon,
             &runtime,
             run,
-            wire,
-            cursor,
             matches!(expected, HandoffExpectation::Adopted),
         )
         .await;
