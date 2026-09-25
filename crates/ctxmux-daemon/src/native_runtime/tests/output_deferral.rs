@@ -399,6 +399,9 @@ async fn check_shared_hot_replay_wake(cache_bytes: usize) {
     let [(first, first_view), (peer, peer_view)] = &runs[..] else {
         unreachable!("fixture has two real PTYs");
     };
+    // Start can leave an empty Append collecting a batch. The pause hook
+    // fires only at batch entry, so settle both starts before arming it.
+    persistence.barrier().unwrap();
     let first_payload = vec![b'a'; cache_bytes];
     let (reached, release) = persistence.pause_next_append();
     client.input(first.id, b"a".to_vec()).await.unwrap();

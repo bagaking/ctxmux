@@ -607,7 +607,19 @@ async fn rollback_and_original_terminal_share_the_same_shutdown_handoff() {
     fence_live_owner(owner, Fence::ShutdownCommand);
     await_owner_retirement(owner).await;
     let snapshot = at_fence.await.unwrap();
-    snapshot.assert_unread_output_at_hangup();
+    // Confirmed rollback authorizes discarding private bytes before this
+    // fence. The reaped result, however, is still held by the cleanup worker.
+    // The pending-creation case below separately requires the unread tail.
+    assert!(
+        snapshot.cleaning && !snapshot.queued && snapshot.entry_terminal.is_none(),
+        "expected the original cleanup in flight at shutdown: {snapshot:?}"
+    );
+    if let Some(flags) = snapshot.reader_flags {
+        assert!(
+            flags.contains(rustix::event::PollFlags::HUP),
+            "{snapshot:?}"
+        );
+    }
     pub_job.release.send(()).unwrap();
     private_job.release.send(()).unwrap();
     assert!(!pub_job.delivered.recv_timeout(LIMIT).unwrap());
