@@ -711,6 +711,27 @@
       ]
     },
     {
+      "id": "native-control-pressure-contracts",
+      "kind": "test",
+      "path": "crates/ctxmux-daemon/src/native_control/pressure_tests.rs",
+      "invariants": [
+        "full Input and terminal reply pools preserve settled receipts and leave lifecycle commands on the original Runs available",
+        "a Stop without lifecycle funding is refused before the child is affected"
+      ],
+      "selection_ref": "scripts/check.sh",
+      "selection_anchor": "cargo test --workspace --all-targets",
+      "reach": [
+        {
+          "job": "critical",
+          "platforms": ["ubuntu-24.04", "macos-15"]
+        },
+        {
+          "job": "coverage",
+          "platforms": ["ubuntu-24.04"]
+        }
+      ]
+    },
+    {
       "id": "daemon-retention-budget-contracts",
       "kind": "test",
       "path": "crates/ctxmux-daemon/src/retention.rs",
