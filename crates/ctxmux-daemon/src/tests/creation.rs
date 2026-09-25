@@ -1327,12 +1327,48 @@ fn durable_terminal_handoff_finalizes_when_binding_precedes_publication() {
 }
 
 #[test]
+fn durable_terminal_handoff_keeps_an_already_drained_result_until_activation() {
+    // Isolate the persistence owner. A real child with no output stream
+    // supplies a completed wait, independently of platform PTY EOF semantics.
+    let spec = short_lived_spec();
+    let mut child = Command::new(&spec.program)
+        .args(&spec.args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let id = RunId::new();
+    let owner = NativeRuntimeOwner::default();
+    let control = NativeControlOwner::new_for_wait_test(id, owner.owner_wake());
+    let state = crate::exit_state(&child.wait().unwrap().into());
+    assert_eq!(state, clean_exit());
+    control.mark_reaped();
+    control.mark_closed();
+    let run = Run::new_native(
+        crate::NativeSpawnConfig {
+            id,
+            spec,
+            lineage: None,
+            persistence_mode: PersistenceMode::PersistentCapable,
+            input_drains: InputDrainGate::default(),
+            native_runs: owner,
+            terminal_publications: TerminalPublicationOwner::default(),
+            wait_failure: NativeWaitFailure::default(),
+            qualification_stats: crate::QualificationStats::default(),
+            retention_budget: crate::RetentionBudget::production(),
+        },
+        id,
+        Some(child.id()),
+        control,
+    );
+    run.publish_terminal(state.clone());
+    wait_for_pending_persistence_terminal(&run);
+    finish_terminal_before_binding(run, &state, b"");
+}
+
+#[test]
 fn durable_terminal_handoff_finalizes_when_publication_precedes_binding() {
-    let temp = tempfile::tempdir().expect("create terminal-first state directory");
-    let state_dir = temp.path().join("state");
-    let (persistence, recovered) =
-        Persistence::open(&state_dir).expect("open terminal-first persistence");
-    assert!(recovered.is_empty());
     let (reached_tx, reached_rx) = std::sync::mpsc::sync_channel(0);
     let (release_tx, release_rx) = std::sync::mpsc::sync_channel(0);
     let run = Run::spawn_with_wait_hook(
@@ -1349,20 +1385,100 @@ fn durable_terminal_handoff_finalizes_when_publication_precedes_binding() {
     reached_rx
         .recv_timeout(Duration::from_secs(5))
         .expect("waiter reaches terminal-first barrier");
-
+    assert!(run.child_reaped());
+    let deferred = run
+        .native_runs
+        .as_ref()
+        .unwrap()
+        .observe_unbound_drain(run.id);
     release_tx.send(()).expect("release terminal-first waiter");
-    wait_for_pending_persistence_terminal(&run);
+
+    // Linux can prove a silent close before binding. Darwin reports the
+    // same readiness for EOF and a readable tail, so the native owner
+    // must keep the original exit and reader until journal admission.
+    if cfg!(target_os = "linux") {
+        wait_for_pending_persistence_terminal(&run);
+    } else {
+        assert_eq!(
+            deferred.recv_timeout(Duration::from_secs(5)).unwrap(),
+            clean_exit()
+        );
+        assert!(!run.persistence_terminal_is_pending());
+    }
+    finish_terminal_before_binding(run, &clean_exit(), b"");
+}
+
+#[test]
+fn durable_terminal_handoff_preserves_every_byte_written_before_binding() {
+    // A Darwin slave can block in close until its output is read. Prove
+    // the complete write independently of reap, then activate the original
+    // reader. Requiring the waiter first would depend on a forbidden read.
+    let directory = tempfile::tempdir().unwrap();
+    let written = directory.path().join("written");
+    let run = Run::spawn(
+        RunSpec {
+            args: vec![
+                "-c".into(),
+                r#"printf 'original-tail\000\377' && printf done > "$1"; exit 37"#.into(),
+                "original-tail".into(),
+                written.to_string_lossy().into_owned(),
+            ],
+            ..short_lived_spec()
+        },
+        None,
+        PersistenceMode::PersistentCapable,
+        InputDrainGate::default(),
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !matches!(
+        run.info().native_service.unwrap().output,
+        ctxmux_protocol::NativeOutputStatus::Backpressured {}
+    ) || !std::fs::read(&written).is_ok_and(|bytes| bytes == b"done")
+    {
+        assert!(
+            Instant::now() < deadline,
+            "unbound reader must defer the original tail"
+        );
+        std::thread::yield_now();
+    }
+    assert!(!run.persistence_terminal_is_pending());
+    finish_terminal_before_binding(
+        run,
+        &RunState::Exited {
+            code: 37,
+            signal: None,
+        },
+        b"original-tail\x00\xff",
+    );
+}
+
+fn finish_terminal_before_binding(run: Arc<Run>, state: &RunState, tail: &[u8]) {
+    let temp = tempfile::tempdir().expect("create terminal-first state directory");
+    let state_dir = temp.path().join("state");
+    let (persistence, recovered) =
+        Persistence::open(&state_dir).expect("open terminal-first persistence");
+    assert!(recovered.is_empty());
+    let original_pid = run.pid.unwrap();
     assert!(run.info().state.is_running());
+    assert_eq!(run.info().latest_output_bytes, 0);
+    let handed_to_persistence = run.persistence_terminal_is_pending();
+    let key = CreateOperationKey::new("terminal-before-binding").unwrap();
     let committed = persistence
-        .insert_start(
-            &CreateOperationKey::new("terminal-before-binding").unwrap(),
-            &run.persistence_start_info(),
-        )
+        .insert_start(&key, &run.persistence_start_info())
         .expect("commit a creation-time Running row after fast exit");
     run.install_committed_persistence(committed.durable.clone());
+    assert!(run.info().state.is_running());
+    assert_eq!(run.persistence_terminal_is_pending(), handed_to_persistence);
+    assert_eq!(run.info().latest_output_bytes, 0);
     run.activate_persistence_after_publication();
     wait_for_run_terminal(&run);
-    assert_eq!(run.info().state, clean_exit());
+    assert!(run.child_reaped());
+    assert_eq!(&run.info().state, state);
+    assert_eq!(run.info().durable_output_bytes, Some(tail.len() as u64));
+    let replay = run.lock_owner(&run.output).replay(0);
+    assert!(!replay.truncated);
+    assert_eq!(replay_bytes(&replay.chunks), tail);
     let sentinel = insert_persistence_sentinel(&persistence, &run, "terminal-first-sentinel");
     let run_id = run.id;
     wait_for_direct_run_workers(&run);
@@ -1373,7 +1489,14 @@ fn durable_terminal_handoff_finalizes_when_publication_precedes_binding() {
     drop(persistence);
     let (reopened, recovered) = Persistence::open(state_dir).expect("reopen terminal-first state");
     assert_eq!(recovered.len(), 2);
-    assert_recovered_exit(&recovered, run_id);
+    let saved = recovered.iter().find(|row| row.info.id == run_id).unwrap();
+    assert_eq!(saved.operation_key, key);
+    assert_eq!(saved.info.pid, Some(original_pid));
+    assert_eq!(&saved.info.state, state);
+    assert_eq!(saved.info.durable_output_bytes, Some(tail.len() as u64));
+    assert_eq!(saved.source_gap_after_byte, None);
+    assert!(!saved.replay.truncated);
+    assert_eq!(replay_bytes(&saved.replay.chunks), tail);
     assert_recovered_exit(&recovered, sentinel);
     drop(reopened);
 }

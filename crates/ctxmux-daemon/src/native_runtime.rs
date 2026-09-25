@@ -235,6 +235,8 @@ struct OwnerDiagnostics {
     finalizer_fault: Mutex<Option<(RunId, tests::finalization::Fault)>>,
     #[cfg(test)]
     worker_postlude: Mutex<Option<tests::WorkerPostlude>>,
+    #[cfg(test)]
+    unbound_drain: Mutex<Option<(RunId, mpsc::Sender<RunState>)>>,
     #[cfg(all(test, target_os = "linux"))]
     terminal_before_queue: Mutex<Option<tests::shutdown_terminal_facts::FenceHold>>,
     #[cfg(all(test, target_os = "linux"))]
@@ -754,6 +756,14 @@ impl NativeRunOwner {
                 .load(Ordering::Acquire),
             registrations: self.inner.diagnostics.registrations.load(Ordering::Acquire),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn observe_unbound_drain(&self, id: RunId) -> mpsc::Receiver<RunState> {
+        let (send, receive) = mpsc::channel();
+        let previous = mutex_lock(&self.inner.diagnostics.unbound_drain).replace((id, send));
+        assert!(previous.is_none());
+        receive
     }
 
     #[cfg(test)]
@@ -1870,6 +1880,16 @@ fn ready_terminal(
                 // wake this reader; do not publish Gap or drop unread bytes.
                 if let Some(terminal) = entry.terminal.as_mut() {
                     terminal.deadline = Instant::now() + OUTPUT_DRAIN_TIMEOUT;
+                    // Observe the original deferred state without consuming
+                    // a byte or changing the decision to keep its reader.
+                    #[cfg(test)]
+                    if run.output_publication.get().is_none()
+                        && let Some(owner) = &run.native_runs
+                        && let Some((_, send)) = mutex_lock(&owner.inner.diagnostics.unbound_drain)
+                            .take_if(|(id, _)| *id == entry.run_id)
+                    {
+                        let _ = send.send(terminal.state.clone());
+                    }
                 }
                 return None;
             };
