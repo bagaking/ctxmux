@@ -116,8 +116,9 @@ scripts/check-protocol-types.sh
 scripts/check-remote-cost.sh --self-test
 scripts/check-fleet-scale.sh --self-test
 npm run format:check
-npm run typecheck
+# The SDK tests import the same built declarations as local consumers.
 npm run build
+npm run typecheck
 npm run test:local-consumer
 if [[ $ctxmux_check_coverage == false ]]
 then
