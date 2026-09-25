@@ -371,7 +371,7 @@ output owner.
    the upgrade offers outstanding output and waits for the durable barrier. A
    refused barrier or cancelled wait restores those same entries. The final
    cancel/exec gate commits transfer. The outgoing daemon then relinquishes the
-   original handles, clears close-on-exec on the schema-v22 manifest, listener,
+   original handles, clears close-on-exec on the schema-v23 manifest, listener,
    state lock and PTY masters, and calls `execve`.
 5. The incoming image reuses the Runtime ID, daemon instance, listener and state
    lock, reconciles only non-handed-off running rows, re-adopts the live masters
@@ -488,6 +488,10 @@ Raw admission before it can be drained.
 ### Interactive CLI attach
 
 The CLI writes replay first. When stdin and stdout are terminals, it applies the current size, enters raw mode through an RAII guard, reads terminal bytes on a blocking thread, forwards `SIGWINCH`, and interprets `Ctrl-b d` as detach. A non-TTY attach only follows output.
+
+All view exits freeze local routing and settle pending input once. The CLI
+reports any original view error together with sent but unconfirmed input and
+unsent bytes, including a block waiting for queue space. It never retries them.
 
 A checked-in controlling-PTY fixture starts the real CLI, observes raw terminal
 mode, forwards input, propagates a master resize through `SIGWINCH`, detaches
@@ -701,7 +705,10 @@ The important guarantees are behavioral, not implied by lock types.
   a failed unpublished launch releases its private Run and exact-key fence only
   after the daemon-wide cleanup owner proves reap and all output, lifecycle, control,
   input, and Run owners are quiescent. A confirmed rollback allows the original
-  Native reader to release a reaped private PTY. An unresolved creation keeps
+  Native reader to drain and discard private bytes in ordinary nonblocking
+  turns, without publication or terminal replies. This lets children waiting
+  for a PTY drain exit. The reader can retire on EOF or after the original
+  child is reaped. An unresolved creation keeps
   its startup bytes and original exit with the Native entry through the
   transaction decision and activation. Until cleanup finishes, a matching retry reports
   temporary Backend unavailability, conflicting reuse reports
@@ -852,10 +859,12 @@ without making an unrelated Run depend on its derived work. There is no new
 supervisor, replacement Runtime or policy ledger.
 
 The CLI/SDK accepts twenty-eight advanced resource fields. Handoff preserves
-Input/Stop state under the original aggregate control owner, without separate
-transfer quotas for payload or diagnostics. Its encoded-file allowance still
-protects staging/read memory and is preflighted before ownership extraction.
-The private schema-v22 manifest carries the current listener's pathname
+Input and Stop state under independent Input and lifecycle budgets.
+Each pool uses the same configured per-pool limit and grows on demand.
+Input traffic cannot consume Stop receipt capacity. Lifecycle operations
+still compete with each other. The separate encoded-file allowance protects
+staging and read memory and is preflighted before ownership extraction.
+The private schema-v23 manifest carries the current listener's pathname
 device/inode identity alongside its descriptor. Terminal
 allocation/history/restore and some derived allowances remain unfinished
 resource work. The [source-level defense and configuration audit](reviews/runtime-defense-and-configuration-audit.md)
@@ -922,7 +931,7 @@ the audit reader registers. The serving loop waits for the worker's actual
 before/after-extraction result before the original publication owner may repair
 the endpoint. It never replaces an already prepared listener or uses runtime
 shutdown to cancel an optional upgrade; accepted streams and durable service
-remain owned by the original Runtime. The required schema-v22
+remain owned by the original Runtime. The required schema-v23
 manifest carries both the descriptor and original pathname device/inode. An
 incoming image cannot adopt guard authority from a foreign pathname, even if
 that listener belongs to the same PID. A missing name is republished while the
@@ -1013,7 +1022,10 @@ mutable publication lock. Metadata admission measures the actual resident
 binding and separate Native output owner, including its retry state.
 
 Live-only enumeration pages the Registry's live ID index. Catalogue enumeration
-reads thin SQLite rows and overlays current owners. Status, creation retries
+can read the Registry alone when startup normalization found no historical
+rows and the Registry has never parked an archive. Checking this and paging
+under the same read lock keeps complete resident lists available during
+finalization. Otherwise it reads thin SQLite rows and overlays current owners. Status, creation retries
 and Level A fork read an exact row. Attach uses the selected checkpoint and
 bounded replay pages.
 
@@ -1021,7 +1033,9 @@ The Registry retains live owners, unresolved writes and reads that still
 pin a Run. After the original terminal commit, complete byte settlement,
 backend quiescence and release of the last pin, it releases the full Run and
 its hot output and creation index entry. The current daemon keeps compact
-closed service and cursor facts. An actual retained Input or Stop receipt
+closed service and cursor facts, including the last confirmed size and both
+terminal observation boundaries. A Run with coverage alone releases its
+control queue. A retained Input, terminal reply or Stop receipt
 continues to own its existing control funding. Planned exec transfers those
 receipts with their exact durable Run IDs and keeps live PTYs attached to the
 same child processes. Admission follows host FD and PTY funding, configured
