@@ -89,17 +89,32 @@ async function inputModes(t) {
   const cases = JSON.parse(fs.readFileSync(inputPath, "utf8"));
   assert.equal(cases.length, 7, "exact nonempty native fixtures");
   const intensityTransitions = cases[0].intensityTransitions;
-  assert.equal(intensityTransitions.length, 16, "all independent native intensity diffs");
+  assert.equal(
+    intensityTransitions.length,
+    16,
+    "all independent native intensity diffs",
+  );
   for (const transition of intensityTransitions) {
-    const reference = new Terminal({rows: 1, cols: 2, allowProposedApi: true});
-    const target = new Terminal({rows: 1, cols: 2, allowProposedApi: true});
+    const reference = new Terminal({
+      rows: 1,
+      cols: 2,
+      allowProposedApi: true,
+    });
+    const target = new Terminal({ rows: 1, cols: 2, allowProposedApi: true });
     try {
       await write(reference, transition.prefix);
       await write(target, transition.prefix);
       await write(reference, transition.next);
       await write(target, transition.diff);
-      assert.deepEqual(snapshot(target), snapshot(reference), `native intensity diff ${transition.old} -> ${transition.new}`);
-    } finally { reference.dispose(); target.dispose(); }
+      assert.deepEqual(
+        snapshot(target),
+        snapshot(reference),
+        `native intensity diff ${transition.old} -> ${transition.new}`,
+      );
+    } finally {
+      reference.dispose();
+      target.dispose();
+    }
   }
   const results = [];
   for (const c of cases) {
@@ -117,11 +132,7 @@ async function inputModes(t) {
       const beforeReference = snapshot(reference),
         beforeTarget = snapshot(target);
       const differences = leafDifferences(beforeTarget, beforeReference);
-      assert.deepEqual(
-        differences,
-        [],
-        c.name + ": checkpoint state",
-      );
+      assert.deepEqual(differences, [], c.name + ": checkpoint state");
       const beforeModeReference = await inputModes(reference),
         beforeModeTarget = await inputModes(target);
       assert.deepEqual(

@@ -154,6 +154,7 @@ slice needs them.
     `git worktree remove`. Independently preserve local work and user state.
     Branch deletion still requires proof of integration into main and release
     by its owner. Never force a removal to conceal changes.
+
 16. Keep user configuration small and explicit. Ordinary use must not require
     tuning worker counts, queue sizes, fairness turns, WAL batches or handoff
     internals. Prefer owner-derived settings; retain an operator control only

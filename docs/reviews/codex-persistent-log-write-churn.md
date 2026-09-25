@@ -27,11 +27,11 @@ write total belonged to WAL, checkpoints or other host activity.
 
 ## What changed
 
-| Change | Boundary |
-| --- | --- |
-| [Remove successful per-event logs](https://github.com/openai/codex/pull/29432) | Removes the WebSocket TRACE payload and the two per-event telemetry emissions. Keeps counters, timing metrics, parsing and error handling. |
-| [Filter persistent log targets](https://github.com/openai/codex/pull/29457) | Shares a SQLite sink filter between app-server and TUI for bridged dependency logs and two telemetry mirrors. Other targets retain TRACE eligibility and remote telemetry export stays enabled. |
-| [Reject bridged events inside the SQLite sink](https://github.com/openai/codex/pull/29599) | An outer filter could see the original dependency target before the bridge emitted `target=log`. The sink rejects that event before formatting and queueing it. |
+| Change                                                                                     | Boundary                                                                                                                                                                                        |
+| ------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [Remove successful per-event logs](https://github.com/openai/codex/pull/29432)             | Removes the WebSocket TRACE payload and the two per-event telemetry emissions. Keeps counters, timing metrics, parsing and error handling.                                                      |
+| [Filter persistent log targets](https://github.com/openai/codex/pull/29457)                | Shares a SQLite sink filter between app-server and TUI for bridged dependency logs and two telemetry mirrors. Other targets retain TRACE eligibility and remote telemetry export stays enabled. |
+| [Reject bridged events inside the SQLite sink](https://github.com/openai/codex/pull/29599) | An outer filter could see the original dependency target before the bridge emitted `target=log`. The sink rejects that event before formatting and queueing it.                                 |
 
 The fixes remove specific sources of log traffic before SQLite. The reporter
 observed fewer log records and closed the issue. Log counts cannot establish a

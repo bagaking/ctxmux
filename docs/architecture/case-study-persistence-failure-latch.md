@@ -46,13 +46,13 @@ original syscall, file, SQLite extended result or operating-system error.
 path or another open failure. The original first-failure observation preserved
 only its message.
 
-| Observation | What it establishes | What it does not establish |
-| --- | --- | --- |
-| Public `runtime`, `list` and `storage` returned successfully | Some authoritative read paths remained available | Every mutation, input path or managed service was healthy |
-| Storage reported `actor_stopped=false`, zero queued append commands and the same `first_failure` | A live actor retained a persistence failure | Progress, an empty durability backlog or a repaired database |
-| List contained 1,514 Runs, including 45 `running` | The daemon still reported live Runs | Every Agent accepted input, or its Provider saved context |
-| One live Run: latest 21,433,648; offered 8,015,417; committed 8,014,652; memory floor 0 | 13,418,996 bytes (about 12.8 MiB) had no confirmed durable acknowledgement | All those bytes were already lost, or the same debt existed on every Run |
-| Database, WAL and SHM paths existed and the daemon held them open | The main paths had not disappeared at inspection time | The original failing path was the main database, or the connection could commit now |
+| Observation                                                                                      | What it establishes                                                        | What it does not establish                                                          |
+| ------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------- | ----------------------------------------------------------------------------------- |
+| Public `runtime`, `list` and `storage` returned successfully                                     | Some authoritative read paths remained available                           | Every mutation, input path or managed service was healthy                           |
+| Storage reported `actor_stopped=false`, zero queued append commands and the same `first_failure` | A live actor retained a persistence failure                                | Progress, an empty durability backlog or a repaired database                        |
+| List contained 1,514 Runs, including 45 `running`                                                | The daemon still reported live Runs                                        | Every Agent accepted input, or its Provider saved context                           |
+| One live Run: latest 21,433,648; offered 8,015,417; committed 8,014,652; memory floor 0          | 13,418,996 bytes (about 12.8 MiB) had no confirmed durable acknowledgement | All those bytes were already lost, or the same debt existed on every Run            |
+| Database, WAL and SHM paths existed and the daemon held them open                                | The main paths had not disappeared at inspection time                      | The original failing path was the main database, or the connection could commit now |
 
 A protective UI sentence such as “healthy Agents remain available” expresses
 the intended preservation boundary. It is not proof of current input/output
@@ -190,17 +190,17 @@ The history below comes from `git log -S`, `git log -L` over the classifier and
 latch, and source inspection at the named revisions. It describes the coverage
 of changes, not the authors' intentions or unrecorded review decisions.
 
-| Source | Change and covered mechanism | Remaining boundary relevant here |
-| --- | --- | --- |
-| `ee260993e7692216121b499829a3a2bf8e69983a` | Introduced persistent recovery and `remember_failure` | First failure stayed latched without a same-owner recovery transition |
-| `350b24898f6b90e9ed87146a761cda08f6ff02bb` | Mainline merge brought in typed DiskFull and its retry path | This is an integration point, not attribution of the original implementation |
-| `63f627ea0409b343f8a88ffaa0dde6d5314f01c7` | Unified FULL and checkpoint-pressure handling under `is_transient_storage` | Other open failures remained outside the classifier |
-| `3a302c6f1d315ff70ad652ef34630a2ac715fdd9` | Retained extended IOERR codes and added selected write-side retries | Bare/other I/O errors still latched; no captured system errno or live reconciliation |
-| `b109701bf0185a927ec97fcf0da47d13a8e784c3` | Externalized replay bodies and recognized filesystem StorageFull | Body/index ordering and recovery remained the same owner's obligation |
-| `dd1fab8b47fd423d9411780201eea328ee702cda` | Preserved the original FULL after SQLite had already rolled back | Corrected one transaction-classification error, not all I/O recovery |
-| `59d874e30d372c44dfbf7b1df0aff53de280c589` | Reclaimed history under a fixed SQLite page capacity while retaining accepted output | External-fault classification and online reconciliation remained separate |
-| `ffd3e2c3db2f9b13221a0614e962ed4f02eebee7` | Derived storage funding from actual filesystem resources | Observed free space could still be consumed by another writer |
-| `c9972962a7d8fc43a6d9a87637320c8a6e03fbc8` | Bounded retention/accounting work, yielded to lifecycle work and retained capacity debt | The first-failure latch and missing live recovery path remained |
+| Source                                     | Change and covered mechanism                                                            | Remaining boundary relevant here                                                     |
+| ------------------------------------------ | --------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
+| `ee260993e7692216121b499829a3a2bf8e69983a` | Introduced persistent recovery and `remember_failure`                                   | First failure stayed latched without a same-owner recovery transition                |
+| `350b24898f6b90e9ed87146a761cda08f6ff02bb` | Mainline merge brought in typed DiskFull and its retry path                             | This is an integration point, not attribution of the original implementation         |
+| `63f627ea0409b343f8a88ffaa0dde6d5314f01c7` | Unified FULL and checkpoint-pressure handling under `is_transient_storage`              | Other open failures remained outside the classifier                                  |
+| `3a302c6f1d315ff70ad652ef34630a2ac715fdd9` | Retained extended IOERR codes and added selected write-side retries                     | Bare/other I/O errors still latched; no captured system errno or live reconciliation |
+| `b109701bf0185a927ec97fcf0da47d13a8e784c3` | Externalized replay bodies and recognized filesystem StorageFull                        | Body/index ordering and recovery remained the same owner's obligation                |
+| `dd1fab8b47fd423d9411780201eea328ee702cda` | Preserved the original FULL after SQLite had already rolled back                        | Corrected one transaction-classification error, not all I/O recovery                 |
+| `59d874e30d372c44dfbf7b1df0aff53de280c589` | Reclaimed history under a fixed SQLite page capacity while retaining accepted output    | External-fault classification and online reconciliation remained separate            |
+| `ffd3e2c3db2f9b13221a0614e962ed4f02eebee7` | Derived storage funding from actual filesystem resources                                | Observed free space could still be consumed by another writer                        |
+| `c9972962a7d8fc43a6d9a87637320c8a6e03fbc8` | Bounded retention/accounting work, yielded to lifecycle work and retained capacity debt | The first-failure latch and missing live recovery path remained                      |
 
 These changes repaired genuine capacity and ordering defects. The recurring
 gap is that improvements stayed inside recognized error/retry paths, while an
@@ -218,11 +218,11 @@ and replay coordinates. Replay files contain bodies, not all the facts needed
 to reconstruct that database. Payload sync precedes SQL commit; durable heads
 advance only after commit confirmation. Keep those established ordering proofs.
 
-| Direction | Benefit | Cost and decision |
-| --- | --- | --- |
-| Keep SQLite and external replay; repair the persistence owner's recovery contract | Reuses transactions, identity constraints, exact commit proofs and the current saved format | Recommended direction for this fault family; still requires debt preservation, typed outcomes and same-owner recovery |
-| Make a self-describing segmented journal authoritative, with rebuildable indexes | Can make index reconstruction and whole-segment reclamation explicit | A genuine alternative only after measuring the need; requires complete identity/lifecycle/operation records, commit markers, checksums, publication, GC and crash proofs. Existing replay cannot simply be renamed into this role |
-| Replace the engine with RocksDB or another transactional store | May offer useful error classification, recovery primitives or a better measured workload fit | Does not solve full storage, PTY ownership, cross-file ordering or unknown process effects; requires re-proving constraints, resources and recovery. No evidence here justifies the replacement |
+| Direction                                                                         | Benefit                                                                                      | Cost and decision                                                                                                                                                                                                                 |
+| --------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Keep SQLite and external replay; repair the persistence owner's recovery contract | Reuses transactions, identity constraints, exact commit proofs and the current saved format  | Recommended direction for this fault family; still requires debt preservation, typed outcomes and same-owner recovery                                                                                                             |
+| Make a self-describing segmented journal authoritative, with rebuildable indexes  | Can make index reconstruction and whole-segment reclamation explicit                         | A genuine alternative only after measuring the need; requires complete identity/lifecycle/operation records, commit markers, checksums, publication, GC and crash proofs. Existing replay cannot simply be renamed into this role |
+| Replace the engine with RocksDB or another transactional store                    | May offer useful error classification, recovery primitives or a better measured workload fit | Does not solve full storage, PTY ownership, cross-file ordering or unknown process effects; requires re-proving constraints, resources and recovery. No evidence here justifies the replacement                                   |
 
 SQLite exposes both [extended result codes](https://www.sqlite.org/rescode.html)
 and an attempt to obtain the [underlying system error](https://www.sqlite.org/c3ref/system_errno.html).
@@ -351,17 +351,17 @@ not establish that every row has been validated. Extend the existing owner fault
 [`persistence_recovery.rs`](../../crates/ctxmux-daemon/tests/persistence_recovery.rs),
 then exercise the same public CLI/SDK paths used by consuming clients.
 
-| Fault or transition | Required observable result |
-| --- | --- |
-| Temporary open/write/sync failure, with resources later restored | Same owner, Runtime/Run identity and live PID; original debt settles; a second Run can be created without restarting the first |
-| CANTOPEN caused by an invalid path or wrong ownership | Exact refusal and retained original state; no empty replacement database or blind retry storm |
-| Failure before spawn versus after spawn; lost reply | Public original-operation query preserves durable result, actual launch/cleanup and uncertainty separately; no duplicate process launch or input |
-| COMMIT response uncertainty; recovery fails again | Original data and witness remain; no optimistic success, blind rollback-tail truncation or repeated external effect |
-| Prolonged shortage with quiet and noisy Runs | Bounded debt/memory, fair service, explicit pressure or Gap, accurate durable heads; local debt does not require draining unrelated Runs first |
-| Same configured capacity during reclamation and cold restart | Original saved data is used, with no larger quota or reseeded fixture; recovery and necessary settlement can make progress within their funded work space |
-| Repeated exhaustion/release cycles plus held-out faults | Repeated recovery converges without leaked grants, growing queues or forgotten lifecycle work |
-| Existing failed writer plus proposed upgrade | Either a proven full transfer of unresolved work and live ownership, or truthful refusal; merely removing preflight must fail the test |
-| Agent creation and affected managed-service consumers | Qualify Agent/Terminal and Capsule consumers with distinct trigger shapes. Connector Host itself owns an independent database under the same host resource pressure; Mote creation depends indirectly on ctxmux. Start/Fork are two triggers, not two managed-service businesses |
+| Fault or transition                                              | Required observable result                                                                                                                                                                                                                                                       |
+| ---------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Temporary open/write/sync failure, with resources later restored | Same owner, Runtime/Run identity and live PID; original debt settles; a second Run can be created without restarting the first                                                                                                                                                   |
+| CANTOPEN caused by an invalid path or wrong ownership            | Exact refusal and retained original state; no empty replacement database or blind retry storm                                                                                                                                                                                    |
+| Failure before spawn versus after spawn; lost reply              | Public original-operation query preserves durable result, actual launch/cleanup and uncertainty separately; no duplicate process launch or input                                                                                                                                 |
+| COMMIT response uncertainty; recovery fails again                | Original data and witness remain; no optimistic success, blind rollback-tail truncation or repeated external effect                                                                                                                                                              |
+| Prolonged shortage with quiet and noisy Runs                     | Bounded debt/memory, fair service, explicit pressure or Gap, accurate durable heads; local debt does not require draining unrelated Runs first                                                                                                                                   |
+| Same configured capacity during reclamation and cold restart     | Original saved data is used, with no larger quota or reseeded fixture; recovery and necessary settlement can make progress within their funded work space                                                                                                                        |
+| Repeated exhaustion/release cycles plus held-out faults          | Repeated recovery converges without leaked grants, growing queues or forgotten lifecycle work                                                                                                                                                                                    |
+| Existing failed writer plus proposed upgrade                     | Either a proven full transfer of unresolved work and live ownership, or truthful refusal; merely removing preflight must fail the test                                                                                                                                           |
+| Agent creation and affected managed-service consumers            | Qualify Agent/Terminal and Capsule consumers with distinct trigger shapes. Connector Host itself owns an independent database under the same host resource pressure; Mote creation depends indirectly on ctxmux. Start/Fork are two triggers, not two managed-service businesses |
 
 Use bounded isolated storage and controlled I/O injection; never fill the user's
 host disk. [SQLite's fault-testing approach](https://www.sqlite.org/testing.html)
