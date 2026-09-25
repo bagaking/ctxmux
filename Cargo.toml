@@ -79,4 +79,4 @@ vte = { path = "third_party/vte" }
 # footprint without disabling debug assertions, overflow checks or symbols.
 # This costs extra compile time for the daemon and its tests.
 [profile.dev.package.ctxmux-daemon]
-opt-level = 1
+opt-level = "s"
