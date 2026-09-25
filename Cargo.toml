@@ -74,3 +74,9 @@ portable-pty = { path = "third_party/portable-pty" }
 # are kept with the source. Global Cargo registry packages remain untouched.
 vt100 = { path = "third_party/vt100" }
 vte = { path = "third_party/vte" }
+
+# The daemon stays resident across development sessions. Optimize its code
+# footprint without disabling debug assertions, overflow checks or symbols.
+# This costs extra compile time for the daemon and its tests.
+[profile.dev.package.ctxmux-daemon]
+opt-level = 1
