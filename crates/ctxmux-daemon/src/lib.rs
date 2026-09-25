@@ -14981,6 +14981,13 @@ mod tests {
         }
         let committed = (block + 10) as u64;
         assert_eq!(output.trim_front_bounded(block + 8, block + 8), block + 8);
+        // A terminal seed at the origin is usable only while a source retains it.
+        assert_eq!(output.terminal_replay_floor(0), Some(0));
+        assert_eq!(output.terminal_replay_floor(1), Some(1));
+        assert_eq!(
+            output.terminal_replay_floor(committed),
+            Some((block + 8) as u64)
+        );
         let replay = output.durable_replay(committed);
         assert_eq!(replay.chunks.len(), 2);
         assert_eq!(replay.chunks[0].start_byte, (block + 8) as u64);
@@ -14990,6 +14997,7 @@ mod tests {
         assert!(!replay.truncated);
 
         let head = output.mark_source_gap();
+        assert_eq!(output.terminal_replay_floor(0), None);
         let replay = output.durable_replay(head);
         assert!(replay.chunks.is_empty());
         assert_eq!(replay.latest_output_bytes, head);
