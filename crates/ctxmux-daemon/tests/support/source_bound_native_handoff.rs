@@ -162,12 +162,24 @@ async fn handoff_output(
     wire: &mut HandoffWire,
     cursor: &mut u64,
     needle: &[u8],
-    require_input: bool,
+    mut expected_input: Option<Value>,
 ) {
-    let mut acknowledged = !require_input;
     let mut bytes = Vec::new();
-    while !acknowledged || !bytes.windows(needle.len()).any(|part| part == needle) {
-        match receive_server_frame(wire, "checking original PTY output").await {
+    while expected_input.is_some() || !bytes.windows(needle.len()).any(|part| part == needle) {
+        let line = receive_server_line(wire, "checking original PTY output").await;
+        let frame: Value = serde_json::from_str(&line).unwrap();
+        if frame["type"] == "command_result" {
+            let receipt = expected_input.take().expect("one Input acknowledgement");
+            assert_eq!(
+                frame,
+                serde_json::json!({
+                    "type": "command_result", "command_id": 1,
+                    "outcome": {"type": "accepted", "receipt": receipt}
+                })
+            );
+            continue;
+        }
+        match serde_json::from_value(frame).unwrap() {
             ServerFrame::Event {
                 event: RunEvent::Output { chunk, .. },
             } => {
@@ -178,19 +190,6 @@ async fn handoff_output(
             ServerFrame::Event {
                 event: RunEvent::ServiceChanged { .. },
             } => {}
-            ServerFrame::CommandResult {
-                command_id,
-                outcome:
-                    ControlOutcome::Accepted {
-                        receipt: ctxmux_protocol::ControlReceipt::Input { range },
-                    },
-            } => {
-                assert_eq!(command_id.get(), 1);
-                assert!(!acknowledged);
-                assert_eq!(range.start_byte, 0);
-                assert_eq!(range.end_byte, HANDOFF_INPUT.len() as u64);
-                acknowledged = true;
-            }
             frame => panic!("original PTY continuity failed: {frame:?}"),
         }
     }
@@ -292,7 +291,19 @@ async fn check_handoff_run(
     )
     .await
     .unwrap();
-    handoff_output(&mut wire, &mut cursor, b"OUT:schema-retains-owner", true).await;
+    // The original v9 image used protocol 22, before physical ranges.
+    let receipt = if runtime.protocol_generation == 22 {
+        serde_json::json!({"type": "input", "written_bytes": HANDOFF_INPUT.len()})
+    } else {
+        serde_json::json!({"type": "input", "range": {"start_byte": 0, "end_byte": HANDOFF_INPUT.len()}})
+    };
+    handoff_output(
+        &mut wire,
+        &mut cursor,
+        b"OUT:schema-retains-owner",
+        Some(receipt),
+    )
+    .await;
     let (_, stopped) = handoff_request(
         daemon,
         runtime,
@@ -379,7 +390,7 @@ async fn qualify_handoff(
         };
         let mut wire = handoff_attach(&daemon, &original, run.id, 0).await;
         let mut cursor = 0;
-        handoff_output(&mut wire, &mut cursor, b"READY", false).await;
+        handoff_output(&mut wire, &mut cursor, b"READY", None).await;
         runs.push((run, wire, cursor));
     }
     let replacement = directory.path().join("next-image");

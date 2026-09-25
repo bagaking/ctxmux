@@ -774,16 +774,19 @@ async fn wait_for_applied_input(client: &Client, id: RunId, expected_byte: u64) 
     .expect("original Input settles before dropping its unread response connection");
 }
 
+async fn receive_server_line(wire: &mut Framed<UnixStream, LinesCodec>, context: &str) -> String {
+    timeout(scaled(Duration::from_secs(5)), wire.next())
+        .await
+        .unwrap_or_else(|_| panic!("timed out while {context}"))
+        .unwrap_or_else(|| panic!("daemon closed while {context}"))
+        .unwrap_or_else(|error| panic!("transport failed while {context}: {error}"))
+}
+
 async fn receive_server_frame(
     wire: &mut Framed<UnixStream, LinesCodec>,
     context: &str,
 ) -> ServerFrame {
-    let line = timeout(scaled(Duration::from_secs(5)), wire.next())
-        .await
-        .unwrap_or_else(|_| panic!("timed out while {context}"))
-        .unwrap_or_else(|| panic!("daemon closed while {context}"))
-        .unwrap_or_else(|error| panic!("transport failed while {context}: {error}"));
-    decode_frame(&line)
+    decode_frame(&receive_server_line(wire, context).await)
         .unwrap_or_else(|error| panic!("invalid server frame while {context}: {error}"))
 }
 
