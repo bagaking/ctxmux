@@ -821,14 +821,16 @@ struct NativeEntry {
     terminal: Option<PendingTerminal>,
 }
 
+fn output_rolled_back(run: &Run) -> bool {
+    matches!(
+        run.output_publication.get(),
+        Some(crate::OutputPublication::RolledBack)
+    )
+}
+
 impl NativeEntry {
     fn close_rolled_back_output_after_reap(&mut self, run: &Run) {
-        if self.output.is_some()
-            && matches!(
-                run.output_publication.get(),
-                Some(crate::OutputPublication::RolledBack)
-            )
-        {
+        if self.output.is_some() && output_rolled_back(run) {
             // No journal can claim this private PTY after rollback and reap.
             run.native_output_closed(None);
             self.output = None;
@@ -2201,6 +2203,11 @@ fn recheck_output(entry: &mut NativeEntry, read_on_admission: bool) -> bool {
             drop(turn);
             run.native_output_pressure(Some(false));
         }
+        Err(_) if output_rolled_back(&run) => {
+            // Poll the original reader even if startup data paused it before
+            // the creation owner proved rollback. No journal will activate.
+            output.pause = None;
+        }
         Err(wait) => {
             output.pause.get_or_insert(OutputPause::Pressure);
             run.native_output_pressure(wait.pressure());
@@ -2291,6 +2298,15 @@ fn read_ready_outputs(
         // A slow export or persistence transition stays local to this Run.
         let (turn, capacity) = match run.try_output_turn() {
             Ok(admitted) => admitted,
+            Err(_) if output_rolled_back(&run) => {
+                // Darwin can wait for unread PTY bytes before making the
+                // child reapable. Only proven rollback permits discarding
+                // private output without a journal or a terminal reply.
+                if !read_output_chunk(&run, &mut output.reader, OUTPUT_READ_BUFFER_BYTES, |_| {}) {
+                    entry.output = None;
+                }
+                continue;
+            }
             Err(wait) => {
                 output.pause = Some(match wait {
                     OutputTurnWait::SharedJournal => OutputPause::ReadableJournal,
@@ -2333,8 +2349,6 @@ fn read_admitted_output(
     turn: NativeOutputTurn<'_>,
     capacity: usize,
 ) -> bool {
-    let mut buffer = [0_u8; OUTPUT_READ_BUFFER_BYTES];
-    let capacity = capacity.min(buffer.len());
     let reply_turn = if run.uses_native_terminal_replies() {
         let Some(reply_turn) = control.try_terminal_reply_turn() else {
             output.pause = Some(OutputPause::Pressure);
@@ -2345,16 +2359,28 @@ fn read_admitted_output(
     } else {
         None
     };
-    match output.reader.read(&mut buffer[..capacity]) {
-        Ok(0) => {
-            drop(reply_turn);
-            run.native_output_closed(None);
+    read_output_chunk(run, &mut output.reader, capacity, |bytes| {
+        output.pending_offer = turn.record(bytes, reply_turn);
+        if let Some(terminal) = terminal {
+            terminal.deadline = Instant::now() + OUTPUT_DRAIN_TIMEOUT;
         }
+    })
+}
+
+// One nonblocking read per ready turn. Release any control and output
+// admission guards before reporting the reader's final state.
+fn read_output_chunk(
+    run: &Run,
+    reader: &mut File,
+    capacity: usize,
+    accept: impl FnOnce(&[u8]),
+) -> bool {
+    let mut buffer = [0_u8; OUTPUT_READ_BUFFER_BYTES];
+    let capacity = capacity.min(buffer.len());
+    let failure = match reader.read(&mut buffer[..capacity]) {
+        Ok(0) => None,
         Ok(read) => {
-            output.pending_offer = turn.record(&buffer[..read], reply_turn);
-            if let Some(terminal) = terminal {
-                terminal.deadline = Instant::now() + OUTPUT_DRAIN_TIMEOUT;
-            }
+            accept(&buffer[..read]);
             return true;
         }
         Err(error)
@@ -2365,18 +2391,18 @@ fn read_admitted_output(
         {
             return true;
         }
-        Err(error) if error.raw_os_error() == Some(Errno::IO.raw_os_error()) => {
-            drop(reply_turn);
-            run.native_output_closed(None);
-        }
-        Err(error) => {
-            drop(reply_turn);
-            run.native_output_closed(Some(&error.to_string()));
-            let _ = crate::diagnostics::record(format_args!(
-                "ctxmuxd PTY read failed for {}: {error}",
-                run.id
-            ));
-        }
+        Err(error) if error.raw_os_error() == Some(Errno::IO.raw_os_error()) => None,
+        Err(error) => Some(error),
+    };
+    drop(accept);
+    if let Some(error) = failure {
+        run.native_output_closed(Some(&error.to_string()));
+        let _ = crate::diagnostics::record(format_args!(
+            "ctxmuxd PTY read failed for {}: {error}",
+            run.id
+        ));
+    } else {
+        run.native_output_closed(None);
     }
     false
 }
