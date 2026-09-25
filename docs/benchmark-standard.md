@@ -11,6 +11,9 @@ this standard for batching, indexing, lossless compression and repeated reads.
 Its [local usage grounding](reviews/replay-storage-usage-grounding.md) informs
 workload selection without becoming a capacity limit or a production SLA.
 
+See the [protocol 32 comparison](reviews/protocol-32-benchmark.md) for measured
+builds, fault timing, shared probes and storage ratios.
+
 ## What a result must establish
 
 | Dimension                  | Measurements                                                                                                    | Independent behavioral evidence                                                                                    |
@@ -139,12 +142,12 @@ separately from the direction of a measured change.
 
 ### Finding severity and release gates
 
-| Level | What qualifies |
-| --- | --- |
-| P00 | Any correctness defect. Examples include lost original bytes, wrong Run identity or exit status, an incorrect input result, broken durability or recovery, or failure to complete a required lifecycle operation for an admitted Run. The same rule applies when a defect first appears at scale. |
-| P0 | Material harm to a primary user workflow where tmux serves the equivalent workload normally, or harmful behavior during normal use. Examples include visible input or reconnect stalls, sustained memory pressure that can stall the host, and uncontrolled writes that can materially harm storage during ordinary use. |
-| P2 | A limit or timing miss seen only in an extreme simulated workload that users are unlikely to encounter, or missing coverage for a critical gate. |
-| P3 | Minor usability issues and documentation defects. |
+| Level | What qualifies                                                                                                                                                                                                                                                                                                           |
+| ----- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| P00   | Any correctness defect. Examples include lost original bytes, wrong Run identity or exit status, an incorrect input result, broken durability or recovery, or failure to complete a required lifecycle operation for an admitted Run. The same rule applies when a defect first appears at scale.                        |
+| P0    | Material harm to a primary user workflow where tmux serves the equivalent workload normally, or harmful behavior during normal use. Examples include visible input or reconnect stalls, sustained memory pressure that can stall the host, and uncontrolled writes that can materially harm storage during ordinary use. |
+| P2    | A limit or timing miss seen only in an extreme simulated workload that users are unlikely to encounter, or missing coverage for a critical gate.                                                                                                                                                                         |
+| P3    | Minor usability issues and documentation defects.                                                                                                                                                                                                                                                                        |
 
 Classify the observed impact. For example, a Run that closes correctly but
 misses a stretch deadline has a P2 timing finding. A Run left behind in
@@ -191,9 +194,9 @@ advantages. Require paired repetitions to distinguish change from variation.
 Report regressions and inconclusive measurements before promoting the
 candidate. Keep the existing fidelity, durability and recovery gates.
 
-| Benchmark build | Source | Linux x86-64 daemon SHA-256 |
-| --- | --- | --- |
-| `0.1.0-bench.1` | `e14a6f3dcae2b658e8bc9450f25cf22bf15f4520` | `50a3516127b78bf1f07d295be328411ed54039b64c8600467a418aa902752fe1` |
+| Benchmark build | Source                                                 | Linux x86-64 daemon SHA-256                                        |
+| --------------- | ------------------------------------------------------ | ------------------------------------------------------------------ |
+| `0.1.0-bench.1` | `e14a6f3dcae2b658e8bc9450f25cf22bf15f4520`             | `50a3516127b78bf1f07d295be328411ed54039b64c8600467a418aa902752fe1` |
 | `0.1.0-bench.2` | Same commit with the Native retirement isolation patch | `c076f6b01232b08a03aba245245f64cab6bd889555707c90e28a7186b3ade497` |
 
 The second build's exact retirement patch SHA-256 is
@@ -217,11 +220,11 @@ In fleet tables, label the older “interaction” row **Probe task start to
 verified reply**. Record three clocks for each probe with the same monotonic
 clock.
 
-| Clock | Start | End |
-| --- | --- | --- |
-| Probe scheduling delay | Scheduled open-loop time | Probe coroutine begins (`sent` in the archive) |
+| Clock                              | Start                                     | End                                                               |
+| ---------------------------------- | ----------------------------------------- | ----------------------------------------------------------------- |
+| Probe scheduling delay             | Scheduled open-loop time                  | Probe coroutine begins (`sent` in the archive)                    |
 | Probe task start to verified reply | Probe coroutine begins, before submission | Control receipt and expected output bytes have both been verified |
-| Scheduled probe to verified reply | Scheduled open-loop time | The same verified completion |
+| Scheduled probe to verified reply  | Scheduled open-loop time                  | The same verified completion                                      |
 
 Compute each distribution from its own per-probe intervals. The task-start
 clock includes submission, any waits after the coroutine starts, PTY fixture
@@ -264,13 +267,13 @@ and switching back to the same Terminal under load. Check the displayed
 history anchor, Run identity and ordered bytes. Record ready and cold views
 separately.
 
-| Reported sample | Evidence |
-| --- | --- |
-| Input to PTY echo | Focused key event to the matching ordered PTY reply. Verify the input application receipt and reply bytes. |
-| Input to visible echo | The same key event to the first compositor frame showing the matching marker in the foreground Terminal. |
-| History scroll and switch | Wheel or switch to the first frame with the expected history position or original Terminal. |
-| Render pressure | Renderer busy fraction over the measurement window and counts of frame intervals longer than 50 ms, with the sample count and frame observation source. |
-| Background history | Offered and completed pages, bytes, queue wait and service time where observable. Count refused, failed and unfinished reads separately. |
+| Reported sample           | Evidence                                                                                                                                                |
+| ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Input to PTY echo         | Focused key event to the matching ordered PTY reply. Verify the input application receipt and reply bytes.                                              |
+| Input to visible echo     | The same key event to the first compositor frame showing the matching marker in the foreground Terminal.                                                |
+| History scroll and switch | Wheel or switch to the first frame with the expected history position or original Terminal.                                                             |
+| Render pressure           | Renderer busy fraction over the measurement window and counts of frame intervals longer than 50 ms, with the sample count and frame observation source. |
+| Background history        | Offered and completed pages, bytes, queue wait and service time where observable. Count refused, failed and unfinished reads separately.                |
 
 Report p50, p95 and p99 for measured latency intervals, with attempted and
 successful sample counts. Attribute an echo to the same input, Run and output
@@ -394,13 +397,13 @@ Use the same Farm host, fixture schedule, retention and durability policy for
 the candidate and the selected baselines. Preserve the original fleet and
 fault cases. Keep the following coverage rows in the qualification report.
 
-| Workload | Disk evidence | Memory evidence |
-| --- | --- | --- |
-| Fixed idle window | After startup and catch-up, record absolute daemon block-write bytes and bytes per second over the declared window. Show maintenance separately when attributed. | Daemon PSS and whole-group memory at the start, end and sampled peak. Report the size of the idle fleet. |
-| Sparse small commits | Keep the offered interval and payload. Report total writes, observed durable-commit count, bytes per commit and time from emission to durable confirmation. Identify any commit-count lower bound. | Daemon and group peaks and post-output floor. |
-| Small interactive workload | Use a declared small count of real Run clients. Include prompt or command bursts, quiet intervals and reconnect. Keep exact input, echo and recovery evidence. | Sample idle, active, reconnect and stop. Report the change per additional Run between matched tiers, with their counts and workload mix. |
-| Sustained output and long normal/chaos | Join same-window committed original bytes with cumulative daemon block writes. Report per-file attribution and store peak or cleanup where measured. Apply the committed-write gate below. | Record daemon and group peak, end and post-close memory at the declared dwell. Retain the trajectory and resource failures. |
-| Repeated load on the same owner | Keep each load and quiet window, startup, maintenance and cleanup separate. Compare the same windows across rounds. | Compare peak and post-stop or reconnect floor after every wave on the original owner. Report growth across waves separately from peak size. |
+| Workload                               | Disk evidence                                                                                                                                                                                      | Memory evidence                                                                                                                             |
+| -------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
+| Fixed idle window                      | After startup and catch-up, record absolute daemon block-write bytes and bytes per second over the declared window. Show maintenance separately when attributed.                                   | Daemon PSS and whole-group memory at the start, end and sampled peak. Report the size of the idle fleet.                                    |
+| Sparse small commits                   | Keep the offered interval and payload. Report total writes, observed durable-commit count, bytes per commit and time from emission to durable confirmation. Identify any commit-count lower bound. | Daemon and group peaks and post-output floor.                                                                                               |
+| Small interactive workload             | Use a declared small count of real Run clients. Include prompt or command bursts, quiet intervals and reconnect. Keep exact input, echo and recovery evidence.                                     | Sample idle, active, reconnect and stop. Report the change per additional Run between matched tiers, with their counts and workload mix.    |
+| Sustained output and long normal/chaos | Join same-window committed original bytes with cumulative daemon block writes. Report per-file attribution and store peak or cleanup where measured. Apply the committed-write gate below.         | Record daemon and group peak, end and post-close memory at the declared dwell. Retain the trajectory and resource failures.                 |
+| Repeated load on the same owner        | Keep each load and quiet window, startup, maintenance and cleanup separate. Compare the same windows across rounds.                                                                                | Compare peak and post-stop or reconnect floor after every wave on the original owner. Report growth across waves separately from peak size. |
 
 Use the [storage contract](replay-storage-benchmark.md) for committed bytes,
 retention and disk-space policy. Cumulative block writes are scoped to the

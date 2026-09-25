@@ -3,6 +3,13 @@
 TypeScript client for one local ctxmux daemon. It has no runtime dependencies
 on Electron, React, an editor, or the Rust implementation.
 
+Use the private `@ctxmux/sdk` 0.1.1 archive with the protocol 32 binaries from
+the same [local artifact set](../../docs/release.md). Read the archive path
+and SHA-256 from `manifest.json` before installing. Hosts that pin a file
+dependency must update both the filename and lockfile integrity.
+See the [upgrade notes](../../docs/releases/0.1.1.md) before connecting to an
+existing Runtime.
+
 ## Connect and start a Run
 
 Use the socket of a running `ctxmuxd`. If you do not already have a Runtime,

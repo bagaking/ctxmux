@@ -1,5 +1,8 @@
 # Local artifact and release boundary
 
+See [0.1.1 release notes](releases/0.1.1.md) for the current product, SDK and
+protocol versions. A local version pin does not publish a release.
+
 ## Current scope
 
 Ctxmux can produce a local, content-addressed consumer set from one clean Git
@@ -111,6 +114,37 @@ The manifest qualifies only its recorded `darwin` or `linux` platform,
 architecture, Rust target, and Unix-socket transport. It is not a universal or
 cross-compiled bundle, installer, compatibility layer, or remote backend.
 
+### Linux runtime compatibility
+
+A Linux x64 manifest identifies the target triple. The build host's linker
+also selects versioned glibc symbols for **both** executables. A consumer
+supporting glibc 2.34 can reject a package built on 2.39 before either program
+prints its version. Even weak references such as `pidfd_spawnp` can introduce
+a version requirement.
+
+Build on a host compatible with the consumer's oldest supported environment.
+Inspect the actual package on Linux with GNU binutils, using the consumer's
+minimum in place of `2.34` below.
+
+```bash
+set -euo pipefail
+minimum=2.34
+for binary in "$package/bin/ctxmux" "$package/bin/ctxmuxd"; do
+  required=$(LC_ALL=C readelf --version-info "$binary" |
+    grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' | sort -Vu | tail -1)
+  printf '%s requires %s\n' "$binary" "$required"
+  test "$(printf '%s\n' "$required" "GLIBC_$minimum" | sort -V | tail -1)" = "GLIBC_$minimum"
+done
+```
+
+This screens direct numeric glibc requirements. Validate the loader and
+transitive libraries on the target hosts as well. Before activating a package,
+run both version commands and exercise start, detach, reconnect, input and
+Stop through the embedding client in a private Runtime. Retain the tested
+manifest and hashes with the host's `getconf GNU_LIBC_VERSION`. If a build
+fails this check, rebuild from the pinned source on a compatible toolchain and
+requalify the resulting files. Keep the existing owner running throughout.
+
 ## Cold replacement across state formats
 
 A consumer qualifies the client protocol, live handoff format and state
@@ -181,25 +215,12 @@ qualify on the same selected package.
 
 ## Required hosted CI evidence
 
-The latest published required run available during the audit is
-[CI run 31722805068](https://github.com/bagaking/ctxmux/actions/runs/31722805068)
-for the original source corresponding to `c46b663686fa3cb867a0184f2bb825bcc7014505`. GitHub's public jobs and check
-annotations establish:
+Qualify the candidate commit on the required macOS and Ubuntu workspace jobs
+and the Ubuntu coverage job. Record the commit, job conclusions, and run URL
+in the release task. The [CI run history](https://github.com/bagaking/ctxmux/actions/workflows/ci.yml)
+shows the commit tested by each run. The [test strategy](testing-strategy.md#gate-topology)
+defines nightly reliability and the release soak.
 
-- macOS 15 installed tmux successfully, then `Check workspace` failed with exit
-  1;
-- Ubuntu 24.04 installed tmux successfully, then `Check workspace` failed with
-  exit 101;
-- Ubuntu coverage installed its toolchain and tmux successfully, then
-  `Check coverage policy` failed with exit 101;
-- the ambient untrusted `aws/tap` and Node 20 action notices were warnings, not
-  the failing steps.
-
-The public API exposes only the step conclusions and generic exit annotations;
-GitHub requires a signed-in identity for the job logs, so a deeper cause cannot
-be reconstructed from public evidence. That run also predates the current local
-Feature commit chain. Local success is not substituted for hosted success: the
-final exact commit is release-qualified only after the required macOS, Ubuntu,
-and coverage jobs run on that same commit and all pass. This task does not have
-authority to push the commit or rerun/publish CI, so the hosted run URL remains
-an explicit final external gate rather than a fabricated green result.
+The [earlier audit](https://github.com/bagaking/ctxmux/actions/runs/31722805068)
+recorded failures in the three required check steps after tmux installation.
+Its annotations reported exit 1 on macOS and exit 101 on both Ubuntu jobs.

@@ -8,6 +8,11 @@ keep running after you close the client.
 You can use it by itself. The daemon and CLI are enough. No Node, no SDK, and
 no editor. Pre-alpha, Unix only. `ctxmux` starts `ctxmuxd` when nothing is listening.
 
+**0.1.1** pairs the CLI, daemon and private TypeScript SDK on protocol 32.
+[Release notes](docs/releases/0.1.1.md) cover local packaging and upgrades.
+Keep a running protocol 31 daemon in place. It cannot transfer live Runs to
+protocol 32.
+
 ## Standalone quick start
 
 ```bash
@@ -78,13 +83,13 @@ During an upgrade, `SIGINT` requests the same cold shutdown if cancellation
 wins the final transfer decision.
 
 After an unexpected daemon exit, a previously running Run recovers as
-interrupted. In persistent mode, an intentional `SIGHUP`
-instead performs an exec-in-place upgrade: the daemon PID, listener, child PID,
+interrupted. In persistent mode, `SIGHUP` requests an exec-in-place
+upgrade. Check the [handoff contract](docs/protocol.md#pre-stable-format-fence)
+before replacing either executable. On a successful handoff, the daemon PID, listener, child PID,
 PTY control, ordered output cursor, and recoverable-Input retry truth continue
-in the incoming image. Existing attachment connections close and reconnect
-from their last observed output cursor. For an older state-directory format,
-check the [format fence](docs/protocol.md#pre-stable-format-fence). Qualify
-offline conversion on a copy before changing a deployment.
+in the incoming image. Existing attachment connections close. Clients can
+reconnect from their last observed output cursor. Qualify any offline
+conversion on a copy before changing a deployment.
 
 ## Configuration: choose persistence, then use the defaults
 
@@ -223,5 +228,6 @@ when the daemon runs with `--state-dir`. Details live in
 - [Architecture](docs/architecture.md) defines owners and recovery guarantees.
 - [Local protocol](docs/protocol.md) specifies client operations and wire behavior.
 - [Roadmap](docs/roadmap.md) lists milestones and their acceptance criteria.
+- [Protocol 32 benchmark results](docs/reviews/protocol-32-benchmark.md) report the measured builds and outstanding limits.
 - [Benchmark standard](docs/benchmark-standard.md#public-terminal-probe-and-desktop-echo) distinguishes shared capture, independent probes, and desktop echo.
 - [Contributing](CONTRIBUTING.md)
