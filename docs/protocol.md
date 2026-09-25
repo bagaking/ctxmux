@@ -1,4 +1,4 @@
-# Local Protocol Generation 31
+# Local Protocol Generation 32
 
 This document describes the currently implemented local daemon boundary. It is
 pre-stable: obsolete contracts are replaced directly rather than preserved with
@@ -126,6 +126,7 @@ The initial availability record is:
 | `native.start`                             |         1 |           1 |
 | `native.list_live`                         |         1 |           1 |
 | `native.terminal_read_position`            |         1 |           1 |
+| `native.terminal_replies`                  |         1 |           1 |
 | `native.foreground_observation`            | 1 (macOS) |   1 (macOS) |
 | `native.input_channel`                     |         1 |           1 |
 | `native.input_range`                       |         1 |           1 |
@@ -533,7 +534,8 @@ same result; another payload or expected cursor with that key returns
 1 MiB of request bytes. It is incarnation-local, not connection-local. A
 planned exec-in-place upgrade carries its complete completed/unknown entries,
 poisoned-lane state, and applied cursor in the validated handoff manifest; a
-cold replacement does not. It evicts only completed results. Clients use a
+cold replacement does not. Only completed results can be evicted. A request
+that cannot fit the ledger even after reclamation leaves them intact. Clients use a
 fresh key for every new logical operation; an exact retry after eviction still
 has an old expected cursor and returns `input_cursor_mismatch` without mutation.
 
@@ -542,7 +544,7 @@ retains that keyed unknown result, and poisons the Input lane. No applied range
 or cursor advance is invented. A cold replacement daemon returns
 `daemon_instance_mismatch`; ctxmux never claims cross-crash exactly-once Input.
 
-Generation 31 requires a frozen `cursor_policy`. With `exact`, the requested
+Generation 32 requires a frozen `cursor_policy`. With `exact`, the requested
 cursor must equal the physical cursor. With `allow_terminal_replies`, only an
 unbroken range of confirmed Native replies on the same Run can move the
 physical start past the requested cursor. A different policy on a retry
@@ -572,8 +574,10 @@ without a retained Native owner has no observable ledger. A retained key
 with a different original baseline returns `input_operation_conflict`.
 The same key on another Run is an independent address. Store the original
 full address before dispatch. A client applying a receipt to its own journal
-checks that the start equals the original expected byte and the range
-length equals the original input byte length. None of the observations grants permission to replay input. Receipt
+checks the Run, key, byte length and original cursor policy. An `exact` range
+must start at the expected byte. With `allow_terminal_replies` it may start
+later under the confirmed-reply rule above. No observation grants permission
+to replay input. Receipt
 retention and planned exec handoff follow the existing ledger contract.
 A terminal Run uses its existing retained incarnation owner, including after
 the durable history registry releases the resident Run payload.
@@ -1040,7 +1044,10 @@ paints one still frame; the protocol and non-interactive attach remain raw.
 ### Native terminal reply ownership
 
 `native.terminal_replies: 1` lets Start select a `RunSpec.terminal_replies`
-profile. Omitting the field keeps presentation ownership, including on
+profile. The Rust and TypeScript clients require capability version 1 or higher
+on the dispatch connection before sending an explicit profile in Start or a
+materialized Level B spec, or querying reply observations. Failure sends no
+business request. Omitting the field keeps presentation ownership, including on
 inherited generation-25 Runs. The profile is immutable. On the original
 live PTY the parser answers seven-bit CSI requests at their exclusive byte
 end in the ordered output stream. Both profiles answer `CSI 5 n` with
@@ -1069,6 +1076,11 @@ input FIFO. Each receipt is pending, applied with the exact half-open input
 range, known not applied, or unknown with any confirmed prefix. The Run's
 control budget, result count and response frame bound retention. A coverage
 gap never authorizes replay or a second reply owner.
+
+Archiving a terminal Run keeps both coverage boundaries and retained outcomes
+even when no input succeeded. Planned exec carries the last confirmed size and
+revision of closed PTYs. The older v20 format provides only the revision for a
+closed PTY, so a missing size stays unknown.
 
 Planned exec preserves settled reply coverage and keyed input alongside the
 live parser, including unfinished sequences and the confirmed geometry at
@@ -1259,13 +1271,13 @@ durable barrier. An upgrade wait that is cancelled or refused restores those
 entries and retains accepted output with its original writer. A SIGINT that
 wins the final gate requests cold shutdown through the restored owners.
 Unconfirmed restoration or a failure after transfer commits is fail-stop.
-The schema-v22 handoff manifest carries the complete established
+The schema-v23 handoff manifest carries the complete established
 resource policy, live owners, last acknowledged resize revisions and retained
 terminal Input receipts. A missing or invalid terminal seed leaves the
 acknowledged revision intact for reattachment and subsequent resizes. The
 manifest and every carried descriptor are validated, and manifest/control funding is
-preflighted before extraction. Input payload and complete diagnostics use the
-original aggregate control owner; there are no handoff-only transfer quotas.
+preflighted before extraction. Retained Input and Stop state including diagnostics
+must each fit its original pool. Neither can borrow from the other at transfer.
 An encoded-file budget refusal preserves original Runs and exact applied/unknown
 receipts in the serving image. Known persistence failure rejects upgrade before
 target probing or parking. Cancellation and exec serialize through one final
@@ -1283,7 +1295,7 @@ across exec; ordinary listener republish does not break their accepted streams.
 
 ### Directional handoff qualification
 
-Generation 31 keeps the generation-25 schema-12 store. Its CLI and SDK require
+Generation 32 keeps the generation-25 schema-12 store. Its CLI and SDK require
 an exact generation match on Hello. On a planned exec the original children
 remain live, and old clients must reconnect with a matching SDK.
 
@@ -1293,15 +1305,22 @@ second is the authoritative `ctxmux.handoff-contract.v1` JSON object. Each
 `accepts` entry binds a source `protocol` to its emitted `handoff` format.
 `stateSchema` applies to every entry. `writes` declares the outgoing format.
 
-| Source protocol | Persistent schema | Emitted manifest          | Generation 31 accepts |
+| Source protocol | Persistent schema | Emitted manifest          | Generation 32 accepts |
 | --------------- | ----------------- | ------------------------- | --------------------- |
 | 25              | 12                | ctxmux.daemon-handoff.v20 | Yes                   |
 | 30              | 7                 | ctxmux.daemon-handoff.v20 | No                    |
-| 31              | 12                | ctxmux.daemon-handoff.v22 | Yes                   |
+| 31              | 12                | ctxmux.daemon-handoff.v22 | No                    |
+| 32              | 12                | ctxmux.daemon-handoff.v23 | Yes                   |
+
+Generation 31 images reused v22 for incompatible physical cursor rules.
+Do not hot-swap them with generation 32 in either direction. A target probe
+must exit successfully and close both output streams within two seconds.
+Each stream is bounded by one protocol frame. Truncated declarations fail
+before any live owner is extracted.
 
 For a generation-25 source, installers must establish the actual source
 image, storage generation and target declaration **before** requesting exec.
-The legacy token alone cannot identify the store. Generation 31 requires a
+The legacy token alone cannot identify the store. Generation 32 requires a
 matching target declaration before extracting any Run owner. An absent,
 inconsistent or mismatched declaration refuses only that upgrade. This rules
 out a reverse exec to a generation-25 daemon. Cold rollback also requires
@@ -1450,7 +1469,7 @@ The effective per-Run and shared raw budgets, database/WAL policy and VT limits
 come from the current owner's policy, including handoff-preserved values.
 Database policy is the serving connection's effective SQLite page ceiling, not
 sampled occupancy. Default disk quotas are omitted or `null`; explicit positive
-quotas remain supported by daemon/SDK activation and private schema-v22 handoff.
+quotas remain supported by daemon/SDK activation and private schema-v23 handoff.
 Default replay numbers are the most recently sampled filesystem-funded allowance,
 not reserved bytes or a configured permanent ceiling. Unfunded or unknown
 filesystem observation can yield zero new-write allowance without asserting zero
@@ -1686,7 +1705,7 @@ unrelated panic-hook behavior remains unchanged.
 
 ## Pre-stable format fence
 
-This candidate uses SQLite schema 12 and handoff schema 20. A deployment needs
+This candidate uses SQLite schema 12 and handoff schema 23. A deployment needs
 one exact source/binary/SDK contract and its declared recovery evidence.
 
 An existing store's format is validated before querying current-format columns
