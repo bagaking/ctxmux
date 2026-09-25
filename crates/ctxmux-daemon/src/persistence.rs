@@ -1402,6 +1402,10 @@ impl AppendObserver {
 }
 
 impl PersistenceInner {
+    fn request_output_wake(&self) {
+        self.output_wake_requested.store(true, Ordering::Release);
+    }
+
     /// Send one lifecycle command, then nudge the actor in case it is parked.
     /// Returns whether the command was accepted; a refusal means the actor is
     /// gone, which every caller turns into its own `ActorStopped` disposition.
@@ -1519,7 +1523,7 @@ pub(crate) struct PersistentRun {
     source_gap_after_byte: Arc<AtomicU64>,
 }
 
-/// The committed Run's output observations and same-boot journal share
+/// The original Run's output observations and same-boot journal share
 /// one binding. Keep the two Run-local cursors and borrow the shared
 /// pressure flag and journal through their existing Runtime owner.
 pub(crate) struct OutputBinding {
@@ -1529,8 +1533,26 @@ pub(crate) struct OutputBinding {
 }
 
 impl OutputBinding {
+    pub(crate) fn belongs_to(&self, run: &PersistentRun) -> bool {
+        Arc::ptr_eq(&self.persistence.inner, &run.persistence.inner)
+            && Arc::ptr_eq(&self.committed, &run.durable_head)
+            && Arc::ptr_eq(&self.offered, &run.offered_head)
+    }
+
+    pub(crate) fn epoch(&self) -> &str {
+        &self.persistence.inner.epoch
+    }
+
+    pub(crate) fn request_wake(&self) {
+        self.persistence.inner.request_output_wake();
+    }
+
     pub(crate) fn committed(&self) -> u64 {
         self.committed.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn offered(&self) -> u64 {
+        self.offered.load(Ordering::Acquire)
     }
 
     pub(crate) fn has_capacity_debt(&self) -> bool {
@@ -1538,7 +1560,7 @@ impl OutputBinding {
             .inner
             .capacity_pressure
             .load(Ordering::Acquire)
-            && self.offered.load(Ordering::Acquire) > self.committed()
+            && self.offered() > self.committed()
     }
 
     pub(crate) fn published(&self) -> &Mutex<crate::published_output::PublishedOutput> {
@@ -1669,10 +1691,6 @@ impl PersistentRun {
     #[cfg(test)]
     pub(crate) fn durable_head(&self) -> u64 {
         self.durable_head.load(Ordering::Acquire)
-    }
-
-    pub(crate) fn output_epoch(&self) -> &str {
-        &self.persistence.inner.epoch
     }
 
     /// The byte offset the next replay must start at.
@@ -1899,10 +1917,7 @@ impl PersistentRun {
     }
 
     pub(crate) fn request_output_wake(&self) {
-        self.persistence
-            .inner
-            .output_wake_requested
-            .store(true, Ordering::Release);
+        self.persistence.inner.request_output_wake();
     }
 
     pub(crate) fn queue_has_room(&self) -> bool {
@@ -6056,18 +6071,35 @@ impl StateStore {
             let mut output = mutex_lock(&self.published_output);
             let owners: Vec<_> = output
                 .recovered_runs()
-                .map(|(id, epoch)| (id, epoch.to_owned()))
+                .map(|(id, epoch, private)| (id, epoch.to_owned(), private))
                 .collect();
             let mut recovered = Vec::new();
-            for (id, epoch) in owners {
-                let original_epoch: String = self
+            for (id, epoch, private) in owners {
+                let original_epoch: Option<String> = self
                     .connection
                     .query_row(
                         "SELECT source_epoch FROM runs WHERE id=?1",
                         [id.to_string()],
                         |row| row.get(0),
                     )
+                    .optional()
                     .map_err(|error| PersistenceError::database_at(&self.connection, error))?;
+                let Some(original_epoch) = original_epoch else {
+                    if private
+                        && !self.live_set.contains(&id)
+                        && reclaim::owner_binding(&self.connection, id)?
+                            == reclaim::ReplayBinding::Missing
+                    {
+                        // Startup owns the original store lock and verified
+                        // catalogue. Without either original row, only a
+                        // private capture can be an aborted creation.
+                        output.confirm(id, u64::MAX);
+                        continue;
+                    }
+                    return Err(PersistenceError::Corrupt(format!(
+                        "shared output has no retained owner for Run {id}"
+                    )));
+                };
                 if original_epoch != epoch {
                     return Err(PersistenceError::Corrupt(format!(
                         "shared output belongs to a different incarnation of Run {id}"

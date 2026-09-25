@@ -1,4 +1,5 @@
 use super::creation::creation_hook;
+use super::creation_recovery::expect_private_output;
 use super::*;
 use crate::persistence::ActorLossPoint;
 
@@ -129,6 +130,7 @@ async fn owner_loss_case(loss: Option<ActorLossPoint>, point: CreationHookPoint)
             process_exists(original.info().pid.unwrap()),
             "lost publication preserves its original child"
         );
+        expect_private_output(original, b"ready\n").await;
     }
     for _ in 0..3 {
         assert!(matches!(
@@ -242,18 +244,26 @@ async fn owner_loss_case(loss: Option<ActorLossPoint>, point: CreationHookPoint)
     }
     persistence.assert_exclusive_owner();
     drop(persistence);
-    let (_cold, recovered) = Persistence::open(&state).unwrap();
+    let (cold, recovered) = Persistence::open(&state).unwrap();
     let saved_original = recovered.iter().find(|saved| saved.operation_key == key);
     if matches!(loss, None | Some(ActorLossPoint::AfterStartCommit)) {
-        assert_eq!(
-            saved_original.unwrap().info.id,
-            original_identity.unwrap().id
-        );
+        let saved = saved_original.unwrap();
+        assert_eq!(saved.info.id, original_identity.as_ref().unwrap().id);
+        assert_eq!(replay_bytes(&saved.replay.chunks), b"ready\n");
     } else {
         assert!(
             saved_original.is_none(),
             "an uncommitted original has no invented durable Run"
         );
+        if let Some(original) = original_identity {
+            let binding = cold.recovered_run(0, 0).output_binding();
+            assert!(
+                !mutex_lock(binding.published())
+                    .recovered_runs()
+                    .any(|(id, _, _)| id == original.id),
+                "exact Old returns the original private journal credit"
+            );
+        }
     }
     for run in [&first, &second] {
         let saved = recovered

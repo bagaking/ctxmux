@@ -637,12 +637,22 @@ The important guarantees are behavioral, not implied by lock types.
   Runtime and Run identities authorize recovering the contiguous suffix into
   the existing replay path. The actor settles that suffix through the same
   disk batches and releases shared credit only after confirmed settlement.
-  Shared pages vanish on host reboot.
+  Shared pages vanish on host reboot. An ordinary confirmed creation keeps its
+  PTY reader parked until Registry publication activates its durable binding.
   The actor [batches Appends](architecture/small-output-persistence-batching.md)
   before opening a store transaction. Live output publication proceeds independently.
   Lifecycle wakeups, FIFO barriers, and shutdown end collection early. Payload
   sync and SQLite `FULL` commit still own durable cursor advancement; storage
   stalls or retries can extend durable lag beyond the collection window.
+- When a physical Start or Fork loses its COMMIT result or its confirmed
+  publication unwinds, its original PTY may need to drain before the child can
+  exit. The staged binding funds those bytes through the same hot allowance
+  and journal under the original Run ID and epoch. Private capture leaves the
+  offered and committed cursors unchanged. Attach and Append require the
+  original Registry publication. Same-boot recovery matches sealed bytes to
+  the exact retained row and epoch. If the original store proves both the Run
+  row and replay owner absent, it returns only private journal slots. Missing
+  or inconsistent ownership for ordinary retained output fails startup.
 - Persistence-capable activation, output recording, and native terminal
   publication serialize through one daemon-private per-Run transition gate,
   then acquire output, state, and persistence in that order for short snapshots.

@@ -30,6 +30,9 @@ const RUN_ID: usize = 16;
 const EPOCH: usize = 52;
 const SLOT_HEADER: usize = 88;
 const SLOT_SIZE: usize = SLOT_HEADER + OUTPUT_READ_BUFFER_BYTES;
+// A sealed length uses at most one read buffer. Its high bit distinguishes
+// bytes captured before publication from an ordinary retained Run tail.
+const PRIVATE_SLOT: u64 = 1 << 63;
 
 // Reuse settled pages across short interactive gaps. This is a one-shot
 // retirement deadline on the original actor; no periodic idle wake is needed.
@@ -40,6 +43,7 @@ struct Slot {
     index: usize,
     start: u64,
     len: usize,
+    private: bool,
 }
 
 impl Slot {
@@ -180,16 +184,19 @@ impl PublishedOutput {
                 index,
                 start: 0,
                 len: 0,
+                private: false,
             };
             let location = slot.offset();
-            let size = memory.load_cursor(location);
-            if size == 0 {
+            let seal = memory.load_cursor(location);
+            if seal == 0 {
                 self.free.push(index);
                 continue;
             }
+            let size = seal & !PRIVATE_SLOT;
+            slot.private = seal & PRIVATE_SLOT != 0;
             slot.len = usize::try_from(size)
                 .ok()
-                .filter(|size| *size <= OUTPUT_READ_BUFFER_BYTES)
+                .filter(|size| (1..=OUTPUT_READ_BUFFER_BYTES).contains(size))
                 .ok_or(ErrorKind::InvalidData)?;
             slot.start = memory.load_cursor(location + START);
             if slot.start.checked_add(size).is_none() {
@@ -216,11 +223,11 @@ impl PublishedOutput {
                 .slots
                 .iter()
                 .zip(tail.slots.iter().skip(1))
-                .all(|(left, right)| left.end() == right.start)
+                .all(|(left, right)| left.end() == right.start && (left.private || !right.private))
             {
                 return Err(io::Error::new(
                     ErrorKind::InvalidData,
-                    "shared output slots cross an unproved byte range",
+                    "shared output slots cross an unproved byte or publication range",
                 ));
             }
         }
@@ -257,7 +264,14 @@ impl PublishedOutput {
         self.last_funding_error.replace(token) != Some(token)
     }
 
-    pub(crate) fn publish(&mut self, run: RunId, epoch: &str, start: u64, bytes: &[u8]) {
+    pub(crate) fn publish(
+        &mut self,
+        run: RunId,
+        epoch: &str,
+        start: u64,
+        bytes: &[u8],
+        private: bool,
+    ) {
         assert!(bytes.len() <= OUTPUT_READ_BUFFER_BYTES);
         if bytes.is_empty() {
             return;
@@ -287,6 +301,7 @@ impl PublishedOutput {
                 index,
                 start,
                 len: 0,
+                private,
             };
             memory.store_cursor(slot.offset() + START, start);
             memory.write_bytes(slot.offset() + RUN_ID, run.to_string().as_bytes());
@@ -298,7 +313,28 @@ impl PublishedOutput {
         assert!(slot.len + bytes.len() <= OUTPUT_READ_BUFFER_BYTES);
         memory.write_bytes(slot.offset() + SLOT_HEADER + slot.len, bytes);
         slot.len += bytes.len();
-        memory.store_cursor(slot.offset(), slot.len as u64);
+        slot.private &= private;
+        memory.store_cursor(
+            slot.offset(),
+            slot.len as u64 | if slot.private { PRIVATE_SLOT } else { 0 },
+        );
+    }
+
+    pub(crate) fn mark_committed(&mut self, run: RunId) {
+        let Some(slot) = self
+            .runs
+            .get_mut(&run)
+            .and_then(|tail| tail.slots.back_mut())
+        else {
+            return;
+        };
+        // Confirmations retire only prefixes, so the final slot carries the
+        // committed-owner witness until all pre-publication bytes settle.
+        slot.private = false;
+        self.memory
+            .as_mut()
+            .expect("a sealed slot owns the mapping")
+            .store_cursor(slot.offset(), slot.len as u64);
     }
 
     pub(crate) fn confirm(&mut self, run: RunId, head: u64) {
@@ -351,10 +387,14 @@ impl PublishedOutput {
         }
     }
 
-    pub(crate) fn recovered_runs(&self) -> impl Iterator<Item = (RunId, &str)> {
-        self.runs
-            .iter()
-            .map(|(id, tail)| (*id, tail.epoch.as_str()))
+    pub(crate) fn recovered_runs(&self) -> impl Iterator<Item = (RunId, &str, bool)> {
+        self.runs.iter().map(|(id, tail)| {
+            (
+                *id,
+                tail.epoch.as_str(),
+                tail.slots.iter().all(|slot| slot.private),
+            )
+        })
     }
 
     pub(crate) fn chunks(&self, run: RunId, after: u64) -> io::Result<Vec<OutputChunk>> {
@@ -420,7 +460,7 @@ mod tests {
         let name = writer.name.clone();
         assert!(SharedMemory::open(&name).unwrap().is_none());
         assert_eq!(writer.reserve(run, 8).unwrap(), OUTPUT_READ_BUFFER_BYTES);
-        writer.publish(run, &epoch, 8, b"published-tail");
+        writer.publish(run, &epoch, 8, b"published-tail", false);
 
         // An owner can die after copying bytes but before completing its
         // release cursor. Also leave an old, already-committed overlap in the
@@ -429,6 +469,7 @@ mod tests {
             start: 8,
             index: 0,
             len: 14,
+            private: false,
         };
         writer
             .memory
@@ -442,7 +483,7 @@ mod tests {
                 .unwrap();
         assert_eq!(
             reader.recovered_runs().collect::<Vec<_>>(),
-            [(run, epoch.as_str())]
+            [(run, epoch.as_str(), false)]
         );
         let suffix = reader.chunks(run, 18).unwrap();
         assert_eq!(suffix.len(), 1);
@@ -454,5 +495,43 @@ mod tests {
         let retired_at = reader.idle_since.unwrap() + EMPTY_MAPPING_REUSE;
         assert!(reader.idle_retirement(retired_at).is_none());
         assert!(SharedMemory::open(&name).unwrap().is_none());
+    }
+
+    #[test]
+    fn cold_store_keeps_ordinary_or_promoted_output_when_the_run_row_is_missing() {
+        for private in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let state = directory.path().join("state");
+            let (writer, _) = crate::Persistence::open(&state).unwrap();
+            let runtime = writer.runtime_id();
+            let binding = writer.recovered_run(0, 0).output_binding();
+            let run = RunId::new();
+            let through = {
+                let mut output = crate::mutex_lock(binding.published());
+                let mut start = 0;
+                if private {
+                    output.reserve(run, start).unwrap();
+                    let prefix = [b'p'; OUTPUT_READ_BUFFER_BYTES];
+                    output.publish(run, binding.epoch(), start, &prefix, true);
+                    start += prefix.len() as u64;
+                }
+                output.reserve(run, start).unwrap();
+                output.publish(run, binding.epoch(), start, b"original bytes", private);
+                if private {
+                    output.mark_committed(run);
+                }
+                start
+            };
+            drop(binding);
+            drop(writer);
+            let result = crate::Persistence::open(&state);
+            let mut journal =
+                PublishedOutput::open(&state, runtime, OUTPUT_READ_BUFFER_BYTES as u64).unwrap();
+            let bytes = journal.chunks(run, through).unwrap();
+            journal.confirm(run, u64::MAX);
+            drop(journal);
+            assert!(matches!(result, Err(crate::PersistenceError::Corrupt(_))));
+            assert_eq!(bytes[0].data, b"original bytes");
+        }
     }
 }

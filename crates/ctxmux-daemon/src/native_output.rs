@@ -3,6 +3,7 @@
 //! Every output/transition/binding unlock wakes a reactor that actually deferred
 //! on that mutex. A turn acquires raw admission before reading a PTY: a busy client
 //! view cannot make this actor read bytes and then wait with an unowned tail.
+use crate::persistence::OutputBinding;
 use crate::{OutputLog, PersistenceMode, PersistentRun, Run, published_output::PublishedOutput};
 use std::sync::{
     Mutex, MutexGuard, TryLockError,
@@ -177,21 +178,25 @@ impl Run {
             .try_owner(&self.output)
             .ok_or(OutputTurnWait::RunOwner)?;
         let persistence = if self.persistence_mode == PersistenceMode::PersistentCapable {
-            self.try_owner(&self.persistence)
-                .ok_or(OutputTurnWait::RunOwner)?
-                .active()
-                .cloned()
+            let publication = self
+                .try_owner(&self.persistence)
+                .ok_or(OutputTurnWait::RunOwner)?;
+            if matches!(
+                &*publication,
+                crate::PersistenceBinding::CommittedPendingActivation {
+                    publication_lost: false,
+                    ..
+                }
+            ) {
+                return Err(OutputTurnWait::RunOwner);
+            }
+            publication.active().cloned()
         } else {
             None
         };
-        let journal_owner = self
-            .durable_output()
-            .map(crate::persistence::OutputBinding::published);
-        if self.persistence_mode == PersistenceMode::PersistentCapable
-            && (persistence.is_none() || journal_owner.is_none())
-        {
-            // The original native activation wakes this reader when the
-            // original Run owns a durable binding.
+        let binding = self.durable_output();
+        if self.persistence_mode == PersistenceMode::PersistentCapable && binding.is_none() {
+            // Staged Start and true rollback own no authorized journal.
             return Err(OutputTurnWait::RunOwner);
         }
         let mut turn = NativeOutputTurn {
@@ -201,8 +206,9 @@ impl Run {
             output,
             _transition: transition,
             persistence,
+            binding,
         };
-        let capacity = turn.reserve(journal_owner)?;
+        let capacity = turn.reserve()?;
         Ok((turn, capacity))
     }
 }
@@ -214,8 +220,9 @@ pub(crate) struct NativeOutputTurn<'a> {
     output: RunOwnerGuard<'a, OutputLog>,
     _transition: Option<RunOwnerGuard<'a, ()>>,
     persistence: Option<PersistentRun>,
+    binding: Option<&'a OutputBinding>,
 }
-impl<'a> NativeOutputTurn<'a> {
+impl NativeOutputTurn<'_> {
     fn protected_from(&self) -> u64 {
         if self.run.persistence_mode == PersistenceMode::MemoryOnly {
             return u64::MAX;
@@ -224,10 +231,7 @@ impl<'a> NativeOutputTurn<'a> {
             .as_ref()
             .map_or(0, PersistentRun::retention_protected_from)
     }
-    fn reserve(
-        &mut self,
-        journal_owner: Option<&'a Mutex<PublishedOutput>>,
-    ) -> Result<usize, OutputTurnWait> {
+    fn reserve(&mut self) -> Result<usize, OutputTurnWait> {
         // Register before observing the committed cursor so a concurrent commit
         // either exposes room here or wakes this original reader after settling.
         if let Some(durable) = &self.persistence
@@ -254,19 +258,16 @@ impl<'a> NativeOutputTurn<'a> {
             durable.request_output_wake();
             capacity = self.read_capacity();
         }
-        let Some(owner) = journal_owner.filter(|_| capacity != 0) else {
+        let Some(binding) = self.binding.filter(|_| capacity != 0) else {
             return Ok(capacity);
         };
-        let durable = self
-            .persistence
-            .as_ref()
-            .expect("an active journal has a durable Run");
+        let owner = binding.published();
         // Reoffer already sealed debt and check local funding before taking
         // the shared journal. Its guard covers the new PTY read and seal.
         let mut journal = if let Some(guard) = self.run.try_owner(owner) {
             guard
         } else {
-            durable.request_output_wake();
+            binding.request_wake();
             self.run
                 .try_owner(owner)
                 .ok_or(OutputTurnWait::SharedJournal)?
@@ -274,7 +275,7 @@ impl<'a> NativeOutputTurn<'a> {
         let capacity = match journal.reserve(self.run.id, self.output.latest_output_bytes()) {
             Ok(available) => {
                 if available == 0 {
-                    durable.request_output_wake();
+                    binding.request_wake();
                 }
                 capacity.min(available)
             }
@@ -318,12 +319,10 @@ impl<'a> NativeOutputTurn<'a> {
         self.journal_unavailable
     }
     pub(crate) fn has_unoffered(&self) -> bool {
-        self.run.persistence_mode == PersistenceMode::PersistentCapable
-            && self.output.latest_output_bytes()
-                > self
-                    .persistence
-                    .as_ref()
-                    .map_or(0, PersistentRun::next_replay_start)
+        // A quiet child can have private startup bytes to reoffer if the
+        // first active Append is refused. Activation wakes the existing lane.
+        self.binding
+            .is_some_and(|binding| self.output.latest_output_bytes() > binding.offered())
     }
     pub(crate) fn record(
         mut self,
@@ -334,12 +333,12 @@ impl<'a> NativeOutputTurn<'a> {
         if let Some(journal) = self.journal.as_mut() {
             journal.publish(
                 run.id,
-                self.persistence
-                    .as_ref()
-                    .expect("published output has a durable Run")
-                    .output_epoch(),
+                self.binding
+                    .expect("sealed output has an original Run")
+                    .epoch(),
                 self.output.latest_output_bytes(),
                 data,
+                self.persistence.is_none(),
             );
         }
         // An actor settlement can now reuse unrelated slots. This Run's new

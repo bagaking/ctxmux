@@ -49,6 +49,28 @@ fn original_pending(manager: &RunManager) -> Arc<Run> {
     Arc::clone(original.pending.run())
 }
 
+pub(super) async fn expect_private_output(run: &Run, expected: &[u8]) {
+    let owner = run.durable_output().expect("original staged journal");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            {
+                let journal = mutex_lock(owner.published());
+                if replay_bytes(&journal.chunks(run.id, 0).unwrap()) == expected {
+                    assert!(journal.recovered_runs().any(|(id, epoch, private)| {
+                        id == run.id && epoch == owner.epoch() && private
+                    }));
+                    assert_eq!(owner.committed(), 0);
+                    assert_eq!(owner.offered(), 0);
+                    return;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("original raw bytes are privately sealed while publication is unavailable");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn unknown_start_old_and_new_settle_original_live_and_terminal_runs() {
     for committed in [false, true] {
@@ -87,7 +109,7 @@ async fn original_start_case(committed: bool, ended: bool) {
     });
     let error = server
         .client
-        .start_with_operation_key(spec, key.clone())
+        .start_with_operation_key(spec.clone(), key.clone())
         .await
         .unwrap_err();
     let ClientError::Protocol {
@@ -139,10 +161,37 @@ async fn original_start_case(committed: bool, ended: bool) {
             "unknown commit never kills the original healthy child"
         );
     }
+    expect_private_output(&original, b"original\n").await;
+    assert!(
+        !manager.registry.try_is_published(identity.id).unwrap(),
+        "private byte capture must leave the original key unpublished"
+    );
+    assert!(server.client.attach(identity.id, 0).await.is_err());
+    assert_eq!(hook.physical_spawn_count(), 2);
     persistence.release_start_commit_probe_for_test();
     let observed = observe_original(&server.client, &key).await;
     assert_eq!((observed.id, observed.pid), (identity.id, identity.pid));
+    let replayed = server
+        .client
+        .start_with_operation_key(spec, key.clone())
+        .await
+        .unwrap();
+    assert_eq!((replayed.id, replayed.pid), (identity.id, identity.pid));
     expect_original_raw(&server.client, &observed, b"original\n").await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while server
+            .client
+            .status(observed.id)
+            .await
+            .unwrap()
+            .durable_output_bytes
+            != Some(b"original\n".len() as u64)
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("original private bytes settle without another write to the PTY");
     if ended {
         assert!(matches!(
             observed.native_service.as_ref().unwrap().input.phase,

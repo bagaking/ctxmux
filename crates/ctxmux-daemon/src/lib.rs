@@ -2095,6 +2095,7 @@ struct PersistentPublicationOwner<'a> {
     manager: &'a RunManager,
     reservation: Option<PublicationReservation>,
     staged: Option<StagedPersistentStart>,
+    committed: Option<PersistentRun>,
     pending: Option<(CreateOperationKey, PendingPublication)>,
     flight: Option<CreationFlight>,
     phase: PersistentPublicationPhase,
@@ -2178,6 +2179,7 @@ impl<'a> PersistentPublicationOwner<'a> {
             manager,
             reservation: Some(reservation),
             staged: Some(staged),
+            committed: None,
             pending: None,
             flight: Some(flight),
             phase: PersistentPublicationPhase::Staged,
@@ -2224,6 +2226,7 @@ impl<'a> PersistentPublicationOwner<'a> {
     ) -> (RunInfo, Option<PersistenceError>) {
         debug_assert_eq!(self.phase, PersistentPublicationPhase::CommittedUnpublished);
         let post_commit_error = committed.post_commit_error;
+        self.committed = Some(committed.durable);
         let pending = &self.pending.as_ref().expect("one original pending Run").1;
         #[cfg(test)]
         if let Some(hook) = &self.manager.creation_hook {
@@ -2233,9 +2236,11 @@ impl<'a> PersistentPublicationOwner<'a> {
             );
             hook.pause_once(CreationHookPoint::PanicAfterPersistentCommit);
         }
-        pending
-            .run()
-            .install_committed_persistence(committed.durable);
+        pending.run().install_committed_persistence(
+            self.committed
+                .take()
+                .expect("one committed durable binding"),
+        );
         #[cfg(test)]
         if let Some(hook) = &self.manager.creation_hook {
             hook.capture_run(
@@ -2260,6 +2265,24 @@ impl<'a> PersistentPublicationOwner<'a> {
     }
 
     fn retain_unknown(&mut self, message: &str) {
+        if self.phase == PersistentPublicationPhase::CommittedUnpublished
+            && let Some((_, pending)) = &self.pending
+        {
+            if let Some(durable) = self.committed.take() {
+                pending.run().enable_private_output(&durable);
+            } else {
+                // Only a lost publisher releases the original reader before
+                // normal activation. A healthy publisher still owns this fence.
+                let run = pending.run();
+                if let PersistenceBinding::CommittedPendingActivation {
+                    publication_lost, ..
+                } = &mut *run.lock_owner(&run.persistence)
+                {
+                    *publication_lost = true;
+                }
+                run.wake_native_output();
+            }
+        }
         let reservation = self
             .reservation
             .take()
@@ -3176,6 +3199,7 @@ impl RunManager {
             manager: self,
             reservation: Some(reservation),
             staged: None,
+            committed: None,
             pending: Some((operation_key, pending)),
             flight: Some(flight),
             phase: PersistentPublicationPhase::CommittedUnpublished,
@@ -3404,6 +3428,14 @@ impl RunManager {
                 durable,
                 receipt,
             }) => {
+                let pending = &publication
+                    .pending
+                    .as_ref()
+                    .expect("one original pending Run")
+                    .1;
+                // A sent Commit has one original owner even when its receipt
+                // is lost. Exact Old resumes that same authorized transaction.
+                pending.run().enable_private_output(&durable);
                 let storage_failure = Some(failure.storage_failure());
                 let failure = failure.into_error();
                 let mut error = persistence_protocol_error(&failure);
@@ -4920,7 +4952,9 @@ impl LiveEventOwner {
     }
 }
 
-/// The private PTY has no durable output owner until the creation transaction settles.
+/// Identifies the Run's original output journal or its confirmed rollback.
+/// A lost publisher can seal private bytes. Normal publication activates
+/// durable appends and public output observations.
 enum OutputPublication {
     Durable(persistence::OutputBinding),
     RolledBack,
@@ -4937,6 +4971,7 @@ enum PersistenceBinding {
     CommittedPendingActivation {
         durable: PersistentRun,
         terminal: Option<RunState>,
+        publication_lost: bool,
     },
     Active(PersistentRun),
 }
@@ -7015,6 +7050,7 @@ impl Run {
         *binding = PersistenceBinding::CommittedPendingActivation {
             durable: persistence,
             terminal: terminal.take(),
+            publication_lost: false,
         };
     }
 
@@ -7041,24 +7077,47 @@ impl Run {
 
     fn bind_durable_output(&self, persistence: &PersistentRun) {
         assert!(
-            self.output_publication
-                .set(OutputPublication::Durable(persistence.output_binding()))
-                .is_ok(),
-            "one committed output owner per Run"
+            matches!(
+                self.output_publication.get_or_init(|| {
+                    OutputPublication::Durable(persistence.output_binding())
+                }),
+                OutputPublication::Durable(output) if output.belongs_to(persistence)
+            ),
+            "one original output owner per Run"
         );
+    }
+
+    fn enable_private_output(&self, persistence: &PersistentRun) {
+        self.bind_durable_output(persistence);
+        if let Some(native) = &self.native_runs {
+            persistence.register_output_wake(native.owner_wake());
+        }
+        self.wake_native_output();
+    }
+
+    fn wake_native_output(&self) {
+        if let Some(native) = &self.native_runs {
+            native.owner_wake().wake_output();
+        }
     }
 
     /// Activate output durability only after the Run and exact key are public.
     fn activate_persistence_after_publication(&self) {
         let _transition = self.lock_owner(&self.persistence_transition);
         let replay = self.lock_owner(&self.output).durable_replay(0);
+        if replay.latest_output_bytes != 0 {
+            let binding = self
+                .durable_output()
+                .expect("published Run has its journal");
+            mutex_lock(binding.published()).mark_committed(self.id);
+        }
         let (persistence, terminal) = {
             let mut binding = self.lock_owner(&self.persistence);
             let (durable, terminal) =
                 match std::mem::replace(&mut *binding, PersistenceBinding::Disabled) {
-                    PersistenceBinding::CommittedPendingActivation { durable, terminal } => {
-                        (durable, terminal)
-                    }
+                    PersistenceBinding::CommittedPendingActivation {
+                        durable, terminal, ..
+                    } => (durable, terminal),
                     PersistenceBinding::Disabled
                     | PersistenceBinding::Pending { .. }
                     | PersistenceBinding::Active(_) => {
