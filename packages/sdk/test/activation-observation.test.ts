@@ -262,14 +262,16 @@ test(
       if (value.selectedRuntime !== undefined && !value.shutdownRequested)
         void fixture.pending.shutdown();
     });
-    const selecting = fixture.pending.wait({ timeoutMs: 5_000 });
-    await fixture.release();
-    await assert.rejects(
-      selecting,
-      (error) =>
-        error instanceof CtxmuxActivationError &&
-        error.code === "readiness_closed",
-    );
+    // Selection can reject before the release marker write resolves.
+    await Promise.all([
+      assert.rejects(
+        fixture.pending.wait({ timeoutMs: 5_000 }),
+        (error) =>
+          error instanceof CtxmuxActivationError &&
+          error.code === "readiness_closed",
+      ),
+      fixture.release(),
+    ]);
     await fixture.pending.shutdown();
   },
 );
