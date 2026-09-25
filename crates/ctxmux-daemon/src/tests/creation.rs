@@ -4230,7 +4230,10 @@ async fn wait_for_unpublished_cleanups(manager: &RunManager, expected: usize) {
         }
     })
     .await
-    .expect("unpublished cleanup accounting reaches the expected count");
+    .unwrap_or_else(|error| {
+        let pending = manager.unpublished_cleanups.wait_until(Instant::now());
+        panic!("expected {expected} unpublished cleanups: {error}; remaining: {pending:?}");
+    });
 }
 
 async fn wait_for_rejected_children_reaped(manager: &RunManager, marker: &std::path::Path) {
