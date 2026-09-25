@@ -1169,6 +1169,20 @@ unavailable tail returns `terminal_read_unavailable`; raw attachment remains
 available. The live owner's reader tokens are ephemeral. The persisted
 checkpoint preserves terminal replay geometry across planned exec.
 
+For an explicit position, the ordered raw tail begins at
+`position.through_byte`. This lets a reader poll the same Run without
+re-consuming the suffix it already applied. The returned checkpoint still
+identifies the original seed, while the replay fence and resize revision
+advance with the poll. A replay marked `truncated` does not authorize the
+reader to manufacture a later position.
+
+The Rust `Client::read_terminal` and TypeScript `CtxmuxClient.readTerminal`
+helpers perform one bounded poll and close the view after the snapshot has
+arrived. They return a next position only for a continuous replay. The
+long-lived `attach_terminal_read` and `attachTerminalRead` APIs remain
+available when a consumer explicitly needs future live events. Neither
+reader API owns terminal replies, and historical replay never writes one.
+
 ## Lifetime and persistent mode
 
 An embedding parent that starts `ctxmuxd` may add `--readiness-fd <fd>`. The

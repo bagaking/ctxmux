@@ -6791,7 +6791,12 @@ impl Run {
             }
         }
         let replay_start = match &terminal {
-            TerminalContinuation::BasicVt { checkpoint, .. } => checkpoint.through_byte,
+            TerminalContinuation::BasicVt { checkpoint, .. } => match view {
+                AttachmentView::TerminalRead {
+                    position: Some(position),
+                } => position.through_byte,
+                _ => checkpoint.through_byte,
+            },
             _ => after_byte,
         };
         // Only the replay reader sees both the hot and the durable window.

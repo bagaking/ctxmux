@@ -22,10 +22,11 @@ use ctxmux_protocol::{
     CommandDisposition, ControlFailure, ControlReceipt, CreateOperationKey, DaemonInstanceId,
     ForkFidelity, ForkPlan, FrameError, InputReceiptKey, InputReceiptObservation, MAX_FRAME_BYTES,
     NATIVE_TERMINAL_REPLY_VERSION, OutputChunk, OutputReplay, PROTOCOL_VERSION, ProtocolError,
-    RUNTIME_CAPABILITY_NATIVE_RECOVERABLE_STOP, RUNTIME_CAPABILITY_NATIVE_TERMINAL_REPLIES,
-    RecoverableInput, RecoverableStop, Request, Response, RunEvent, RunId, RunInfo, RunSignal,
-    RunSpec, RunSummary, RuntimeCapabilityVersionError, RuntimeIdentity, ServerFrame,
-    StopDisposition, StopOperationKey, TerminalSize, TmuxPaneInfo, decode_frame, encode_frame,
+    RUNTIME_CAPABILITY_NATIVE_RECOVERABLE_STOP, RUNTIME_CAPABILITY_NATIVE_TERMINAL_READ_POSITION,
+    RUNTIME_CAPABILITY_NATIVE_TERMINAL_REPLIES, RecoverableInput, RecoverableStop, Request,
+    Response, RunEvent, RunId, RunInfo, RunSignal, RunSpec, RunSummary,
+    RuntimeCapabilityVersionError, RuntimeIdentity, ServerFrame, StopDisposition, StopOperationKey,
+    TerminalReadPosition, TerminalSize, TmuxPaneInfo, decode_frame, encode_frame,
     validate_runtime_capability_version,
 };
 use futures_util::{SinkExt, StreamExt};
@@ -334,6 +335,18 @@ pub struct Client {
     required_capabilities: RuntimeCapabilityRequirements,
     expected_runtime_identity: Option<RuntimeIdentity>,
     foreground_observation_timeout: std::time::Duration,
+}
+
+/// One bounded, on-demand terminal read.
+///
+/// The snapshot contains the ordered replay visible at the requested position.
+/// `next_position` is present only when the replay was continuous. A truncated
+/// snapshot keeps its explicit `replay.truncated` fact and does not manufacture
+/// a cursor past the missing bytes.
+#[derive(Debug)]
+pub struct TerminalReadResult {
+    pub snapshot: AttachedSnapshot,
+    pub next_position: Option<TerminalReadPosition>,
 }
 
 impl Client {
@@ -1247,13 +1260,57 @@ impl Client {
             .await
     }
 
+    /// Attach a terminal reader at the current owner head or an exact saved
+    /// read position.
+    ///
+    /// This remains a live attachment. Use [`Self::read_terminal`] when the
+    /// consumer wants one bounded poll and no retained live event stream.
+    pub async fn attach_terminal_read(
+        &self,
+        id: RunId,
+        position: Option<TerminalReadPosition>,
+    ) -> Result<(Attachment, AttachedSnapshot), ClientError> {
+        self.attach_with_view(
+            id,
+            0,
+            ctxmux_protocol::AttachmentView::TerminalRead { position },
+        )
+        .await
+    }
+
+    /// Poll one terminal reader position and close the live view before return.
+    ///
+    /// The returned replay is ordered raw output after the requested position.
+    /// A `None` `next_position` explicitly means the replay was truncated, so
+    /// the caller must handle that fact before advancing its cursor.
+    pub async fn read_terminal(
+        &self,
+        id: RunId,
+        position: Option<TerminalReadPosition>,
+    ) -> Result<TerminalReadResult, ClientError> {
+        let (attachment, snapshot) = self.attach_terminal_read(id, position).await?;
+        let next_position = Self::terminal_read_next_position(&snapshot);
+        attachment.close();
+        Ok(TerminalReadResult {
+            snapshot,
+            next_position,
+        })
+    }
+
     async fn attach_with_view(
         &self,
         id: RunId,
         after_byte: u64,
         view: ctxmux_protocol::AttachmentView,
     ) -> Result<(Attachment, AttachedSnapshot), ClientError> {
-        let (mut wire, _) = self.connect_for_dispatch().await?;
+        let (mut wire, runtime) = self.connect_for_dispatch().await?;
+        if matches!(view, ctxmux_protocol::AttachmentView::TerminalRead { .. }) {
+            require_capability(
+                &runtime,
+                RUNTIME_CAPABILITY_NATIVE_TERMINAL_READ_POSITION,
+                1,
+            )?;
+        }
         send(
             &mut wire,
             &ClientFrame::Request {
@@ -1290,13 +1347,32 @@ impl Client {
                         truncated: header.replay.truncated,
                     },
                 };
-                receive_replay(
-                    &mut wire,
-                    after_byte,
-                    &mut snapshot,
-                    self.terminal_seed_limits,
-                )
-                .await?;
+                match view {
+                    ctxmux_protocol::AttachmentView::TerminalRead {
+                        position: Some(position),
+                    } => {
+                        receive_replay_from_position(
+                            &mut wire,
+                            after_byte,
+                            position.through_byte,
+                            &mut snapshot,
+                            self.terminal_seed_limits,
+                        )
+                        .await?;
+                    }
+                    _ => {
+                        receive_replay(
+                            &mut wire,
+                            after_byte,
+                            &mut snapshot,
+                            self.terminal_seed_limits,
+                        )
+                        .await?;
+                    }
+                }
+                if let ctxmux_protocol::AttachmentView::TerminalRead { position } = view {
+                    Self::validate_terminal_read_snapshot(id, position, &snapshot)?;
+                }
                 Ok((
                     Attachment::from_wire_with_event_limits(wire, self.attachment_event_limits),
                     snapshot,
@@ -1305,6 +1381,52 @@ impl Client {
             ServerFrame::Error { error } => Err(error.into()),
             _ => Err(ClientError::UnexpectedFrame("expected attached snapshot")),
         }
+    }
+
+    fn validate_terminal_read_snapshot(
+        id: RunId,
+        requested: Option<TerminalReadPosition>,
+        snapshot: &AttachedSnapshot,
+    ) -> Result<(), ClientError> {
+        let ctxmux_protocol::TerminalContinuation::BasicVt { checkpoint, .. } = &snapshot.terminal
+        else {
+            return Err(ClientError::ProtocolContractViolation(
+                "terminal read did not return a verified basic seed",
+            ));
+        };
+        let Some(actual) = checkpoint.read_position else {
+            return Err(ClientError::ProtocolContractViolation(
+                "terminal read omitted its verified read position",
+            ));
+        };
+        let valid = requested.is_none_or(|requested| actual == requested)
+            && (requested.is_some()
+                || (actual.through_byte == snapshot.replay.latest_output_bytes
+                    && actual.resize_revision == snapshot.resize_revision))
+            && checkpoint.run_id == id;
+        if valid {
+            Ok(())
+        } else {
+            Err(ClientError::ProtocolContractViolation(
+                "terminal read changed the requested Run or read position",
+            ))
+        }
+    }
+
+    fn terminal_read_next_position(snapshot: &AttachedSnapshot) -> Option<TerminalReadPosition> {
+        if snapshot.replay.truncated {
+            return None;
+        }
+        let ctxmux_protocol::TerminalContinuation::BasicVt { checkpoint, .. } = &snapshot.terminal
+        else {
+            return None;
+        };
+        let current = checkpoint.read_position?;
+        Some(TerminalReadPosition {
+            seed_id: current.seed_id,
+            through_byte: snapshot.replay.latest_output_bytes,
+            resize_revision: snapshot.resize_revision,
+        })
     }
 
     /// Open an exact native Run input wire without replay or event observation.
@@ -1757,6 +1879,7 @@ fn decode_signal_receipt(
 async fn receive_terminal_seed<S>(
     wire: &mut S,
     after_byte: u64,
+    terminal_after_byte: Option<u64>,
     snapshot: &mut AttachedSnapshot,
     limits: TerminalSeedLimits,
 ) -> Result<u64, ClientError>
@@ -1834,7 +1957,7 @@ where
                 }
             }
         }
-        checkpoint.through_byte
+        terminal_after_byte.unwrap_or(checkpoint.through_byte)
     } else {
         after_byte
     };
@@ -1850,7 +1973,41 @@ async fn receive_replay<S>(
 where
     S: futures_util::Stream<Item = Result<String, LinesCodecError>> + Unpin,
 {
-    let after_byte = receive_terminal_seed(wire, after_byte, snapshot, limits).await?;
+    receive_replay_with_terminal_position(wire, after_byte, None, snapshot, limits).await
+}
+
+async fn receive_replay_from_position<S>(
+    wire: &mut S,
+    after_byte: u64,
+    terminal_after_byte: u64,
+    snapshot: &mut AttachedSnapshot,
+    limits: TerminalSeedLimits,
+) -> Result<(), ClientError>
+where
+    S: futures_util::Stream<Item = Result<String, LinesCodecError>> + Unpin,
+{
+    receive_replay_with_terminal_position(
+        wire,
+        after_byte,
+        Some(terminal_after_byte),
+        snapshot,
+        limits,
+    )
+    .await
+}
+
+async fn receive_replay_with_terminal_position<S>(
+    wire: &mut S,
+    after_byte: u64,
+    terminal_after_byte: Option<u64>,
+    snapshot: &mut AttachedSnapshot,
+    limits: TerminalSeedLimits,
+) -> Result<(), ClientError>
+where
+    S: futures_util::Stream<Item = Result<String, LinesCodecError>> + Unpin,
+{
+    let after_byte =
+        receive_terminal_seed(wire, after_byte, terminal_after_byte, snapshot, limits).await?;
     if snapshot
         .replay
         .chunks

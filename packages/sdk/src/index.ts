@@ -37,6 +37,7 @@ export type {
   ResizeReceipt,
   RunPage,
   RuntimeCapabilityRequirements,
+  TerminalReadResult,
   TerminalSeedLimits,
   SignalReceipt,
   StopReceipt,

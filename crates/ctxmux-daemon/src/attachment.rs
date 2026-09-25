@@ -110,9 +110,12 @@ pub(super) async fn handle_pinned(
         .as_ref()
         .map_or(0, |service| service.revision);
     let replay_start = match &header.terminal {
-        ctxmux_protocol::TerminalContinuation::BasicVt { checkpoint, .. } => {
-            checkpoint.through_byte
-        }
+        ctxmux_protocol::TerminalContinuation::BasicVt { checkpoint, .. } => match view {
+            AttachmentView::TerminalRead {
+                position: Some(position),
+            } => position.through_byte,
+            _ => checkpoint.through_byte,
+        },
         _ => after_byte,
     };
     let mut sent_through_byte = header.replay.latest_output_bytes;
