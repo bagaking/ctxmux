@@ -67,24 +67,29 @@ expect_contains "$ctxmux_cli_help" "Ctrl-b d to detach"
 ctxmux_cli_start_help=$("$ctxmux_cli_bin" --socket "$ctxmux_cli_help_endpoint/ctxmux.sock" start --help)
 expect_contains "$ctxmux_cli_start_help" "<program> [args...]"
 
-"$ctxmux_daemon_bin" --socket "$ctxmux_cli_socket" >"$ctxmux_cli_daemon_log" 2>&1 &
+# Ping can activate a second daemon. Wait for our own listener first.
+ctxmux_cli_ready_file="$ctxmux_cli_tmp/readiness"
+: >"$ctxmux_cli_ready_file"
+"$ctxmux_daemon_bin" --socket "$ctxmux_cli_socket" --readiness-fd 3 \
+  3>"$ctxmux_cli_ready_file" >"$ctxmux_cli_daemon_log" 2>&1 &
 ctxmux_cli_daemon_pid=$!
 
 ctxmux_cli_ready=false
 for _ in $(seq 1 100)
 do
-  if "$ctxmux_cli_bin" --socket "$ctxmux_cli_socket" ping >/dev/null 2>&1
-  then
-    ctxmux_cli_ready=true
-    break
-  fi
   if ! kill -0 "$ctxmux_cli_daemon_pid" 2>/dev/null
   then
     fail "daemon exited before readiness"
   fi
+  if IFS= read -r ctxmux_cli_ready_record <"$ctxmux_cli_ready_file"
+  then
+    ctxmux_cli_ready=true
+    break
+  fi
   sleep 0.02
 done
 [[ $ctxmux_cli_ready == true ]] || fail "daemon did not become ready"
+"$ctxmux_cli_bin" --socket "$ctxmux_cli_socket" ping >/dev/null
 
 ctxmux_cli_runtime=$("$ctxmux_cli_bin" --socket "$ctxmux_cli_socket" runtime)
 ctxmux_cli_runtime_again=$("$ctxmux_cli_bin" --socket "$ctxmux_cli_socket" runtime)
@@ -108,10 +113,14 @@ ctxmux_cli_run=$(
 )
 [[ "$ctxmux_cli_run" =~ ^[0-9a-f-]{36}$ ]] || fail "start returned an invalid Run id: $ctxmux_cli_run"
 CTXMUX_SMOKE_RUNTIME="$ctxmux_cli_runtime" CTXMUX_SMOKE_RUN_ID="$ctxmux_cli_run" \
+  CTXMUX_SMOKE_READY="$ctxmux_cli_ready_record" \
   CTXMUX_SMOKE_GENERATION="$ctxmux_cli_expected_generation" \
   node --input-type=module -e '
     import assert from "node:assert/strict";
     const runtime = JSON.parse(process.env.CTXMUX_SMOKE_RUNTIME);
+    const ready = JSON.parse(process.env.CTXMUX_SMOKE_READY);
+    assert.equal(ready.schema, "ctxmux.daemon-ready.v1");
+    assert.equal(runtime.daemonInstanceId, ready.daemon_instance);
     const runId = process.env.CTXMUX_SMOKE_RUN_ID;
     const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu;
     assert.deepEqual(Object.keys(runtime).sort(), [
@@ -149,6 +158,7 @@ CTXMUX_SMOKE_RUNTIME="$ctxmux_cli_runtime" CTXMUX_SMOKE_RUN_ID="$ctxmux_cli_run"
       "native.recoverable_stop": 1,
       "native.start": 1,
       "native.terminal_read_position": 1,
+      "native.terminal_replies": 1,
       "services.creation_observation": 1,
       "services.storage_observation": 1,
       "tmux.discover": 1,
