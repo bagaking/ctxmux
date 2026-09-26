@@ -1,11 +1,16 @@
 # Where throughput and probe latency changed
 
-At 10,000 Runs the candidate verified the burst faster and the mixed
-stream slower. Including setup reverses both comparisons. The shared
-probe took seconds while another process probing the same daemon took
-hundreds of milliseconds. These measurements do **not** establish a
-general speedup or a release decision. The [candidate public campaign](#candidate-public-campaign)
-failed one cleanup check.
+The candidate completed **34 of 35 cases** across two fleet campaigns
+and one public campaign. All eight fleet cases completed. The
+[public campaign](#candidate-public-campaign) failed one Remove at
+8,192 Runs, so the candidate remains unqualified.
+
+At 10,000 Runs the candidate captured bursts faster and mixed output
+slower in the original normal case. Both rankings reversed in the
+[follow-up fault case](#matched-fleet-follow-up). Including setup
+reversed the rankings within each case too. In both cases the shared
+probe took seconds while a separate process reached the same daemon
+in hundreds of milliseconds.
 
 ## What was measured
 
@@ -104,10 +109,11 @@ timing the producer, daemon and socket reader separately.
 
 ## Why the shared probe took seconds
 
-During the 90-second soak, one event loop read 2,500 streams, decoded
-frames, serialized the trace and checked bytes. The same loop scheduled
-one attached probe per second. A separate process probed another quiet
-Run against the same daemon. Both completed all 90 probes on each build.
+In the original 10,000-Run normal soak, one loop read 2,500 streams for
+90 seconds. It decoded frames, serialized the trace, checked bytes and
+scheduled one attached probe per second. A separate process probed
+another quiet Run against the same daemon. Both completed all 90 probes on
+each build.
 
 Each row decomposes the **one observation at rank 86 of 90** by total
 time. Adding unrelated p95 values would mix requests. Times are in ms.
@@ -190,3 +196,56 @@ observation cannot establish a fix or a relative performance result.
 
 Public campaign inventory SHA-256
 `651c9d82c7f61d10bcf45f0b884b9c09579b7cddea8071e750343b153f2c9def`.
+
+## Matched fleet follow-up
+
+A separate Linux x64 Pod ran the three missing scenarios once on the
+candidate, then once on the bundle. The builds and worker match the
+original campaign. Compare builds within each pair. Fixed order and a
+single observation per build limit what we can infer about regressions.
+
+Burst and mixed rates show **capture / full phase** in MiB/s. The worker
+ran both phases before injecting faults. Probe p95 covers the time from
+scheduled start through verification during the soak. PSS measures daemon
+memory 30 seconds after cleanup.
+
+| Soak         | Build     |          Burst |         Mixed | Shared p95 (ms) | Independent p95 (ms) | Idle PSS (GiB) |
+| ------------ | --------- | -------------: | ------------: | --------------: | -------------------: | -------------: |
+| 10,000 fault | Bundle    |  8.800 / 0.380 | 0.586 / 0.047 |       8,613.446 |              247.137 |          3.647 |
+| 10,000 fault | Candidate |  8.203 / 0.390 | 0.657 / 0.043 |      15,631.725 |              253.335 |          3.706 |
+| 4,000 normal | Bundle    |  9.557 / 1.050 | 0.489 / 0.107 |         981.360 |               50.183 |          8.356 |
+| 4,000 normal | Candidate | 14.717 / 1.296 | 0.426 / 0.121 |         967.346 |               49.179 |          8.623 |
+| 4,000 fault  | Bundle    | 10.239 / 1.220 | 0.417 / 0.117 |       1,022.859 |               48.121 |          8.507 |
+| 4,000 fault  | Candidate | 11.389 / 1.198 | 0.408 / 0.123 |       1,005.139 |               51.891 |          8.674 |
+
+**Throughput at 10,000 Runs.** The candidate saved 2.77 s on burst
+setup but spent 0.32 s longer in capture. Half the views saw their last
+frame by 3.54 s on the bundle and 3.86 s on the candidate. Both final
+verifiers encountered over 2 s of recorder delay by the frame-order
+test. Those lower bounds cannot tell us how much of the difference
+came from recording.
+Mixed capture finished 0.23 s sooner, outweighed by 2.31 s more setup.
+The mixed traces showed no frame inversion above 1 ms.
+
+**Shared latency at 10,000 Runs.** At rank 86 of 90 the bundle waited
+3,385.845 ms for task entry and took another 5,227.601 ms to finish.
+The candidate waited 12,520.605 ms and finished in another 3,111.120 ms.
+During that initial wait the shared loop recorded 358,961 output frames
+and the independent process completed 13 probes. Across all 90 requests,
+scheduling accounted for 89.0% of the increase in **mean** latency.
+The trace locates most of that increase before the client submitted
+input. It cannot isolate service time inside the daemon.
+
+**Long soaks.** Both 4,000-Run cases sustained 1,000 streams for 1,800 s.
+Shared p95 was slightly lower on the candidate in both. Independent p95
+rose in the fault case, and the candidate retained more memory after
+both cleanups. The 10,000-Run soak lasted only 90 s, so these memory
+readings cannot establish a capacity curve.
+
+Each build completed all 3,690 probes on each path. All views matched
+their byte hashes and cursors. Both fault scenarios verified the original
+target and neighbor processes. Each build stopped and removed all 18,000
+Runs on the first attempt, left no children and demonstrated daemon reuse.
+
+Follow-up fleet inventory SHA-256
+`9adaae3eb2dd15feca82d7b2f3e61d1f22e490b203a99f5d56bcdeebc3849572`.
