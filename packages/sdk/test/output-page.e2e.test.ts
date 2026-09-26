@@ -266,3 +266,135 @@ test(
     }
   },
 );
+
+const pageWriter = `
+  process.stdout.write("x".repeat(65556));
+  const lines = require("node:readline").createInterface({ input: process.stdin, terminal: false });
+  lines.on("line", line => {
+    if (line === "first") process.stdout.write("a".repeat(65536) + "!");
+    if (line === "second") process.stdout.write("b".repeat(2048));
+  });
+`;
+
+// One byte remains at the first sampled head. Give the writer a turn before
+// requesting a second page, with a resize at precisely that old head.
+for (const [mode, persistent, hotWindow] of [
+  ["persistent default", true, false],
+  ["persistent bounded", true, true],
+  ["memory bounded", false, true],
+] as const) {
+  test(
+    `a hot page resamples output and equal-byte geometry (${mode})`,
+    { timeout: 15000 },
+    async () => {
+      const directory = await mkdtemp(join(tmpdir(), "cm-delta-"));
+      const socketPath = join(directory, "r");
+      const runtime = await activateRuntime({
+        executable,
+        socketPath,
+        ...(persistent ? { stateDir: join(directory, "state") } : {}),
+        ...(hotWindow
+          ? { resourceLimits: { run_output_bytes: 256 * 1024 } }
+          : {}),
+        requiredCapabilities: { [RUNTIME_CAPABILITY_OUTPUT_PAGE]: 1 },
+      });
+      const client = new CtxmuxClient({
+        socketPath,
+        expectedRuntimeIdentity: runtime.runtime,
+      });
+      try {
+        const run = await client.start(
+          defineRun("sh", {
+            args: [
+              "-c",
+              'stty -echo -opost; exec "$@"',
+              "page-writer",
+              process.execPath,
+              "-e",
+              pageWriter,
+            ],
+          }),
+        );
+        const id = run.id;
+        async function waitForHead(expected: number) {
+          for (let i = 0; i < 300; i++) {
+            const info = await client.status(id);
+            assert.equal(info.pid, run.pid);
+            if (info.latest_output_bytes === expected && info.attachments === 0)
+              return;
+            await delay(5);
+          }
+          assert.fail(
+            `expected original Run at byte ${String(expected)} with no views`,
+          );
+        }
+        try {
+          await waitForHead(65556);
+          const start = (await client.readTerminal(id)).position;
+          assert.ok(start);
+          assert.equal(start.through_byte, 65556);
+          await client.input(id, "first\n");
+          await waitForHead(131093);
+          const first = await client.readTerminalDelta(id, start);
+          assert.ok(first.terminal && first.chunk);
+          assert.equal(first.through_byte, 131093);
+          assert.equal(first.chunk.start_byte, 65556);
+          assert.equal(first.chunk.end_byte, 131092);
+          assert.ok(
+            Buffer.from(first.chunk.data).equals(Buffer.alloc(65536, "a")),
+          );
+          assert.deepEqual(first.terminal.resizes, []);
+          const next = first.terminal.next_position;
+          assert.deepEqual(next, { ...start, through_byte: 131092 });
+          const size = { rows: 29, cols: 73 };
+          await client.resize(id, size);
+          await client.input(id, "second\n");
+          await waitForHead(133141);
+          const second = await client.readTerminalDelta(id, next);
+          assert.ok(second.terminal && second.chunk);
+          assert.equal(second.through_byte, 133141);
+          assert.equal(second.chunk.start_byte, 131092);
+          assert.equal(second.chunk.end_byte, 133141);
+          assert.equal(
+            Buffer.from(second.chunk.data).toString(),
+            "!" + "b".repeat(2048),
+          );
+          assert.deepEqual(second.terminal.resizes, [
+            {
+              size,
+              through_byte: first.through_byte,
+              resize_revision: start.resize_revision + 1,
+            },
+          ]);
+          const applied = second.terminal.next_position;
+          assert.deepEqual(applied, {
+            ...start,
+            through_byte: 133141,
+            resize_revision: start.resize_revision + 1,
+          });
+          const equalHead = { rows: 31, cols: 77 };
+          await client.resize(id, equalHead);
+          const last = await client.readTerminalDelta(id, applied);
+          assert.equal(last.chunk, null);
+          assert.deepEqual(last.terminal?.resizes, [
+            {
+              size: equalHead,
+              through_byte: applied.through_byte,
+              resize_revision: applied.resize_revision + 1,
+            },
+          ]);
+          assert.deepEqual(last.terminal?.next_position, {
+            ...applied,
+            resize_revision: applied.resize_revision + 1,
+          });
+          assert.equal((await client.status(id)).attachments, 0);
+        } finally {
+          await client.stop(await client.prepareStop(id));
+        }
+      } finally {
+        await runtime.shutdown();
+        await rm(directory, { recursive: true, force: true });
+      }
+    },
+  );
+}
