@@ -10,13 +10,14 @@ dependency must update both the filename and lockfile integrity.
 See the [upgrade notes](../../docs/releases/0.1.1.md) before connecting to an
 existing Runtime.
 
-| Goal                                  | Start here                                                                                                                    |
-| ------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
-| Launch or reuse a daemon              | [Activate a local Runtime](#activate-a-local-runtime)                                                                         |
-| Target a known daemon                 | [Inspect and fence the endpoint](#inspect-the-runtime-endpoint)                                                               |
-| Follow a live process                 | [Attach to a Run](#attach-to-a-run)                                                                                           |
-| Handle a lost response                | [Start or Fork](#recover-a-creation-result) · [Input](#recover-a-native-input-result) · [Stop](#recover-a-native-stop-result) |
-| Drive a Run independently of its view | [Ordered Input](#independent-ordered-input)                                                                                   |
+| Goal                                    | Start here                                                                                                                    |
+| --------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
+| Launch or reuse a daemon                | [Activate a local Runtime](#activate-a-local-runtime)                                                                         |
+| Target a known daemon                   | [Inspect and fence the endpoint](#inspect-the-runtime-endpoint)                                                               |
+| Copy bytes or refresh a hidden terminal | [Read without subscribing](#read-without-subscribing)                                                                         |
+| Follow a live process                   | [Attach to a Run](#attach-to-a-run)                                                                                           |
+| Handle a lost response                  | [Start or Fork](#recover-a-creation-result) · [Input](#recover-a-native-input-result) · [Stop](#recover-a-native-stop-result) |
+| Drive a Run independently of its view   | [Ordered Input](#independent-ordered-input)                                                                                   |
 
 ## Connect and start a Run
 
@@ -525,6 +526,86 @@ binding captures the parent Run ID at the start of each fork and observer.
 Attachment evidence retains the attached Run ID for both replay and live output
 even if callers edit their public snapshots. The daemon also rejects an
 invalid raw fork without creating a Run.
+
+## Read without subscribing
+
+Choose the operation by what your client still has. For a live stream,
+[attach](#attach-to-a-run). For a one-shot read, require `output.page`
+version 1 on the connection. An older build can share the same protocol
+generation and lack this capability.
+
+### Copy a fixed interval
+
+Keep the upper bound fixed. A short page can end at a storage boundary.
+Only advance the cursor after the sink accepts the bytes. If a page is
+truncated, report the missing interval and preserve the last good cursor.
+
+```ts
+import {
+  CtxmuxClient,
+  RUNTIME_CAPABILITY_OUTPUT_PAGE,
+  type RunId,
+  type TerminalReadPosition,
+  type TerminalSize,
+} from "@ctxmux/sdk";
+
+const reader = new CtxmuxClient({
+  socketPath: "target/ctxmux.sock",
+  requiredCapabilities: { [RUNTIME_CAPABILITY_OUTPUT_PAGE]: 1 },
+});
+
+async function copyRange(
+  id: RunId,
+  after: number,
+  through: number,
+  write: (offset: number, bytes: Uint8Array) => Promise<void>,
+) {
+  for (;;) {
+    const page = await reader.readOutputRange(id, after, through);
+    if (page.truncated) return { complete: false, after, through };
+    if (!page.chunk) return { complete: true, after, through };
+    await write(after, page.chunk.data);
+    after = page.chunk.end_byte;
+    if (after === through) return { complete: true, after, through };
+  }
+}
+```
+
+### Update a screen you still hold
+
+Apply one page per turn. A resize can arrive at the same byte offset as
+the previous page's end. Process resizes in order even on a byte-empty
+page. This example uses the reader above and a synchronous renderer with
+terminal replies disabled during replay.
+
+```ts
+async function updateScreen(
+  id: RunId,
+  position: TerminalReadPosition,
+  screen: { feed(bytes: Uint8Array): void; resize(size: TerminalSize): void },
+) {
+  const page = await reader.readTerminalDelta(id, position);
+  if (page.truncated || !page.terminal) throw new Error("restore the screen");
+  const bytes = page.chunk?.data ?? new Uint8Array();
+  let cursor = 0;
+  for (const resize of page.terminal.resizes) {
+    const fence = resize.through_byte - page.after_byte;
+    if (cursor < fence) screen.feed(bytes.subarray(cursor, fence));
+    screen.resize(resize.size);
+    cursor = fence;
+  }
+  if (cursor < bytes.length) screen.feed(bytes.subarray(cursor));
+  return page.terminal.next_position;
+}
+```
+
+Save the returned position with the updated screen. Yield before polling
+again. Each call sees a fresh head. If the renderer fails partway through,
+discard the partial screen. Use `attachTerminalRead(id, savedPosition)`
+to restore the last good position. On `terminal_read_unavailable` the
+old position cannot be assumed valid. Surface the discontinuity before
+starting a fresh view. See the [page contract](../../docs/protocol.md#one-shot-output-pages)
+for retention, geometry and cancellation.
 
 ## Attach to a Run
 
