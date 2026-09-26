@@ -10814,9 +10814,16 @@ fn exact_replay_extent_ends_at_the_requested_file_offset() {
         let mut reader = ReplayRangeReader::new(root.path());
         reader.append(name, 16, 16, 20).unwrap();
         assert_eq!(reader.chunks[0].data, [0; 4]);
-        let (_, file, _) = reader.opened.as_mut().unwrap();
-        assert_eq!(file.stream_position().unwrap(), 20);
-        eprintln!("packed suffix={tail} file_range=16..20 read_bytes=4");
+        // A buffered reader can report its logical position after reading
+        // ahead. Inspect the shared file offset through a raw duplicate.
+        let (_, file, _) = reader.opened.as_ref().unwrap();
+        let mut descriptor = File::try_clone(file).unwrap();
+        let end = descriptor.stream_position().unwrap();
+        assert_eq!(end, 20);
+        eprintln!(
+            "packed suffix={tail} file_range=16..{end} read_bytes={}",
+            end - 16
+        );
     }
 }
 
