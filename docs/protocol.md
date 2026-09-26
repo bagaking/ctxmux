@@ -129,8 +129,9 @@ The initial availability record is:
 | `native.start`                             |         1 |           1 |
 | `native.list_live`                         |         1 |           1 |
 | `native.terminal_read_position`            |         1 |           1 |
+| `native.terminal_replies`                  |         5 |           5 |
+| `native.clipboard`                         |         1 |           1 |
 | `output.page`                              |         1 |           1 |
-| `native.terminal_replies`                  |         1 |           1 |
 | `native.foreground_observation`            | 1 (macOS) |   1 (macOS) |
 | `native.input_channel`                     |         1 |           1 |
 | `native.input_range`                       |         1 |           1 |
@@ -1047,11 +1048,12 @@ paints one still frame; the protocol and non-interactive attach remain raw.
 
 ### Native terminal reply ownership
 
-`native.terminal_replies: 1` lets Start select a `RunSpec.terminal_replies`
-profile. The Rust and TypeScript clients require capability version 1 or higher
-on the dispatch connection before sending an explicit profile in Start or a
-materialized Level B spec, or querying reply observations. Failure sends no
-business request. Omitting the field keeps presentation ownership, including on
+Start selects a `RunSpec.terminal_replies` profile before the first PTY byte.
+The Rust and TypeScript clients check `native.terminal_replies` on the dispatch
+connection. Version 1 covers the two string profiles below and reply observation.
+The object profile and host color updates require version 5. This also applies
+to profile selection in a materialized Level B spec. A failed capability check
+sends no business request. Omitting the field keeps presentation ownership, including on
 inherited generation-25 Runs. The profile is immutable. On the original
 live PTY the parser answers seven-bit CSI requests at their exclusive byte
 end in the ordered output stream. Both profiles answer `CSI 5 n` with
@@ -1062,8 +1064,8 @@ end in the ordered output stream. Both profiles answer `CSI 5 n` with
 | `native_dsr_da`        | `CSI ? 1 ; 2 c`                 | Presentation                          |
 | `xterm_sixel_identity` | `CSI ? 62 ; 4 ; 9 ; 22 c`       | `CSI > 0 ; 276 ; 0 c`                 |
 
-An embedding consumer must qualify its presentation identity. Default colors,
-clipboard effects and all other requests remain outside this profile.
+These two profiles leave private cursor reports, string queries and clipboard
+policy to the presentation. A host must qualify its presentation identity.
 Each live `output` event on an opted-in Run can carry ordered absolute
 `terminal_query_end_bytes`. At the physical presentation, cancel each
 owned query by substituting CAN for the last byte. An empty array rules out only queries owned by the selected profile
@@ -1091,6 +1093,101 @@ live parser, including unfinished sequences and the confirmed geometry at
 the exact output watermark. Missing proof, incompatible targets and funding
 pressure refuse the transfer before extraction. Cold restart restores the
 historical Run, with no live input or parser transfer.
+
+#### Native color and query profile
+
+Select `{"xterm_sixel_with_default_colors":{"foreground":[171,205,239],"background":[18,52,86]}}`
+to extend `xterm_sixel_identity`. Each color is an RGB byte triple. The
+original live Run answers even with zero readers. The following operations
+use the original half-open output interval from ESC through completion.
+Each query receipt adds `query_start_byte` to `query_end_byte`.
+
+- `CSI ? 6 n` returns `CSI ? row ; col R` with one-based coordinates.
+- The exact `DCS $ q m ST` returns `DCS 1 $ r 0 m ST` even when styled,
+  matching the selected presentation. Other DECRQSS commands are outside
+  the profile.
+- OSC 10 takes foreground and optionally background. OSC 11 takes background.
+  A slot accepts a hexadecimal color, an empty value to keep it, or `?` to
+  query it. Replies use `OSC 10 ; rgb:rrrr/gggg/bbbb ST` or OSC 11. OSC 110
+  and 111 clear the respective application override.
+
+ST requires both ESC and backslash. OSC also accepts BEL. An incomplete,
+cancelled or discontinuous string cannot authorize an action. An adopted
+live parser can complete a contiguous original prefix across compatible exec.
+A replay or restored display cannot supply this authority.
+
+`set_terminal_default_colors { id, expected_output_byte, colors }` changes
+the host palette only at that output head. A stale request returns
+`output_cursor_mismatch`. The response `terminal_default_colors_set` carries
+`through_byte` and `effective_colors`. Application overrides survive a host
+change. A reset reveals the latest host value. Terminal snapshots expose
+`terminal_default_colors` at the attachment cut.
+
+Use Terminal or TerminalRead for interactive presentation. Apply the live
+`terminal_reply_projection.cancel_bytes` offsets alongside the CSI offsets.
+At each listed absolute byte replace BEL with CAN or insert CAN immediately
+before ESC. Some emulators dispatch on ESC alone. This early cancellation
+affects only the displayed copy. The source cursor always counts original
+bytes. The CLI does this for interactive attach. Browser consumers can use
+`TerminalReplyProjector` from `@ctxmux/sdk/terminal-reply-projector` once per
+ordered stream. On a gap or missing classification, stop live rendering,
+restore with effects disabled and reset the projector. Keep replay inert.
+Raw streams omit string edits and can contain active escape sequences.
+
+#### Exclusive live clipboard writes
+
+`native.clipboard: 1` and the version 5 profile allow an embedding host to
+use `start_with_clipboard { operation_key, spec, clipboard_key }`. The SDK
+provides `clipboardKey()` and `startWithClipboard`. Keep this private UUID
+in the host, outside the spec, renderer and logs. Creation retries must use
+the same key. Ordinary Start and CLI Start grant no clipboard authority.
+
+`open_clipboard { id, clipboard_key }` opens one connection for the original
+Run. A wrong key returns `clipboard_unauthorized`. A concurrent claimant gets
+`clipboard_busy`. The `clipboard_opened.through_byte` cut excludes earlier
+and crossing commands. Only a complete live OSC 52 write beginning at or
+after that cut may be offered. Reads (`?`) produce no action. Views must
+disable local clipboard handlers for this profile, including during replay.
+The daemon never accesses the OS clipboard.
+
+The host receives `clipboard_action` with the original range, selection and
+encoded field, validates the payload and applies its own user policy. Only
+one action can await settlement. Send `clipboard_disposition` with that exact
+range and `applied`, `not_applied` or `unknown`. Wait for `clipboard_settled`
+before reading another. In the SDK use `openClipboard`, `next` and `settle`.
+Disconnect after an offer leaves an unsettled effect unknown. Reopening
+starts at a fresh cut and never redelivers old actions.
+
+`observe_clipboard { id, clipboard_key, range }` returns the retained outcome
+or null, plus `lost_through_byte` for coverage loss. Null never proves that
+an effect is safe to repeat. Funding pressure can retire known receipts or
+end capture with `control_backpressure`. Compatible exec preserves authority
+and receipts, and the host reconnects. Cold restart grants no live channel.
+
+#### When a presentation can suspend parsing
+
+Decide separately for each original live Run. Check the same daemon, Run ID,
+process ID, serving owner and immutable profile on the observed Run. Check the
+actual queries and host actions required by the program. A runtime capability
+describes available operations. It cannot upgrade an existing Run.
+
+| Original Run                              | Coverage during suspension                                                                                                                            |
+| ----------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Presentation-owned or unknown profile     | Keep the presentation owner for any required interaction.                                                                                             |
+| `native_dsr_da` or `xterm_sixel_identity` | Suspend only when the required interaction fits that exact CSI profile.                                                                               |
+| `xterm_sixel_with_default_colors`         | Also covers private CPR, the exact SGR status request and the default-color operations above. Verify host palette updates at the original output cut. |
+| Required OSC 52 writes                    | Additionally require the authorized live host channel, an eligible cut before the command and active policy handling independent of the view.         |
+
+Other DECRQSS commands, mode reports (DECRQM), OSC 4 palette queries, OSC 12
+cursor color and clipboard reads have no reply owner in these extensions.
+A program that requires them or whose requirements are unknown has no general
+suspension guarantee. An empty classifier array cannot establish that guarantee.
+If identity, coverage, policy or the host channel becomes uncertain, withdraw
+the guarantee. Observe outstanding outcomes on the original owner. Never
+reissue a pending or unknown effect. A reconnect covers future complete
+actions only. A replayed output page carries raw bytes, so disable automatic
+answers and clipboard handlers before applying it. Keep input and confirmed
+echo on the same original Run.
 
 ### Live terminal dimensions
 
@@ -1330,7 +1427,7 @@ durable barrier. An upgrade wait that is cancelled or refused restores those
 entries and retains accepted output with its original writer. A SIGINT that
 wins the final gate requests cold shutdown through the restored owners.
 Unconfirmed restoration or a failure after transfer commits is fail-stop.
-The schema-v23 handoff manifest carries the complete established
+The schema-v24 handoff manifest carries the complete established
 resource policy, live owners, last acknowledged resize revisions and retained
 terminal Input receipts. A missing or invalid terminal seed leaves the
 acknowledged revision intact for reattachment and subsequent resizes. The
@@ -1369,7 +1466,12 @@ second is the authoritative `ctxmux.handoff-contract.v1` JSON object. Each
 | 25              | 12                | ctxmux.daemon-handoff.v20 | Yes                   |
 | 30              | 7                 | ctxmux.daemon-handoff.v20 | No                    |
 | 31              | 12                | ctxmux.daemon-handoff.v22 | No                    |
-| 32              | 12                | ctxmux.daemon-handoff.v23 | Yes                   |
+| 32              | 12                | ctxmux.daemon-handoff.v23 | No                    |
+| 32              | 12                | ctxmux.daemon-handoff.v24 | Yes                   |
+
+Generation 32 v24 adds live source ranges, color state and clipboard receipts.
+The previous v23 writer cannot transfer these facts. Keep v23 Runs on their
+original owner. The same Hello generation does not qualify hot replacement.
 
 Generation 31 images reused v22 for incompatible physical cursor rules.
 Do not hot-swap them with generation 32 in either direction. A target probe
@@ -1528,7 +1630,7 @@ The effective per-Run and shared raw budgets, database/WAL policy and VT limits
 come from the current owner's policy, including handoff-preserved values.
 Database policy is the serving connection's effective SQLite page ceiling, not
 sampled occupancy. Default disk quotas are omitted or `null`; explicit positive
-quotas remain supported by daemon/SDK activation and private schema-v23 handoff.
+quotas remain supported by daemon/SDK activation and private schema-v24 handoff.
 Default replay numbers are the most recently sampled filesystem-funded allowance,
 not reserved bytes or a configured permanent ceiling. Unfunded or unknown
 filesystem observation can yield zero new-write allowance without asserting zero

@@ -371,7 +371,7 @@ output owner.
    the upgrade offers outstanding output and waits for the durable barrier. A
    refused barrier or cancelled wait restores those same entries. The final
    cancel/exec gate commits transfer. The outgoing daemon then relinquishes the
-   original handles, clears close-on-exec on the schema-v23 manifest, listener,
+   original handles, clears close-on-exec on the schema-v24 manifest, listener,
    state lock and PTY masters, and calls `execve`.
 5. The incoming image reuses the Runtime ID, daemon instance, listener and state
    lock, reconciles only non-handed-off running rows, re-adopts the live masters
@@ -441,7 +441,15 @@ Contention disarms only that reader until the owner wakes it. Original output
 is retained before derived dispatch. The live parser records classified
 query offsets and submits replies to the existing FIFO before publishing the
 event. A derived parser fault leaves raw output and neighboring Runs available.
+For the color profile the same parser identifies contiguous live ranges.
+It separates display cancellation at ESC from a completed source terminator.
+The PTY owner retains host colors and application overrides. A separate
+Run-local clipboard owner admits one authenticated host at an output cut
+and accounts for pending payloads and settlement receipts. Only the host
+can authorize a system write. A view or a replay never claims an effect.
 The handoff captures the exact lexical and screen state of opted-in Runs.
+Version 24 also carries color state, live provenance and clipboard receipts.
+It cannot exchange live owners with the earlier generation-32 v23 writer.
 It restores all transferred control funding before resuming any reader.
 
 The success vocabulary is deliberately layered:
@@ -874,7 +882,7 @@ Each pool uses the same configured per-pool limit and grows on demand.
 Input traffic cannot consume Stop receipt capacity. Lifecycle operations
 still compete with each other. The separate encoded-file allowance protects
 staging and read memory and is preflighted before ownership extraction.
-The private schema-v23 manifest carries the current listener's pathname
+The private schema-v24 manifest carries the current listener's pathname
 device/inode identity alongside its descriptor. Terminal
 allocation/history/restore and some derived allowances remain unfinished
 resource work. The [source-level defense and configuration audit](reviews/runtime-defense-and-configuration-audit.md)
@@ -941,7 +949,7 @@ the audit reader registers. The serving loop waits for the worker's actual
 before/after-extraction result before the original publication owner may repair
 the endpoint. It never replaces an already prepared listener or uses runtime
 shutdown to cancel an optional upgrade; accepted streams and durable service
-remain owned by the original Runtime. The required schema-v23
+remain owned by the original Runtime. The required schema-v24
 manifest carries both the descriptor and original pathname device/inode. An
 incoming image cannot adopt guard authority from a foreign pathname, even if
 that listener belongs to the same PID. A missing name is republished while the
