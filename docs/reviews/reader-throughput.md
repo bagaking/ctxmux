@@ -66,6 +66,41 @@ time waiting to read the socket.
   (31,050 vs 33,303) for the same 1,319,440 bytes. Late delivery or
   observation of the suffix accounts for most of the longer capture.
 
+### Where recording blocked the burst
+
+The worker timestamps each frame after decoding it. It then awaits the
+lossless recorder **before** checking the bytes or reading the next
+frame on that view. In `FrameSink.write` the only suspension before
+writing the record is the wait for pipe capacity. If a newer frame
+appears earlier in the file, the older frame had to wait at least the
+difference between their timestamps. This is ordering across views.
+Each Run's bytes and cursor were checked in order.
+
+Scan the trace in file order. For each output frame subtract its timestamp
+from the largest timestamp already seen and clamp at zero. Take the
+maximum per Run. The table counts Runs where this lower bound exceeded
+100 ms, a descriptive threshold. The final columns give the bound for
+the Run that finished verification last. Waits across Runs overlap.
+
+| Burst               | Bundle Runs | Candidate Runs | Last verifier, bundle (ms) | Last verifier, candidate (ms) |
+| ------------------- | ----------: | -------------: | -------------------------: | ----------------------------: |
+| 4,000 normal        |           0 |          2,973 |                      41.18 |                        258.58 |
+| 4,000 before faults |           0 |          3,731 |                          0 |                        517.00 |
+| 10,000 normal       |       9,659 |              0 |                   2,467.87 |                             0 |
+
+Before the 4,000-Run faults, **3,605 candidate views stalled on the
+first frame** for over 100 ms each. That delays reading the second
+frame. The recorder therefore contributed to the measured regression.
+The same effect hit the bundle harder at 10,000 Runs. These lower
+bounds cannot be subtracted from the benchmark score to estimate a
+daemon-only rate.
+
+This explanation has limits. Neither mixed arm at 10,000 showed a
+measurable inversion over 1 ms. For the normal 2,000 burst, the last
+output was observed at 420 ms vs 383 ms. Verification finished within
+2 ms of each last observation. Resolving that earlier delay requires
+timing the producer, daemon and socket reader separately.
+
 ## Why the shared probe took seconds
 
 During the 90-second soak, one event loop read 2,500 streams, decoded
