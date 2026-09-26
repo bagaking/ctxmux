@@ -143,3 +143,30 @@ checkpoint, bringing history back into the live viewport, editing its tail and
 resizing again. Matched private dense/sparse workloads compare complete restore
 bytes and geometry, not only visible text. These proofs do not provide aggregate
 daemon funding or qualify the original fleet soak; those remain separate owners.
+
+## Live OSC actions
+
+`Parser::process_with_terminal_actions` follows the original VTE dispatch
+and reports complete live OSCs with absolute half-open byte ranges. It also
+reports existing CSI device queries at their exclusive completion byte.
+OSC 10 accepts foreground and optional background slots. OSC 11 accepts
+only the background slot. Each supplied slot must be empty, a query, or
+a hexadecimal color in `#` or `rgb:` form. An empty slot leaves its color
+alone. OSC 110 and 111 reset their respective slots and accept no nonempty
+argument. A command with additional slots stays outside this ownership
+classification.
+
+OSC 52 recognizes a write with exactly two graphic ASCII fields, the
+selection and encoded data, including empty fields. A data field of `?`
+requests a read and produces no action. The callback borrows the parsed
+fields for the designated consumer's separate payload and authorization
+policy. No host clipboard operation occurs in the parser.
+
+History and restore rebuild the screen and lexical state. Only contiguous
+original live parsing establishes OSC provenance for an action.
+`Parser::native_live_checkpoint` and `Parser::from_native_live_checkpoint`
+preserve established OSC provenance across a handoff of the original PTY at
+the same acknowledged output byte. The decoder checks that provenance against
+the retained lexical state, including a lone ESC and a split string terminator.
+The existing lexical checkpoint API preserves CSI continuation and leaves OSC
+provenance unset.
