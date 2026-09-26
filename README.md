@@ -30,6 +30,17 @@ the resume cursor for the Raw bytes it wrote. Reattach to the same socket to
 read the retained suffix. A terminal view instead opens a fresh presentation.
 See the [CLI attach contract](docs/architecture/choices/008-crossterm-interactive-cli.md).
 
+For a new Native Run that needs terminal answers before any view attaches,
+select a [reply profile](docs/protocol.md#native-color-and-query-profile)
+at Start. Supply the presentation's foreground and background as RGB bytes.
+
+```bash
+target/debug/ctxmux start --terminal-replies '{"xterm_sixel_with_default_colors":{"foreground":[171,205,239],"background":[18,52,86]}}' -- sh
+```
+
+Omitting the option leaves answers to the presentation. The choice lasts
+for the Run. CLI Start grants no clipboard access.
+
 Scripts can use `start --json` or `fork --json` to receive the Run or the original
 typed failure, including available creation and storage facts. A failed database
 transaction can follow a physical launch; follow the
