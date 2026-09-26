@@ -1,0 +1,127 @@
+# Where throughput and probe latency changed
+
+At 10,000 Runs the candidate verified the burst faster and the mixed
+stream slower. Including setup reverses both comparisons. The shared
+probe took seconds while another process probing the same daemon took
+hundreds of milliseconds. These measurements do **not** establish a
+general speedup or a release decision.
+
+## What was measured
+
+One Linux x64 worker ran the bundled build (`8dd279db`), the reader's
+parent (`aea8eab2`) and the candidate (`95e48a6d`) in the same seven-build
+campaign. Each scenario ran once per build. The worker used protocol 32
+directly for these phases. It did not call the TypeScript reader or render
+a desktop. These results apply only to the identified builds. The
+[earlier protocol comparison](protocol-32-benchmark.md) used different
+binaries and timing boundaries.
+
+| Artifact                    | SHA-256                                                            |
+| --------------------------- | ------------------------------------------------------------------ |
+| Bundled daemon              | `aa4c4d10f96b87753c74c553492e18a60e2eb24426ff962c46454247ebf16716` |
+| Parent and candidate daemon | `e2d634b3675e9f6427e5d50746f27ced6b71fccaf2d54c638c54c0d9a21224ec` |
+| Fleet worker                | `fd03eca8d90f71b9d8188e0de4c291b3f656f4298acf9b2b8f2de8787ca6b4eb` |
+| Measurement driver          | `863a2aae722e11e5d52462d1c1b58c3811436c74fdf730807ecb9b419e860219` |
+| Original scale inventory    | `752d65564c740db2e0ae54d6c065ab498dd9d7b6d70b58f0332e936235be3be6` |
+
+## Throughput has two denominators
+
+Setup opens each view, verifies the retained prefix, arms the producer
+and checks its acknowledgement. Capture starts at barrier release and
+ends when the last view verifies its bytes. The full phase includes both.
+Each burst produces 4,096 new payload bytes per Run. In the mixed phase
+every fourth Run produces paced terminal output. The other Runs stay
+quiet. Counts and verified bytes match across the paired arms.
+
+Rates below count only new verified bytes. Positive rate changes favor
+the candidate. Positive setup and capture differences mean it took longer.
+Fault scenarios inject faults **after** these two phases.
+
+|   Runs | Scenario | Phase | Bundle MiB/s, capture | Candidate MiB/s, capture | Capture rate | Setup Δ ms | Capture Δ ms | Full rate |
+| -----: | -------- | ----- | --------------------: | -----------------------: | -----------: | ---------: | -----------: | --------: |
+|  2,000 | Normal   | Burst |                20.399 |                   18.510 |        −9.3% |        −16 |          +39 |     −0.7% |
+|  2,000 | Normal   | Mixed |                 0.252 |                    0.251 |        −0.4% |        −30 |           +4 |     +1.5% |
+|  2,000 | Fault    | Burst |                17.782 |                   13.799 |       −22.4% |        +73 |         +127 |     −4.9% |
+|  2,000 | Fault    | Mixed |                 0.245 |                    0.242 |        −1.3% |       −197 |          +14 |    +10.2% |
+|  4,000 | Normal   | Burst |                13.417 |                   11.735 |       −12.5% |       −877 |         +167 |     +5.5% |
+|  4,000 | Normal   | Mixed |                 0.491 |                    0.416 |       −15.3% |        +48 |         +184 |     −5.5% |
+|  4,000 | Fault    | Burst |                17.578 |                   10.762 |       −38.8% |     +1,550 |         +563 |    −15.9% |
+|  4,000 | Fault    | Mixed |                 0.386 |                    0.419 |        +8.5% |       +144 |         −102 |     −1.0% |
+| 10,000 | Normal   | Burst |                 7.885 |                   10.516 |       +33.4% |     +7,518 |       −1,239 |     −5.7% |
+| 10,000 | Normal   | Mixed |                 0.763 |                    0.631 |       −17.4% |     −1,828 |         +346 |     +5.4% |
+
+Two regressions illustrate where the time went. Frame times below are
+when the client decoded output, relative to release. They include any
+time waiting to read the socket.
+
+- **4,000, burst before faults.** Each arm read 8,000 output frames.
+  Median time to the first frame per Run improved from 431 to 415 ms.
+  Median time to the last frame rose from 720 to 1,138 ms. Half the
+  verification tasks finished by 725 ms on the bundle and 1,401 ms on
+  the candidate. Much of the fleet was still waiting. A single slow
+  final child cannot explain the difference.
+- **10,000, mixed.** The first frame reached half the 2,500 active views
+  at 123 ms on both builds. The p95 time to the last frame rose from
+  1,595 to 1,949 ms. The candidate handled fewer output frames
+  (31,050 vs 33,303) for the same 1,319,440 bytes. Late delivery or
+  observation of the suffix accounts for most of the longer capture.
+
+## Why the shared probe took seconds
+
+During the 90-second soak, one event loop read 2,500 streams, decoded
+frames, serialized the trace and checked bytes. The same loop scheduled
+one attached probe per second. A separate process probed another quiet
+Run against the same daemon. Both completed all 90 probes on each build.
+
+Each row decomposes the **one observation at rank 86 of 90** by total
+time. Adding unrelated p95 values would mix requests. Times are in ms.
+The independent column is a separate distribution.
+
+| Build     | Scheduled to task | Task to socket write | Write to both frames observed | Remaining verification | Shared p95 | Independent p95 |
+| --------- | ----------------: | -------------------: | ----------------------------: | ---------------------: | ---------: | --------------: |
+| Bundle    |         3,302.035 |                0.322 |                     3,037.871 |                266.468 |  6,606.696 |         226.290 |
+| Candidate |         3,320.844 |                0.191 |                     3,523.214 |                165.703 |  7,009.952 |         201.928 |
+
+The candidate scheduled 81 of 90 tasks over a second late. During the
+selected probe's initial wait the shared client recorded 61,573 output
+frames. Seven independent probes started and finished within the same
+7.01-second interval. Three even fit between the shared write and
+completion. The independent observer demonstrates continued service
+elsewhere. It cannot determine when this particular Run replied.
+
+The shared loop's scheduling delay explains much of the **absolute**
+latency. Its difference between the two selected requests is only 19 ms.
+Most of the **increase** occurs between write and observation (+485 ms),
+partly offset by quicker final verification (−101 ms). The trace has no
+server-side send timestamp, so that interval combines runtime service,
+transport and the reader's next opportunity to run. The candidate recorded
+zero pipe drain time and zero increase in CPU quota throttling during
+this case. Neither explains the observed pause.
+
+## How to check the interpretation
+
+1. In each phase divide `verified_new_payload_bytes` by
+   `release_to_verified_seconds` for capture and `seconds` for the full
+   rate. Compare the per-Run `payload_verified_*` completion records with
+   the first and last output frames on each attachment.
+2. Rank successful scheduled probes by `end - intended`. Join the selected
+   sequence to its input, receipt by command ID and matching output bytes.
+   The schedule field `sent` marks task entry. The frame's
+   `submitted_monotonic` marks the socket write. Use the later receipt or
+   echo observation, then the probe's `end`. Check the independent schedule
+   separately.
+3. Keep the identical-daemon control. At 10,000 Runs the parent recorded
+   15.56 s shared p95, including 12.20 s before task entry. This spread
+   with the same executable precludes assigning a stable cost to the SDK
+   change. Separating daemon time from client backlog requires paired
+   server and reader timestamps and repeated, order-balanced measurements.
+
+## Coverage limits
+
+The original scale campaign completed 35 of 56 cells. A frozen build
+had three unapplied Stops at 10,000 Runs, leaving 20 cells unstarted.
+In the separate public campaign the bundle encountered a live output gap
+and a failed reattach during persistent soak. It completed 25 cells,
+failed one and left 55 unstarted. Neither failure belongs to the
+candidate. Keep any follow-up observations separate by worker and workload
+under the [comparison rules](../benchmark-standard.md#routine-comparison-report).
