@@ -53,6 +53,7 @@ mod parser;
 mod row;
 mod screen;
 mod term;
+mod terminal_action;
 
 pub use attrs::Color;
 pub use cell::Cell;
@@ -62,3 +63,4 @@ pub use parser::{
 #[cfg(feature = "native-checkpoint")]
 pub use parser::NativeParserCheckpoint;
 pub use screen::{MouseProtocolEncoding, MouseProtocolMode, Screen};
+pub use terminal_action::{DefaultColorAction, OscAction, TerminalAction};

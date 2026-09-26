@@ -8358,6 +8358,7 @@ impl OutputLog {
                             (XtermSixelIdentity, PrimaryAttributes) => b"\x1b[?62;4;9;22c".to_vec(),
                             (XtermSixelIdentity, SecondaryAttributes) => b"\x1b[>0;276;0c".to_vec(),
                             (NativeDsrDa, SecondaryAttributes) => return None,
+                            (_, vt100::DeviceQuery::PrivateCursorPosition { .. }) => return None,
                         };
                         turn.admit(end_byte, reply);
                         Some(end_byte)

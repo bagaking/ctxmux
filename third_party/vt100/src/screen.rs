@@ -1718,6 +1718,10 @@ impl vte::Perform for Screen {
                         let (row, col) = self.cursor_position();
                         Some(crate::parser::DeviceQuery::CursorPosition { row, col })
                     }
+                    ([b'?'], 'n', Some([6])) => {
+                        let (row, col) = self.cursor_position();
+                        Some(crate::parser::DeviceQuery::PrivateCursorPosition { row, col })
+                    }
                     ([], 'c', None | Some([0])) => {
                         Some(crate::parser::DeviceQuery::PrimaryAttributes)
                     }

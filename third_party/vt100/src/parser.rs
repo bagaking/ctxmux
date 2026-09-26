@@ -1,9 +1,14 @@
+use std::num::NonZeroU64;
+
+use crate::TerminalAction;
+
 /// A query recognized by the actual terminal parser, before any later byte
 /// can change the screen. Cursor coordinates are zero-based.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeviceQuery {
     DeviceStatus,
     CursorPosition { row: u16, col: u16 },
+    PrivateCursorPosition { row: u16, col: u16 },
     PrimaryAttributes,
     SecondaryAttributes,
 }
@@ -13,14 +18,18 @@ pub enum DeviceQuery {
 pub struct Parser {
     parser: vte::Parser,
     screen: crate::screen::Screen,
+    live_origin: vte::LiveOrigin,
 }
 
 /// Exact screen and unfinished lexical state at a Native owner cut.
+/// The live codec also carries terminal string provenance.
 #[cfg(feature = "native-checkpoint")]
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct NativeParserCheckpoint<S = crate::Screen, L = vte::ParserCheckpoint> {
     screen: S,
     lexical: L,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    live_origin: Option<vte::LiveOriginCheckpoint>,
 }
 
 /// A basic VT restore seed, written to a fresh terminal at this source grid.
@@ -83,18 +92,52 @@ impl Parser {
     #[cfg(feature = "native-checkpoint")]
     #[must_use]
     pub fn native_checkpoint(&self) -> Option<impl serde::Serialize + '_> {
-        self.screen.valid_native_geometry().then(|| NativeParserCheckpoint {
-            screen: &self.screen,
-            lexical: self.parser.checkpoint(),
-        })
+        self.native_checkpoint_with_origin(None)
     }
 
-    /// Resume the original parser without dispatching any historical bytes.
+    /// Capture the original live parser and its string provenance at this output cut.
+    #[cfg(feature = "native-checkpoint")]
+    #[must_use]
+    pub fn native_live_checkpoint(&self, output_end: u64) -> Option<impl serde::Serialize + '_> {
+        let origin = self
+            .parser
+            .checkpoint_live_origin(&self.live_origin, output_end)?;
+        self.native_checkpoint_with_origin(Some(origin))
+    }
+
+    #[cfg(feature = "native-checkpoint")]
+    fn native_checkpoint_with_origin(
+        &self,
+        live_origin: Option<vte::LiveOriginCheckpoint>,
+    ) -> Option<impl serde::Serialize + '_> {
+        self.screen
+            .valid_native_geometry()
+            .then(|| NativeParserCheckpoint {
+                screen: &self.screen,
+                lexical: self.parser.checkpoint(),
+                live_origin,
+            })
+    }
+
+    /// Restore the lexical state without dispatching bytes or restoring string provenance.
     #[cfg(feature = "native-checkpoint")]
     #[must_use]
     pub fn from_native_checkpoint(checkpoint: NativeParserCheckpoint) -> Option<Self> {
         let mut parser = Self::from_native_screen_checkpoint(checkpoint.screen)?;
         parser.parser = vte::Parser::from_checkpoint(checkpoint.lexical)?;
+        Some(parser)
+    }
+
+    /// Resume the original live parser after checking the exact output cut.
+    #[cfg(feature = "native-checkpoint")]
+    #[must_use]
+    pub fn from_native_live_checkpoint(
+        mut checkpoint: NativeParserCheckpoint,
+        output_end: u64,
+    ) -> Option<Self> {
+        let origin = checkpoint.live_origin.take()?;
+        let mut parser = Self::from_native_checkpoint(checkpoint)?;
+        parser.live_origin = parser.parser.restore_live_origin(&origin, output_end)?;
         Some(parser)
     }
 
@@ -120,6 +163,7 @@ impl Parser {
         Some(Self {
             parser: vte::Parser::new(),
             screen,
+            live_origin: vte::LiveOrigin::default(),
         })
     }
 
@@ -157,6 +201,12 @@ impl Parser {
     #[must_use]
     pub fn is_ground(&self) -> bool {
         self.parser.is_ground()
+    }
+
+    /// Whether the latest live bytes can still begin or complete an OSC action.
+    #[must_use]
+    pub fn has_pending_live_osc(&self) -> bool {
+        self.parser.has_pending_live_osc(&self.live_origin)
     }
 
     /// Export the supported basic VT state only at a complete parse boundary.
@@ -215,12 +265,16 @@ impl Parser {
         Self {
             parser: vte::Parser::new(),
             screen: crate::screen::Screen::new(crate::grid::Size { rows, cols }, scrollback_len),
+            live_origin: vte::LiveOrigin::default(),
         }
     }
 
     /// Processes the contents of the given byte string, and updates the
     /// in-memory terminal state.
     pub fn process(&mut self, bytes: &[u8]) {
+        if !bytes.is_empty() {
+            self.live_origin = vte::LiveOrigin::default();
+        }
         for byte in bytes {
             self.parser.advance(&mut self.screen, *byte);
         }
@@ -234,6 +288,9 @@ impl Parser {
         mut visit: impl FnMut(usize, DeviceQuery),
     ) {
         self.screen.device_query = None;
+        if !bytes.is_empty() {
+            self.live_origin = vte::LiveOrigin::default();
+        }
         for (offset, byte) in bytes.iter().copied().enumerate() {
             self.parser.advance(&mut self.screen, byte);
             if let Some(query) = self.screen.device_query.take() {
@@ -242,10 +299,81 @@ impl Parser {
         }
     }
 
+    /// Advance contiguous, original live output and report actions at their
+    /// absolute completion positions. String ranges span the introducer to
+    /// the terminator, across live calls. Replay can restore the screen and
+    /// lexical state without supplying live provenance. The caller owns side effects.
+    /// Returns original ESC and BEL positions to cancel in physical views.
+    pub fn process_with_terminal_actions(
+        &mut self,
+        bytes: &[u8],
+        output_start: u64,
+        mut visit: impl FnMut(TerminalAction<'_>),
+    ) -> Vec<u64> {
+        let mut cancels = Vec::new();
+        if bytes.is_empty() {
+            return cancels;
+        }
+        let Some(output_end) = u64::try_from(bytes.len())
+            .ok()
+            .and_then(|len| output_start.checked_add(len))
+        else {
+            self.process(bytes);
+            return cancels;
+        };
+        self.screen.device_query = None;
+        for (output_byte, &byte) in (output_start..output_end).zip(bytes) {
+            // A view can act on ESC before the source has completed ST.
+            // Suppress its copy now. Only the live parser may commit an effect.
+            if matches!(byte, 0x07 | 0x1b)
+                && self.parser.pending_osc().is_some_and(|(command, payload)| {
+                    let code = command.iter().position(|c| *c != b'0').map_or(command, |i| &command[i..]);
+                    code == b"52" || (matches!(code, b"10" | b"11") && payload.contains(&b'?'))
+                })
+            {
+                cancels.push(output_byte);
+            }
+            let position = NonZeroU64::MIN.saturating_add(output_byte);
+            self.parser.advance_tracking_strings(
+                &mut self.screen,
+                byte,
+                position,
+                &mut self.live_origin,
+                |output_range, action| match action {
+                    vte::LiveStringAction::Osc(params) => {
+                        if let Some(action) = crate::terminal_action::classify(params) {
+                            visit(TerminalAction::Osc {
+                                output_range,
+                                action,
+                            });
+                        }
+                    }
+                    vte::LiveStringAction::SgrStatus => {
+                        visit(TerminalAction::SgrStatus { output_range });
+                    }
+                },
+            );
+            if byte == 0x1b && self.parser.has_pending_sgr_terminator(&self.live_origin) {
+                cancels.push(output_byte);
+            }
+            if let Some(query) = self.screen.device_query.take() {
+                visit(TerminalAction::DeviceQuery {
+                    start_output_byte: self.live_origin.escape_start(),
+                    end_output_byte: position.get(),
+                    query,
+                });
+            }
+        }
+        cancels
+    }
+
     /// Apply a contiguous source tail and carry only the unfinished lexical
     /// bytes needed to continue it on a freshly painted terminal. A carry
     /// outside the consumer's storage allowance is unknown until it ends.
     pub fn process_tracking_carry(&mut self, bytes: &[u8], carry: &mut Option<Vec<u8>>) {
+        if !bytes.is_empty() {
+            self.live_origin = vte::LiveOrigin::default();
+        }
         for byte in bytes.iter().copied() {
             match self.parser.advance_tracking_carry(&mut self.screen, byte) {
                 vte::CarryAction::Clear => carry.get_or_insert_with(Vec::new).clear(),
