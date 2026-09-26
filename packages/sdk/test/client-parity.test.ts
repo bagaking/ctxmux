@@ -126,6 +126,7 @@ test(
       "native.list_live": 1,
       "native.terminal_read_position": 1,
       "native.terminal_replies": 1,
+      "output.page": 1,
       ...(process.platform === "darwin"
         ? { "native.foreground_observation": 1 }
         : {}),

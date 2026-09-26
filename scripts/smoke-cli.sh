@@ -159,6 +159,7 @@ CTXMUX_SMOKE_RUNTIME="$ctxmux_cli_runtime" CTXMUX_SMOKE_RUN_ID="$ctxmux_cli_run"
       "native.start": 1,
       "native.terminal_read_position": 1,
       "native.terminal_replies": 1,
+      "output.page": 1,
       "services.creation_observation": 1,
       "services.storage_observation": 1,
       "tmux.discover": 1,
