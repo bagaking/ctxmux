@@ -1782,6 +1782,56 @@ pub struct TerminalReadPosition {
     pub resize_revision: u64,
 }
 
+/// A private, random, per-Run credential retained by the creating host.
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(transparent)]
+pub struct ClipboardKey(#[ts(type = "string")] Uuid);
+
+impl ClipboardKey {
+    /// Generate a new credential using the operating system's random source.
+    #[must_use]
+    pub fn random() -> Self {
+        Self(Uuid::new_v4())
+    }
+
+    /// Whether this credential has the shape of a randomly generated UUID.
+    #[must_use]
+    pub fn is_valid(self) -> bool {
+        self.0.get_version() == Some(uuid::Version::Random)
+            && self.0.get_variant() == uuid::Variant::RFC4122
+    }
+}
+
+impl fmt::Debug for ClipboardKey {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("ClipboardKey(<redacted>)")
+    }
+}
+
+/// Original half-open output range of one complete clipboard control.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ClipboardRange {
+    pub start_byte: u64,
+    pub end_byte: u64,
+}
+
+/// One live write instruction delivered only on the authorized host lane.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ClipboardAction {
+    pub range: ClipboardRange,
+    pub selection: String,
+    pub encoded: String,
+}
+
+/// Host report about the requested side effect, independent of PTY input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum ClipboardOutcome {
+    Applied,
+    NotApplied,
+    Unknown,
+}
+
 /// One contiguous page of an exact output interval, without a subscription.
 /// A truncated page never advances a reader or substitutes a later range.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
