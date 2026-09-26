@@ -2,8 +2,10 @@ import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
 import {
@@ -72,6 +74,140 @@ async function until<T>(read: () => Promise<T | undefined>): Promise<T> {
   assert.fail("isolated PTY condition was not observed");
 }
 
+// The child signals milestones out of band. No viewer or status request
+// drives either query, and a duplicate answer would consume the user's key.
+const detachedQueries = String.raw`
+import os, select, signal, socket, sys, tty
+signal.alarm(8)
+tty.setraw(0)
+witness = socket.socket(socket.AF_UNIX)
+witness.connect(sys.argv[1])
+def expect(data):
+    while data:
+        chunk = os.read(0, len(data))
+        assert chunk and data.startswith(chunk), (data, chunk)
+        data = data[len(chunk):]
+os.write(1, b'Z\x1b[5n')
+expect(b'\x1b[0n')
+os.write(1, b'\x1b[?6')
+assert not select.select([0], [], [], .05)[0]
+os.write(1, b'n')
+if sys.argv[2] == 'legacy':
+    assert not select.select([0], [], [], .12)[0]
+    witness.sendall(b'waiting\n')
+expect(b'\x1b[?1;2R')
+witness.sendall(b'answered\n')
+expect(b'K')
+os.write(1, b'K')
+expect(b'Q')
+`;
+
+async function checkDetachedQueries(
+  client: CtxmuxClient,
+  directory: string,
+  mode: "legacy" | "native",
+) {
+  const path = join(directory, mode + ".sock");
+  const server = createServer();
+  server.listen(path);
+  await once(server, "listening");
+  let witness: Socket | undefined;
+  try {
+    const connected = once(server, "connection", {
+      signal: AbortSignal.timeout(8000),
+    });
+    const run = await client.start({
+      ...defineRun("python3", {
+        args: ["-u", "-c", detachedQueries, path, mode],
+      }),
+      terminal_replies: mode === "legacy" ? "xterm_sixel_identity" : profile,
+    });
+    const [socket] = (await connected) as [Socket];
+    witness = socket;
+    socket.setTimeout(8000, () => socket.destroy());
+    const milestones = createInterface({ input: socket })[
+      Symbol.asyncIterator
+    ]();
+    const observe = async (after: number) =>
+      (await client.observeTerminalReplies(run.id, after)).observation;
+    const range = { start_byte: 4, end_byte: 11 };
+    if (mode === "legacy") {
+      assert.equal((await milestones.next()).value, "waiting");
+      const pending = await observe(5);
+      assert.equal(pending.through_output_byte, 10);
+      assert.deepEqual(pending.replies, []);
+      assert.equal(pending.applied_input_bytes, 4);
+      assert.equal((await client.status(run.id)).attachments, 0);
+      // Only the old profile needs a host to supply the private CPR.
+      assert.deepEqual(
+        (await client.input(run.id, "\x1b[?1;2R")).receipt.range,
+        range,
+      );
+    }
+    assert.equal((await milestones.next()).value, "answered");
+    const before = await observe(0);
+    assert.equal(before.process_id, run.pid);
+    assert.equal(before.through_output_byte, 10);
+    assert.equal(before.applied_input_bytes, 11);
+    assert.equal((await client.status(run.id)).attachments, 0);
+    const first = before.replies[0];
+    assert.equal(first?.query_end_byte, 5);
+    assert.deepEqual(first?.outcome, {
+      state: "applied",
+      applied_range: { start_byte: 0, end_byte: 4 },
+    });
+    const extra =
+      mode === "legacy"
+        ? []
+        : [
+            {
+              query_start_byte: 5,
+              query_end_byte: 10,
+              outcome: { state: "applied", applied_range: range },
+            },
+          ];
+    assert.deepEqual(before.replies.slice(1), extra);
+    assert.deepEqual((await observe(5)).replies, extra);
+
+    const raw = await client.attach(run.id, 0);
+    assert.deepEqual(
+      Buffer.concat(raw.snapshot.replay.chunks.map(({ data }) => data)),
+      Buffer.from("Z\x1b[5n" + privateCpr),
+    );
+    await raw.detach();
+    const view = await client.attachTerminalRead(run.id);
+    try {
+      assert.deepEqual(await observe(0), before);
+      assert.deepEqual((await client.input(run.id, "K")).receipt.range, {
+        start_byte: 11,
+        end_byte: 12,
+      });
+      let event = await view.nextEvent();
+      while (event?.type === "service_changed") event = await view.nextEvent();
+      assert.ok(event?.type === "output");
+      assert.equal(event.chunk.start_byte, 10);
+      assert.deepEqual(Buffer.from(event.chunk.data), Buffer.from("K"));
+      assert.deepEqual(await observe(0), {
+        ...before,
+        through_output_byte: 11,
+        applied_input_bytes: 12,
+      });
+    } finally {
+      await view.detach();
+    }
+    await client.input(run.id, "Q");
+    const exited = await until(async () => {
+      const info = await client.status(run.id);
+      return info.state.type === "exited" ? info.state : undefined;
+    });
+    assert.equal(exited.code, 0);
+    console.log("detached queries", mode, JSON.stringify(before));
+  } finally {
+    witness?.destroy();
+    server.close();
+  }
+}
+
 test(
   "Native handles exactly the declared live private CPR and SGR status requests",
   { timeout: 40000 },
@@ -104,6 +240,9 @@ test(
           }),
           terminal_replies: selected,
         });
+
+      await checkDetachedQueries(client, directory, "legacy");
+      await checkDetachedQueries(client, directory, "native");
 
       const witness = join(directory, "input");
       const run = await start(profile, witness);
