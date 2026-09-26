@@ -35,6 +35,8 @@
 #![cfg_attr(feature = "no_std", no_std)]
 
 use core::mem::MaybeUninit;
+use core::num::NonZeroU64;
+use core::ops::Range;
 
 #[cfg(feature = "no_std")]
 use arrayvec::ArrayVec;
@@ -49,7 +51,7 @@ mod table;
 #[cfg(feature = "ansi")]
 pub mod ansi;
 #[cfg(feature = "serde")]
-pub use checkpoint::{ParserCheckpoint, ParserCheckpointRef};
+pub use checkpoint::{LiveOriginCheckpoint, ParserCheckpoint, ParserCheckpointRef};
 pub use params::{Params, ParamsIter};
 
 use definitions::{unpack, Action, State};
@@ -63,6 +65,57 @@ pub enum CarryAction {
     Append,
     Keep,
     Unavailable,
+}
+
+/// Original byte positions of in-progress live terminal strings. Discard
+/// these positions before feeding historical bytes to the parser.
+#[derive(Default)]
+pub struct LiveOrigin {
+    output_end: u64,
+    escape_end: Option<NonZeroU64>,
+    osc_escape_end: Option<NonZeroU64>,
+    sgr_escape_end: Option<NonZeroU64>,
+}
+
+/// String actions observed on original live output.
+pub enum LiveStringAction<'a> {
+    Osc(&'a [&'a [u8]]),
+    SgrStatus,
+}
+
+// The exact DECRQSS SGR request after its initial ESC. The state alongside
+// each byte is the VTE decoder's required state after consuming that byte.
+const SGR_STATUS_REQUEST: [(u8, State); 6] = [
+    (b'P', State::DcsEntry),
+    (b'$', State::DcsIntermediate),
+    (b'q', State::DcsPassthrough),
+    (b'm', State::DcsPassthrough),
+    (0x1b, State::Escape),
+    (b'\\', State::Ground),
+];
+
+impl LiveOrigin {
+    /// Absolute position of the last contiguous live ESC introducer.
+    pub fn escape_start(&self) -> Option<u64> {
+        self.escape_end.map(|end| end.get() - 1)
+    }
+
+    fn advance_sgr_status(&mut self, byte: u8, state: State) -> Option<Range<u64>> {
+        if (byte, state) == SGR_STATUS_REQUEST[0] {
+            self.sgr_escape_end = self.escape_end.filter(|end| end.get() == self.output_end - 1);
+            return None;
+        }
+        let escape_end = self.sgr_escape_end.take()?;
+        let index = (self.output_end - escape_end.get() - 1) as usize;
+        if SGR_STATUS_REQUEST.get(index) != Some(&(byte, state)) {
+            return None;
+        }
+        if index + 1 == SGR_STATUS_REQUEST.len() {
+            return Some((escape_end.get() - 1)..self.output_end);
+        }
+        self.sgr_escape_end = Some(escape_end);
+        None
+    }
 }
 
 const MAX_INTERMEDIATES: usize = 2;
@@ -125,6 +178,35 @@ impl Parser {
         matches!(self.lexical.state, State::Ground)
     }
 
+    /// Whether a live byte could still become part of an observed OSC.
+    #[inline]
+    pub fn has_pending_live_osc(&self, origin: &LiveOrigin) -> bool {
+        origin.osc_escape_end.is_some()
+            || (matches!(self.lexical.state, State::Escape)
+                && origin.escape_end.map(NonZeroU64::get) == Some(origin.output_end))
+    }
+
+    /// Command and compact parameter bytes immediately before an OSC terminator.
+    /// The caller decides which display operations it owns, even if subsequent
+    /// bytes cancel the string and the live parser emits no action.
+    pub fn pending_osc(&self) -> Option<(&[u8], &[u8])> {
+        let lexical = &self.lexical;
+        if !matches!(lexical.state, State::OscString) || lexical.osc_num_params == 0 {
+            return None;
+        }
+        Some(lexical.osc_raw.split_at(lexical.osc_params[0].1))
+    }
+
+    /// Whether the last live byte is an ESC whose following byte decides
+    /// ownership of a complete SGR status request.
+    #[inline]
+    pub fn has_pending_sgr_terminator(&self, origin: &LiveOrigin) -> bool {
+        matches!(self.lexical.state, State::Escape)
+            && origin.sgr_escape_end.is_some_and(|start| {
+                origin.output_end - start.get() == (SGR_STATUS_REQUEST.len() - 1) as u64
+            })
+    }
+
     /// Create a new Parser
     pub fn new() -> Parser {
         Parser::default()
@@ -147,7 +229,7 @@ impl Parser {
     /// [`Perform`]: trait.Perform.html
     #[inline]
     pub fn advance<P: Perform>(&mut self, performer: &mut P, byte: u8) {
-        self.advance_with_carry::<P, false>(performer, byte);
+        self.advance_inner::<P, false>(performer, byte, None);
     }
 
     #[inline]
@@ -156,23 +238,55 @@ impl Parser {
         performer: &mut P,
         byte: u8,
     ) -> CarryAction {
-        self.advance_with_carry::<P, true>(performer, byte)
+        self.advance_inner::<P, true>(performer, byte, None).0
     }
 
+    /// Advance one live byte at this absolute, exclusive output coordinate.
+    /// Observe complete strings tracked from introducer to terminator. OSC
+    /// parameters borrow the lexical buffer.
     #[inline]
-    fn advance_with_carry<P: Perform, const TRACK: bool>(
+    pub fn advance_tracking_strings<P: Perform>(
         &mut self,
         performer: &mut P,
         byte: u8,
-    ) -> CarryAction {
+        output_end: NonZeroU64,
+        origin: &mut LiveOrigin,
+        visit: impl FnOnce(Range<u64>, LiveStringAction<'_>),
+    ) {
+        let output_end = output_end.get();
+        if origin.output_end != output_end - 1 {
+            *origin = LiveOrigin::default();
+        }
+        origin.output_end = output_end;
+        let (_, completed_osc) = self.advance_inner::<P, false>(performer, byte, Some(origin));
+        if completed_osc {
+            if let Some(escape_end) = origin.osc_escape_end.take() {
+                let range = (escape_end.get() - 1)..output_end;
+                self.with_osc_params(|params| visit(range, LiveStringAction::Osc(params)));
+                return;
+            }
+        }
+        if let Some(range) = origin.advance_sgr_status(byte, self.lexical.state) {
+            visit(range, LiveStringAction::SgrStatus);
+        }
+    }
+
+    #[inline]
+    fn advance_inner<P: Perform, const TRACK_CARRY: bool>(
+        &mut self,
+        performer: &mut P,
+        byte: u8,
+        osc: Option<&mut LiveOrigin>,
+    ) -> (CarryAction, bool) {
         // Utf8 characters are handled out-of-band.
         if let State::Utf8 = self.lexical.state {
             self.process_utf8::<P, false>(performer, byte);
-            return if TRACK && !self.is_ground() {
+            let carry = if TRACK_CARRY && !self.is_ground() {
                 CarryAction::Append
             } else {
                 CarryAction::Clear
             };
+            return (carry, false);
         }
 
         // Handle state changes in the anywhere state before evaluating changes
@@ -185,9 +299,9 @@ impl Parser {
 
         // Unpack into a state and action
         let (state, action) = unpack(change);
-        let started_in_ground = TRACK && self.is_ground();
-        self.perform_state_change(performer, state, action, byte);
-        if !TRACK || self.is_ground() {
+        let started_in_ground = TRACK_CARRY && self.is_ground();
+        let completed_osc = self.perform_state_change(performer, state, action, byte, osc);
+        let carry = if !TRACK_CARRY || self.is_ground() {
             CarryAction::Clear
         } else if started_in_ground || matches!(state, State::Escape) {
             // An ESC leaving OSC/DCS can already have affected a physical view.
@@ -205,7 +319,8 @@ impl Parser {
             CarryAction::Keep
         } else {
             CarryAction::Append
-        }
+        };
+        (carry, completed_osc)
     }
 
     #[inline]
@@ -225,16 +340,23 @@ impl Parser {
     }
 
     #[inline]
-    fn perform_state_change<P>(&mut self, performer: &mut P, state: State, action: Action, byte: u8)
-    where
-        P: Perform,
-    {
+    fn perform_state_change<P: Perform>(
+        &mut self,
+        performer: &mut P,
+        state: State,
+        action: Action,
+        byte: u8,
+        mut osc: Option<&mut LiveOrigin>,
+    ) -> bool {
         if matches!(self.lexical.state, State::Escape) && self.lexical.osc_awaiting_st {
             self.lexical.osc_awaiting_st = false;
             if byte == b'\\' {
                 self.with_osc_params(|params| performer.osc_dispatch(params, false));
                 self.lexical.state = State::Ground;
-                return;
+                return true;
+            }
+            if let Some(origin) = osc.as_mut() {
+                origin.osc_escape_end = None;
             }
         }
 
@@ -251,10 +373,16 @@ impl Parser {
 
         match state {
             State::Anywhere => {
-                // Just run the action
-                self.perform_action(performer, action, byte);
+                let dropped_byte = self.perform_action(performer, action, byte);
+                if let Some(origin) = osc {
+                    if dropped_byte && matches!(self.lexical.state, State::OscString) {
+                        origin.osc_escape_end = None;
+                    }
+                }
+                false
             }
             state => {
+                let mut completed_osc = false;
                 match self.lexical.state {
                     State::DcsPassthrough => {
                         self.perform_action(performer, Action::Unhook, byte);
@@ -263,6 +391,7 @@ impl Parser {
                         self.lexical.osc_awaiting_st = byte == 0x1b;
                         if matches!(byte, 0x07 | 0x1b) {
                             self.perform_action(performer, Action::OscEnd, byte);
+                            completed_osc = byte == 0x07;
                         }
                     }
                     _ => (),
@@ -283,8 +412,27 @@ impl Parser {
                     _ => (),
                 }
 
+                if let Some(origin) = osc {
+                    match state {
+                        State::Escape => {
+                            origin.escape_end = NonZeroU64::new(origin.output_end);
+                            if !self.lexical.osc_awaiting_st {
+                                origin.osc_escape_end = None;
+                            }
+                        }
+                        State::OscString => {
+                            origin.osc_escape_end = origin
+                                .escape_end
+                                .filter(|end| end.get() == origin.output_end - 1);
+                        }
+                        _ if !completed_osc => origin.osc_escape_end = None,
+                        _ => (),
+                    }
+                }
+
                 // Assume the new state
                 self.lexical.state = state;
+                completed_osc
             }
         }
     }
@@ -311,8 +459,10 @@ impl Parser {
         }
     }
 
+    // Whether this action discarded a byte. An OSC's original range has
+    // ownership only when the decoder retained every byte of its parameters.
     #[inline]
-    fn perform_action<P: Perform>(&mut self, performer: &mut P, action: Action, byte: u8) {
+    fn perform_action<P: Perform>(&mut self, performer: &mut P, action: Action, byte: u8) -> bool {
         match action {
             Action::Print => performer.print(byte as char),
             Action::Execute => performer.execute(byte),
@@ -339,7 +489,7 @@ impl Parser {
                 #[cfg(feature = "no_std")]
                 {
                     if self.lexical.osc_raw.is_full() {
-                        return;
+                        return true;
                     }
                 }
 
@@ -350,7 +500,7 @@ impl Parser {
                     let param_idx = self.lexical.osc_num_params;
                     match param_idx {
                         // Only process up to MAX_OSC_PARAMS
-                        MAX_OSC_PARAMS => return,
+                        MAX_OSC_PARAMS => return true,
 
                         // First param is special - 0 to current byte index
                         0 => {
@@ -366,9 +516,11 @@ impl Parser {
                     }
 
                     self.lexical.osc_num_params += 1;
-                } else {
-                    self.lexical.osc_raw.push(byte);
+                    // The separator opens a new parameter that OscEnd cannot
+                    // finalize when all slots have already been consumed.
+                    return self.lexical.osc_num_params == MAX_OSC_PARAMS;
                 }
+                self.lexical.osc_raw.push(byte);
             }
             Action::OscEnd => {
                 let param_idx = self.lexical.osc_num_params;
@@ -427,7 +579,7 @@ impl Parser {
             Action::Param => {
                 if self.lexical.params.is_full() {
                     self.lexical.ignoring = true;
-                    return;
+                    return true;
                 }
 
                 if byte == b';' {
@@ -451,9 +603,10 @@ impl Parser {
                 self.lexical.params.clear();
             }
             Action::BeginUtf8 => self.process_utf8::<P, true>(performer, byte),
-            Action::Ignore => (),
+            Action::Ignore => return true,
             Action::None => (),
         }
+        false
     }
 }
 
