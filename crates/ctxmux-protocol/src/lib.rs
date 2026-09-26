@@ -2577,6 +2577,38 @@ impl OutputGapCauses {
     }
 }
 
+/// Presentation-only edits for Native-owned terminal string replies.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct TerminalReplyProjection {
+    /// Replace BEL with CAN, or insert CAN before ESC at these absolute positions.
+    pub cancel_bytes: Vec<u64>,
+}
+
+impl TerminalReplyProjection {
+    /// Owned allocation charged to the shared and client event budgets.
+    #[must_use]
+    pub fn allocation_bytes(&self) -> usize {
+        self.cancel_bytes.capacity() * std::mem::size_of::<u64>()
+    }
+
+    /// Check the original positions without invoking a terminal parser.
+    #[must_use]
+    pub fn is_valid_for(&self, chunk: &OutputChunk) -> bool {
+        let mut next = chunk.start_byte;
+        !self.cancel_bytes.is_empty()
+            && self.cancel_bytes.iter().all(|&offset| {
+                if offset < next || offset >= chunk.end_byte {
+                    return false;
+                }
+                next = offset + 1;
+                usize::try_from(offset - chunk.start_byte)
+                    .ok()
+                    .and_then(|i| chunk.data.get(i))
+                    .is_some_and(|&byte| matches!(byte, 0x07 | 0x1b))
+            })
+    }
+}
+
 /// Event delivered after an attachment snapshot.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(tag = "type", rename_all = "snake_case")]
