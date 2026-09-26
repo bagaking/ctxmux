@@ -1098,8 +1098,14 @@ export class CtxmuxClient {
     return result.page;
   }
 
-  /** Apply just this page and its ordered geometry to the retained screen.
-   * Use attachTerminalRead instead if the screen has been discarded. */
+  /**
+   * Read one page for a screen the caller still holds. Each call samples a
+   * new head. The previous through_byte does not bound later output or resizes.
+   * Apply this page's bytes and all geometry in order, including resizes at
+   * either endpoint. Save terminal.next_position only after applying both.
+   * Yield between pages so a busy writer cannot monopolize the reader.
+   * Use attachTerminalRead to reconstruct a discarded screen.
+   */
   public async readTerminalDelta(
     id: RunId,
     position: TerminalReadPosition,

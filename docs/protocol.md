@@ -1304,9 +1304,13 @@ The SDK accepts an optional trailing `{ signal }` for either request.
   `through_byte` is the head at this cut. Interleave the bytes with
   `terminal.resizes` in revision order at their absolute byte fences, including
   all resizes at either endpoint. Save `terminal.next_position` only after the
-  entire page has been applied. If behind the sampled head, issue the next
-  request from that position. Each request takes a new cut. Expired or
-  inconsistent positions return `terminal_read_unavailable`.
+  entire page has been applied. Yield between pages. Each later request
+  samples a new head and can include newer output and resizes, even a new
+  revision at the preceding head. Never trim a later page to an earlier
+  `through_byte` or drain in a loop until a moving writer stops. A fixed
+  terminal target would need both a byte and a resize revision. This API
+  promises one page per call. Expired or inconsistent positions return
+  `terminal_read_unavailable`.
 
 Every page echoes `id`, `after_byte` and `through_byte`. It carries the
 serving window's `first_available_byte` and the Run's `latest_output_bytes`.
