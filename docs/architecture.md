@@ -1495,6 +1495,14 @@ remaining resource and fleet qualification limits.
 
 ## Output delivery observations
 
+One-shot output pages borrow the existing replay window without creating a
+live receiver. The Run locks output once to validate a retained screen and
+copy just the next page and its geometry. The durable reader resolves exact
+original byte extents and limits file reads to those spans. The cold attachment
+keeps the full checkpoint and ordered tail. Only the embedding client knows
+whether its screen and selection still correspond to a saved position.
+A read or replay never authorizes a terminal reply or other live host action.
+
 Raw output, durable retention, live delivery, client-view retention, and rendered
 terminal state are separate owners. Gap observations follow the existing live
 event and attachment boundaries: no fault registry, periodic fleet poll, retry

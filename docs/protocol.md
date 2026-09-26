@@ -129,6 +129,7 @@ The initial availability record is:
 | `native.start`                             |         1 |           1 |
 | `native.list_live`                         |         1 |           1 |
 | `native.terminal_read_position`            |         1 |           1 |
+| `output.page`                              |         1 |           1 |
 | `native.terminal_replies`                  |         1 |           1 |
 | `native.foreground_observation`            | 1 (macOS) |   1 (macOS) |
 | `native.input_channel`                     |         1 |           1 |
@@ -1065,8 +1066,8 @@ An embedding consumer must qualify its presentation identity. Default colors,
 clipboard effects and all other requests remain outside this profile.
 Each live `output` event on an opted-in Run can carry ordered absolute
 `terminal_query_end_bytes`. At the physical presentation, cancel each
-owned query by substituting CAN for the last byte. An empty array confirms
-no query. Missing classification leaves ownership unknown. Interactive
+owned query by substituting CAN for the last byte. An empty array rules out only queries owned by the selected profile
+within that live span. Missing classification leaves ownership unknown. Interactive
 attach renders such bytes as an inert transcript, preserving keyboard input.
 Raw output, piped attach and manually entered input stay byte-exact.
 Historical replay never writes a reply.
@@ -1184,6 +1185,45 @@ fewer seed or replay bytes over the wire. The long-lived
 `attach_terminal_read` and `attachTerminalRead` APIs remain available when a
 consumer explicitly needs future live events. Neither reader API owns terminal
 replies, and historical replay never writes one.
+
+### One-shot output pages
+
+Require `output.page` version 1 on the dispatch connection. Both operations
+return a single `output_page { page }` response. The server never subscribes
+to live events, publishes an attachment, sends a seed or performs terminal
+actions for these reads. A missing capability is an explicit failure.
+The SDK accepts an optional trailing `{ signal }` for either request.
+
+- Rust `read_output_range` and SDK `readOutputRange(id, afterByte, throughByte)`
+  send `read_output_range { id, after_byte, through_byte }`. Both offsets count
+  original PTY bytes. A reversed interval is invalid. A successful page covers
+  a contiguous prefix of the half-open interval. Keep the exclusive upper
+  bound fixed when continuing at `chunk.end_byte`, even if the sampled head
+  has advanced. The server reads at most one 64 KiB replay work unit and can
+  end a page at the durable-to-memory boundary. Raw pages have `terminal: null`.
+- Rust `read_terminal_delta` and SDK `readTerminalDelta(id, position)` send
+  `read_terminal_delta { id, position }` for a screen the caller still holds.
+  The original owner verifies the seed, byte and geometry fences together.
+  `through_byte` is the head at this cut. Interleave the bytes with
+  `terminal.resizes` in revision order at their absolute byte fences, including
+  all resizes at either endpoint. Save `terminal.next_position` only after the
+  entire page has been applied. If behind the sampled head, issue the next
+  request from that position. Each request takes a new cut. Expired or
+  inconsistent positions return `terminal_read_unavailable`.
+
+Every page echoes `id`, `after_byte` and `through_byte`. It carries the
+serving window's `first_available_byte` and the Run's `latest_output_bytes`.
+The former can be the hot floor even when an older durable interval remains
+readable. For a missing prefix, source discontinuity or future upper bound,
+raw reads return `truncated: true` and no chunk. Preserve the original interval
+for a retry. A continuous empty interval also has `chunk: null`, with
+`truncated: false`. Check geometry even on an empty hot page.
+
+Align the saved reader position with the screen and any selection anchors.
+For example, with seed 10, applied position 15 and head 20, a hot page starts
+at 15. If the screen was discarded, use `attachTerminalRead` with the saved
+position to restore the seed and bytes 10 through 15 before catching up to 20. Keep replay effects disabled throughout. Revalidate selection coordinates
+against the restored screen and geometry. The daemon has no selection state.
 
 ## Lifetime and persistent mode
 
