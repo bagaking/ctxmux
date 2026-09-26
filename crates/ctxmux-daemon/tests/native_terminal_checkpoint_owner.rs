@@ -637,6 +637,22 @@ async fn planned_exec_keeps_acknowledged_resizes_when_only_disk_retains_the_orig
     check_retained_resize(Some(TerminalReplyProfile::NativeDsrDa)).await;
 }
 
+async fn check_output_seam(client: &Client, id: RunId, expected: &[u8]) {
+    let early = client.read_output_range(id, 1, 5).await.unwrap();
+    assert_eq!(early.chunk.unwrap().data, b"EADY");
+    let end = expected.len() as u64;
+    let mut from = end - 8;
+    let mut saved = Vec::new();
+    while from < end {
+        let page = client.read_output_range(id, from, end).await.unwrap();
+        assert!(!page.truncated);
+        let chunk = page.chunk.unwrap();
+        from = chunk.end_byte;
+        saved.extend(chunk.data);
+    }
+    assert_eq!(saved, &expected[expected.len() - 8..]);
+}
+
 async fn check_retained_resize(profile: Option<TerminalReplyProfile>) {
     let tail = b"\x1b]0;an unfinished title that crosses the short hot window";
     let expected = [b"READY".as_slice(), tail].concat();
@@ -655,6 +671,7 @@ async fn check_retained_resize(profile: Option<TerminalReplyProfile>) {
         assert_eq!(restore(&anchor).screen().contents(), "READY");
         view.input(tail.to_vec()).await.unwrap();
         wait_for_committed_output(client, run.id, expected.len() as u64).await;
+        check_output_seam(client, run.id, &expected).await;
         let size = TerminalSize { rows: 5, cols: 14 };
         view.resize(size).await.unwrap();
         let (check, before) = client.attach(run.id, 0).await.unwrap();
@@ -929,6 +946,32 @@ async fn on_demand_terminal_reads_preserve_order_identity_and_single_reply_owner
     let positions = capture_read_positions(&daemon, &runs, marker_head).await;
     let echoed_head = marker_head + b"ECHO:slow".len() as u64;
     echo_after_read(&daemon, &runs, echoed_head).await;
+    for (run, position) in runs.iter().zip(&positions) {
+        let page = daemon
+            .client
+            .read_terminal_delta(run.id, *position)
+            .await
+            .unwrap();
+        assert_eq!(page.chunk.unwrap().data, b"ECHO:slow");
+        let next = page.terminal.unwrap().next_position;
+        assert_eq!(next.through_byte, echoed_head);
+        let raw = daemon
+            .client
+            .read_output_range(run.id, query_head - 4, query_head)
+            .await
+            .unwrap();
+        assert_eq!(raw.chunk.unwrap().data, b"\x1b[5n");
+        assert!(raw.terminal.is_none());
+        assert!(
+            daemon
+                .client
+                .read_terminal_delta(run.id, next)
+                .await
+                .unwrap()
+                .chunk
+                .is_none()
+        );
+    }
     check_positioned_replay(&daemon, &runs, &positions, echoed_head).await;
 
     timeout(Duration::from_secs(5), async {

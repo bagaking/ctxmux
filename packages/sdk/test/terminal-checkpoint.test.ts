@@ -677,3 +677,64 @@ for (const invalidLimit of [
     );
   });
 }
+
+test("a page cannot jump gaps, consume later output or invent geometry", () => {
+  const position = { seed_id: ID, through_byte: 15, resize_revision: 3 };
+  const page = {
+    id: ID,
+    after_byte: 15,
+    through_byte: 20,
+    first_available_byte: 0,
+    latest_output_bytes: 20,
+    truncated: false,
+    chunk: {
+      start_byte: 15,
+      end_byte: 20,
+      data: Buffer.from("12345").toString("base64"),
+    },
+    terminal: {
+      position,
+      next_position: { ...position, through_byte: 20, resize_revision: 4 },
+      resizes: [
+        { through_byte: 15, resize_revision: 4, size: { rows: 24, cols: 80 } },
+      ],
+    },
+  };
+  const check = (overrides: object) =>
+    validateServerFrame({
+      type: "response",
+      response: {
+        type: "output_page",
+        page: structuredClone({ ...page, ...overrides }),
+      },
+    });
+  check({});
+  check({
+    truncated: true,
+    terminal: null,
+    chunk: null,
+    first_available_byte: 19,
+  });
+  for (const invalid of [
+    { truncated: true },
+    { first_available_byte: 16 },
+    { through_byte: 19 },
+    { chunk: null },
+    { chunk: { ...page.chunk, start_byte: 16 } },
+    { chunk: { ...page.chunk, data: "!!!!" } },
+    { terminal: { ...page.terminal, resizes: [] } },
+    {
+      terminal: {
+        ...page.terminal,
+        next_position: { ...page.terminal.next_position, seed_id: OTHER },
+      },
+    },
+    {
+      terminal: {
+        ...page.terminal,
+        resizes: [{ ...page.terminal.resizes[0], through_byte: 21 }],
+      },
+    },
+  ])
+    assert.throws(() => check(invalid), CtxmuxInvalidFrameError);
+});

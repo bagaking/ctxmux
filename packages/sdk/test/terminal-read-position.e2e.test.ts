@@ -161,6 +161,18 @@ test(
         0,
       );
 
+      const geometryOnly = await client.readTerminalDelta(original.id, saved);
+      assert.equal(geometryOnly.chunk, null);
+      assert.deepEqual(
+        geometryOnly.terminal?.resizes.map((r) => r.size),
+        geometry,
+      );
+      assert.equal(
+        geometryOnly.terminal?.next_position.resize_revision,
+        saved.resize_revision + 2,
+      );
+      assert.equal((await client.status(original.id)).attachments, 0);
+
       for (const run of [original, neighbor]) {
         await client.input(run.id, "tail\n");
         await atHead(client, run.id, oldCut + replayTail.length);
@@ -207,6 +219,31 @@ test(
       assert.deepEqual(empty.position, polled.position);
       const between = { ...saved, resize_revision: saved.resize_revision + 1 };
       const after = { ...saved, resize_revision: saved.resize_revision + 2 };
+      const delta = await reopened.readTerminalDelta(original.id, between);
+      assert.deepEqual(
+        delta.terminal?.resizes,
+        terminal(exact).resizes.slice(1),
+      );
+      assert.deepEqual(delta.terminal?.next_position, polled.position);
+      assert.deepEqual(Buffer.from(delta.chunk!.data), replayTail);
+      const noChange = await reopened.readTerminalDelta(
+        original.id,
+        polled.position,
+      );
+      assert.equal(noChange.chunk, null);
+      assert.deepEqual(noChange.terminal?.resizes, []);
+      assert.deepEqual(noChange.terminal?.next_position, polled.position);
+      await assert.rejects(
+        reopened.readTerminalDelta(neighbor.id, saved),
+        readUnavailable,
+      );
+      await assert.rejects(
+        reopened.readTerminalDelta(original.id, {
+          ...between,
+          through_byte: oldCut + 1,
+        }),
+        readUnavailable,
+      );
       for (const position of [between, after]) {
         const view = await reopened.attachTerminalRead(original.id, position);
         views.push(view);
@@ -278,6 +315,17 @@ test(
         reopened.attachTerminalRead(original.id, saved),
         readUnavailable,
       );
+      await assert.rejects(
+        reopened.readTerminalDelta(original.id, saved),
+        readUnavailable,
+      );
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const gap = await reopened.readOutputRange(original.id, 0, 4);
+        assert.equal(gap.first_available_byte, evicted.first_available_byte);
+        assert.equal(gap.latest_output_bytes, newHead);
+        assert.equal(gap.truncated, true);
+        assert.equal(gap.chunk, null);
+      }
       const renewed = await reopened.attachTerminalRead(original.id);
       views.push(renewed);
       assert.notEqual(
