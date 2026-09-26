@@ -1,244 +1,234 @@
 # ctxmux
 
-> Terminals are views. Runs are durable.
+**Start a process in one client. Pick it up in another.**
 
-tmux multiplexes terminals. ctxmux multiplexes **Runs**—local processes that
-keep running after you close the client.
+tmux multiplexes terminals. ctxmux multiplexes **Runs**—with context intact.
+A Run is a local process with an ID, a terminal and a retained output history.
+Close your terminal, restart your editor or disconnect an SDK client. The
+daemon keeps the native process alive so you can return to the same shell,
+test or dev server.
 
-You can use it by itself. The daemon and CLI are enough. No Node, no SDK, and
-no editor. Pre-alpha, Unix only. `ctxmux` starts `ctxmuxd` when nothing is listening.
+[Quick start](#standalone-quick-start) · [TypeScript SDK](packages/sdk/README.md) · [Benchmarks](#benchmarks) · [Contributing](CONTRIBUTING.md)
 
-**0.1.1** pairs the CLI, daemon and private TypeScript SDK on protocol 32.
-[Release notes](docs/releases/0.1.1.md) cover local packaging and upgrades.
-Keep a running protocol 31 daemon in place. It cannot transfer live Runs to
-protocol 32.
+Pre-alpha · Unix · Rust CLI and daemon · Optional TypeScript SDK · [Apache 2.0](LICENSE)
 
 ## Standalone quick start
 
+From a checkout with Rust 1.96, build the CLI and daemon together. No Node.js
+or editor is required. This demo uses a checkout-local socket. The CLI
+starts `ctxmuxd` on demand.
+
 ```bash
 cargo build --locked -p ctxmux -p ctxmux-daemon
+export CTXMUX_SOCKET=target/ctxmux.sock
 run_id=$(target/debug/ctxmux start -- sh)
 target/debug/ctxmux attach "$run_id"
 ```
 
-Type `Ctrl-b d` to detach and leave the shell running. Reattach with
-`target/debug/ctxmux attach "$run_id"` to see its current screen. Type `exit` in the
-shell to end it. Run `target/debug/ctxmux --help` to see the commands.
+Inside the new shell, run `echo $$` to print its PID. Press **Ctrl-b**, then
+**d** to detach. Back in the launching terminal, inspect and reattach.
 
-For byte-exact output, pipe or redirect `attach`. After a gap the CLI reports
-the resume cursor for the Raw bytes it wrote. Reattach to the same socket to
-read the retained suffix. A terminal view instead opens a fresh presentation.
-See the [CLI attach contract](docs/architecture/choices/008-crossterm-interactive-cli.md).
+```bash
+target/debug/ctxmux status "$run_id"
+target/debug/ctxmux attach "$run_id"
+```
 
-For a new Native Run that needs terminal answers before any view attaches,
-select a [reply profile](docs/protocol.md#native-color-and-query-profile)
-at Start. Supply the presentation's foreground and background as RGB bytes.
+Run `echo $$` again. The PID is the same. Type `exit` to end the shell.
+If you closed the launching terminal, select the same socket from the
+checkout and use `target/debug/ctxmux list` to find your Run ID.
+
+> **Terminals are views. Runs are durable.** The shell survives client
+> disconnects. [Persistence](#keep-history-across-restarts) keeps committed
+> history across a daemon restart. It cannot revive a process that has exited.
+
+## Pick a view
+
+| What you need                           | How to get it                                                                                                                                                                                       |
+| --------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| An interactive terminal                 | `attach` in a terminal restores a presentation. Use **Ctrl-b d** to leave it running.                                                                                                               |
+| A byte stream for a script              | Redirect `attach` or pipe it to a consumer. After a gap, resume with `attach <run-id> <after-byte>` on the same Runtime. [CLI behavior](docs/architecture/choices/008-crossterm-interactive-cli.md) |
+| A fixed output range or a hidden screen | [Read a page](packages/sdk/README.md#read-without-subscribing) without keeping a subscription open.                                                                                                 |
+| A pane already owned by tmux            | [Import a read-only view](#read-only-tmux-import) through tmux Control Mode.                                                                                                                        |
+
+<details>
+<summary>Answer terminal queries before the first view attaches</summary>
+
+By default the presentation answers terminal queries. If a native program
+needs answers before the first view attaches, choose a
+[reply profile](docs/protocol.md#native-color-and-query-profile) at launch.
+Supply the foreground and background RGB values for that presentation.
 
 ```bash
 target/debug/ctxmux start --terminal-replies '{"xterm_sixel_with_default_colors":{"foreground":[171,205,239],"background":[18,52,86]}}' -- sh
 ```
 
-Omitting the option leaves answers to the presentation. The choice lasts
-for the Run. CLI Start grants no clipboard access.
+The profile lasts for the Run. CLI Start grants no clipboard access.
 
-Scripts can use `start --json` or `fork --json` to receive the Run or the original
-typed failure, including available creation and storage facts. A failed database
-transaction can follow a physical launch; follow the
-[creation receipt contract](docs/protocol.md#retry-safe-run-creation) before retrying.
-To permanently fence an uncertain creation key, use the separate
-[creation retirement procedure](docs/protocol.md#exact-persistent-creation-retirement).
+</details>
 
-Other commands:
+### Read-only tmux import
+
+Use a memory-only Runtime. Select the server socket and choose a pane ID
+from the listing.
 
 ```bash
-target/debug/ctxmux list
-target/debug/ctxmux status "$run_id"
-target/debug/ctxmux stop "$run_id"
+target/debug/ctxmux tmux-list "$tmux_socket"
+target/debug/ctxmux tmux-import "$tmux_socket" "$pane_id"
 ```
 
-The short form generates a fresh one-shot Stop identity. When a script must
-recover after losing the CLI response, retain the daemon instance from
-`ctxmux runtime` and supply one operation key; retry the exact same command:
-
-```bash
-target/debug/ctxmux stop \
-  --daemon-instance <daemon-instance-uuid> \
-  --operation-key deployment-stop-42 \
-  "$run_id"
-```
-
-Both recovery flags are required together. A successful invocation prints
-`stop=graceful` or `stop=forced` from the daemon-owned complete-session receipt.
-
-To keep committed Run history across a daemon restart, start a persistent
-Runtime in one terminal.
-
-```bash
-target/debug/ctxmuxd --socket target/ctxmux.sock --state-dir target/ctxmux-state
-```
-
-Once the socket exists, select it from a second terminal in the same checkout.
-The Runtime reports `state_dir` in `runtimeIdPersistence`.
-
-```bash
-export CTXMUX_SOCKET=target/ctxmux.sock
-target/debug/ctxmux runtime
-```
-
-On explicit `SIGINT`, the daemon drains admitted mutations and stops its
-published Native Runs. Persistent Runs keep their confirmed exit state and
-output across a cold start. If the daemon cannot confirm Stop or durable
-settlement, it keeps serving. Use `ctxmux storage <run-id>` to inspect storage
-pressure and the committed offset, then send another `SIGINT` after settlement.
-During an upgrade, `SIGINT` requests the same cold shutdown if cancellation
-wins the final transfer decision.
-
-After an unexpected daemon exit, a previously running Run recovers as
-interrupted. In persistent mode, `SIGHUP` requests an exec-in-place
-upgrade. Check the [handoff contract](docs/protocol.md#pre-stable-format-fence)
-before replacing either executable. On a successful handoff, the daemon PID, listener, child PID,
-PTY control, ordered output cursor, and recoverable-Input retry truth continue
-in the incoming image. Existing attachment connections close. Clients can
-reconnect from their last observed output cursor. Qualify any offline
-conversion on a copy before changing a deployment.
-
-## Configuration: choose persistence, then use the defaults
-
-The CLI activates a memory-only daemon by default. Ordinary use requires no
-resource tuning.
-
-| Choice                 | Default                                                              | When to change it                                                                                                                                             |
-| ---------------------- | -------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Socket                 | `$XDG_RUNTIME_DIR/ctxmux/ctxmux.sock`, otherwise a process-temp path | Select another Runtime with `--socket` or `CTXMUX_SOCKET`.                                                                                                    |
-| Persistent state       | Memory-only                                                          | Start `ctxmuxd` with `--state-dir <path>` to retain committed history across cold restart.                                                                    |
-| Hot output history     | 1 GiB shared across Runs                                             | Optionally set `hot_output_bytes` to change the in-memory raw replay allowance. This is not a whole-daemon memory limit.                                      |
-| Durable output history | Derived from available filesystem resources                          | Optionally set `durable_replay_bytes` to reserve a smaller logical output-history allowance. Database, checkpoints and compaction need additional disk space. |
-
-For example, a persistent daemon with 128 MiB of hot replay and a 4 GiB durable
-replay quota:
-
-```bash
-target/debug/ctxmuxd \
-  --socket target/ctxmux.sock \
-  --state-dir target/ctxmux-state \
-  --resource-limits '{"hot_output_bytes":134217728,"durable_replay_bytes":4294967296}'
-```
-
-History budgets retain a recent window, not permanent archival. Reclamation
-reports the actual first available byte and truncation; it preserves retained
-Run identity and confirmed byte heads. There is no fixed default Run-count
-ceiling or independent 4 MiB per-Run history ceiling. Host FD/PTY availability,
-metadata funding and other owner budgets still constrain admission. Actual
-storage pressure can prevent new writes even below an explicit history quota.
-
-The advanced `control_state_bytes` setting funds two independent pools.
-Input and terminal replies share one pool. Stop, Resize and Signal share
-the other. Each defaults to 128 MiB on demand, so combined admission can
-reach 256 MiB. A full Input pool cannot consume Stop capacity. A full
-lifecycle pool can still refuse a new Stop before it takes effect.
-
-Resource settings apply **when a daemon starts**. `--resource-limits` overrides
-`CTXMUX_RESOURCE_LIMITS`; omitted fields use defaults. Connecting to an existing
-daemon does not reconfigure it, and a planned exec carries its established
-policy. The SDK uses the same startup policy through `activateRuntime`'s
-`resourceLimits` option.
-
-Worker counts, queue sizes, WAL staging and handoff budgets are advanced owner
-controls, not ordinary setup requirements. The advanced interface has 28 fields;
-Input and diagnostic handoff quotas have been removed because their original
-control owner already funds that state. Omitted observation memory follows the
-selected worker width. Further interface reduction and terminal-memory funding
-remain open architecture work. An explicitly small `handoff_bytes` allowance can
-refuse planned exec before ownership transfer; the original Runs and exact
-receipts remain available. See the complete current
-[resource policy](docs/architecture/choices/019-resource-policy-and-honest-qualification.md)
-and the [source audit](docs/reviews/runtime-defense-and-configuration-audit.md).
-
-## Product boundary
-
-Use ctxmux when a shell, server, script, or coding agent needs to survive the
-client that launched it. The daemon owns each native Run's identity, process,
-PTY, lifecycle, and retained output. After a client disconnects, another client
-can reconnect to the same Runtime, attach to the original Run by ID, and
-read from a retained byte offset. The tmux adapter observes an existing pane
-through public Control Mode. tmux keeps ownership of that pane.
-
-An embedding product can give the same Run a terminal view or associate it
-with an Agent session. For example, ctxmux can report the bytes written to a
-PTY. The product needs evidence from the Provider to say that an Agent
-accepted a prompt. See the [runtime ownership contract](docs/architecture.md#standalone-runtime-boundary).
+Attach to the returned Run ID as usual. Detaching leaves the pane running.
+tmux owns the pane. Input, resize, stop and fork through ctxmux are rejected.
+See [pane identity and limitations](packages/sdk/README.md#discover-and-observe-a-tmux-owned-pane).
 
 ## Embedding
 
-The TypeScript SDK talks to the same daemon over the same protocol as the CLI.
-Use it when a host process should drive Runs; use the CLI when you want to
-operate them yourself. This example uses the explicit socket from the
-persistent Runtime above. To start the daemon from TypeScript, see
-[SDK activation](packages/sdk/README.md#activate-a-local-runtime).
+The CLI and SDK use the same local protocol. An editor can inspect a shell
+started by the CLI, attach to it and later close just its own view. With the
+private `@ctxmux/sdk` package and the socket from the quick start, pass a
+live Run ID to this function.
 
 ```ts
-import { CtxmuxClient, createOperationKey, defineRun } from "@ctxmux/sdk";
+import { CtxmuxClient, type RunId } from "@ctxmux/sdk";
 
 const client = new CtxmuxClient({ socketPath: "target/ctxmux.sock" });
-const run = await client.start(defineRun("sh"), createOperationKey());
-const attachment = await client.attach(run.id);
+
+export async function inspectShell(id: RunId) {
+  const view = await client.attach(id);
+  try {
+    return view.snapshot.run.pid;
+  } finally {
+    await view.detach();
+  }
+}
 ```
 
-After an output gap, an SDK client can reattach from the last observed byte
-cursor to read the retained suffix. See the [SDK guide](packages/sdk/README.md).
+The [SDK guide](packages/sdk/README.md) covers starting a Run, reading
+events and keeping input independent of a view. A PTY write receipt tells
+you which bytes were applied. Only the application inside the Run can say
+whether it accepted a command or a prompt.
 
 ### Fence dispatch to one Runtime
 
-Automation that must not mutate a replacement Runtime should retain the exact
-`RuntimeIdentity` observed on a trusted connection and require it on later
-business calls:
-
-```ts
-import {
-  CtxmuxClient,
-  RUNTIME_CAPABILITY_NATIVE_RECOVERABLE_STOP,
-} from "@ctxmux/sdk";
-
-const socketPath = "target/ctxmux.sock";
-const observed = await new CtxmuxClient({ socketPath }).runtimeInfo();
-const guarded = new CtxmuxClient({
-  socketPath,
-  expectedRuntimeIdentity: observed,
-  requiredCapabilities: {
-    [RUNTIME_CAPABILITY_NATIVE_RECOVERABLE_STOP]: 1,
-  },
-});
-
-await guarded.list();
-```
-
-The TypeScript and Rust clients compare the complete expected identity and
-capability requirements against Hello on the same connection that would carry
-the Request or Attach frame. A mismatch returns a typed client-local error and
-sends no business frame. `runtimeInfo()` remains a raw diagnostic path; the
-Rust equivalents are `Client::with_expected_runtime_identity` and
+For automation, retain the identity from a trusted connection. Require it
+and the capabilities you need on the connection that carries the operation.
+A mismatch fails locally before dispatch. See the
+[endpoint example](packages/sdk/README.md#inspect-the-runtime-endpoint).
+Rust clients use `Client::with_expected_runtime_identity` and
 `Client::with_required_capabilities`.
 
-## Read-only tmux import
+<details>
+<summary>Retry CLI operations after losing a response</summary>
+
+Use `start --json` or `fork --json` to preserve typed failures. A process may
+have launched even if a database transaction failed. Keep the operation key
+and check the [creation receipt](docs/protocol.md#retry-safe-run-creation)
+before retrying. [Retiring a key](docs/protocol.md#exact-persistent-creation-retirement)
+permanently fences an uncertain creation.
+
+For a one-off Stop, run `target/debug/ctxmux stop "$run_id"`. For a retry
+after a lost response, save the daemon instance from `target/debug/ctxmux runtime`
+and choose a unique operation key **before the first attempt**. Repeat the
+same command with both values unchanged.
 
 ```bash
-target/debug/ctxmux tmux-list <tmux-socket>
-target/debug/ctxmux tmux-import <tmux-socket> %0
-target/debug/ctxmux attach <imported-run-id>
+target/debug/ctxmux stop --daemon-instance "$daemon_id" \
+  --operation-key "$stop_key" "$run_id"
 ```
 
-Import binds one pane identity at that moment. Input, resize, stop, and fork
-are rejected. Closing the ctxmux client leaves the tmux pane running.
-`Ctrl-b d` still detaches the local view. Import is memory-only and is rejected
-when the daemon runs with `--state-dir`. Details live in
-[Architecture](docs/architecture.md) and [Protocol](docs/protocol.md).
+A completed Stop reports `stop=graceful` or `stop=forced` for the entire
+owned process session. See the [Stop contract](docs/protocol.md#recoverable-native-stop).
+
+</details>
+
+## Keep history across restarts
+
+Start a persistent daemon on a separate socket in one terminal. This
+example stores data under `target` for a disposable trial. For long-lived
+Runs choose a private state directory outside the build tree.
+
+```bash
+target/debug/ctxmuxd --socket target/history.sock --state-dir target/ctxmux-state
+```
+
+From a second terminal in the same checkout, select that socket. Look for
+`state_dir` in `runtimeIdPersistence`.
+
+```bash
+export CTXMUX_SOCKET=target/history.sock
+target/debug/ctxmux runtime
+```
+
+- **Orderly shutdown.** `SIGINT` drains admitted changes and stops published
+  native Runs. If Stop or storage settlement is uncertain, the daemon keeps
+  serving. Inspect `ctxmux storage <run-id>` and retry after settlement.
+- **Unexpected exit.** On cold start, previously running Runs recover as
+  interrupted. Committed output and confirmed exit state remain available.
+- **Planned upgrade.** Persistent mode supports `SIGHUP` for a compatible
+  in-place handoff. Existing attachments close. Reconnect from the last
+  observed cursor. Check the [handoff rules](docs/protocol.md#pre-stable-format-fence)
+  before replacing either binary.
+
+**Upgrading an existing installation?** The local 0.1.1 package pairs the
+CLI, daemon and private SDK on protocol 32. Earlier daemons can use an
+incompatible handoff format even on protocol 32. Keep the original daemon
+serving and follow the [upgrade notes](docs/releases/0.1.1.md).
+
+## Configuration: choose persistence, then use the defaults
+
+Ordinary use requires no tuning. Select the Runtime with `--socket` or
+`CTXMUX_SOCKET`. The default is `$XDG_RUNTIME_DIR/ctxmux/ctxmux.sock`
+when available, otherwise a socket in the system temporary directory.
+
+| Setting                | Default                           | Scope                                                                                      |
+| ---------------------- | --------------------------------- | ------------------------------------------------------------------------------------------ |
+| `--state-dir`          | Memory only                       | Retain committed history across cold restarts when a directory is supplied.                |
+| `hot_output_bytes`     | 1 GiB                             | In-memory replay across all Runs. Other daemon memory is separate.                         |
+| `durable_replay_bytes` | Derived from filesystem resources | Logical replay bytes. Allow extra disk space for the database, checkpoints and compaction. |
+
+History is a moving window. Reclamation reports truncation and the first
+available byte. It preserves retained Run identity and confirmed output
+offsets. PTYs, file descriptors, metadata and disk space can still run out.
+An explicit quota cannot guarantee physical writes.
+
+To set 128 MiB of hot replay and 4 GiB of durable replay, include the
+following flag **when starting** the persistent daemon.
+
+```bash
+target/debug/ctxmuxd --socket target/history.sock --state-dir target/ctxmux-state \
+  --resource-limits '{"hot_output_bytes":134217728,"durable_replay_bytes":4294967296}'
+```
+
+The flag overrides `CTXMUX_RESOURCE_LIMITS`. Omitted fields use defaults.
+Connecting to a running daemon leaves its policy unchanged. Planned exec
+preserves it. The SDK uses `resourceLimits` during
+[activation](packages/sdk/README.md#resource-configuration).
+
+<details>
+<summary>How control limits protect Stop under input pressure</summary>
+
+The [advanced resource policy](docs/architecture/choices/019-resource-policy-and-honest-qualification.md#user-configuration-contract)
+covers every control. In particular, `control_state_bytes` funds two pools
+of 128 MiB each by default, allocated on demand. Input and terminal replies
+share one. Stop, Resize and Signal share the other. Input pressure leaves
+Stop capacity intact, but a full lifecycle pool can refuse a new Stop.
+
+</details>
+
+## Benchmarks
+
+[Throughput and latency analysis](docs/reviews/reader-throughput.md) shows
+how setup time changes the result and why a busy shared observer can report
+seconds of delay. See the [earlier protocol comparison](docs/reviews/protocol-32-benchmark.md)
+for the tmux baseline and the [benchmark standard](docs/benchmark-standard.md#public-terminal-probe-and-desktop-echo)
+for the distinction between a protocol probe and a visible keystroke.
+These are measurements of specific builds and workloads.
 
 ## Docs
 
-- [Product vision](docs/vision.md) explains which work belongs in ctxmux.
-- [Architecture](docs/architecture.md) defines owners and recovery guarantees.
-- [Local protocol](docs/protocol.md) specifies client operations and wire behavior.
-- [Roadmap](docs/roadmap.md) lists milestones and their acceptance criteria.
-- [Protocol 32 benchmark results](docs/reviews/protocol-32-benchmark.md) report the measured builds and outstanding limits.
-- [Benchmark standard](docs/benchmark-standard.md#public-terminal-probe-and-desktop-echo) distinguishes shared capture, independent probes, and desktop echo.
-- [Contributing](CONTRIBUTING.md)
+If a Run behaves unexpectedly, include the CLI and daemon versions,
+the smallest reproducer and what you expected to survive a disconnect.
+Remove private output before sharing a trace.
+
+[Vision](docs/vision.md) · [Architecture](docs/architecture.md) ·
+[Local protocol](docs/protocol.md) · [Roadmap](docs/roadmap.md) ·
+[Build a local package](docs/release.md) · [Contribute](CONTRIBUTING.md)
