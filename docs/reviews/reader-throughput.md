@@ -4,7 +4,8 @@ At 10,000 Runs the candidate verified the burst faster and the mixed
 stream slower. Including setup reverses both comparisons. The shared
 probe took seconds while another process probing the same daemon took
 hundreds of milliseconds. These measurements do **not** establish a
-general speedup or a release decision.
+general speedup or a release decision. The [candidate public campaign](#candidate-public-campaign)
+failed one cleanup check.
 
 ## What was measured
 
@@ -151,7 +152,7 @@ this case. Neither explains the observed pause.
    change. Separating daemon time from client backlog requires paired
    server and reader timestamps and repeated, order-balanced measurements.
 
-## Coverage limits
+## Original campaign coverage
 
 The original scale campaign completed 35 of 56 cells. A frozen build
 had three unapplied Stops at 10,000 Runs, leaving 20 cells unstarted.
@@ -160,3 +161,32 @@ and a failed reattach during persistent soak. It completed 25 cells,
 failed one and left 55 unstarted. Neither failure belongs to the
 candidate. Keep any follow-up observations separate by worker and workload
 under the [comparison rules](../benchmark-standard.md#routine-comparison-report).
+
+## Candidate public campaign
+
+The separate public campaign for `95e48a6d` ran all 27 cells. **26 passed
+and one failed.** The failure occurred during cleanup at 8,192 Runs.
+A successful workload snapshot precedes cleanup, so the final cell result
+and the campaign exit code take precedence over the progress line.
+
+| Check                                            | Result                                                                                                                            |
+| ------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------- |
+| Persistent soak at 4,000 Runs                    | All 1,800 inputs had an accepted receipt and a matching echo. All 1,000 producer views matched their expected hashes and cursors. |
+| Memory-only burst and mixed output at 8,192 Runs | All 8,192 burst views and 2,048 mixed views matched. Neither phase recorded an output gap.                                        |
+| Stop at 8,192 Runs                               | 8,192 completed. The final child census was empty.                                                                                |
+| Remove at 8,192 Runs                             | 8,191 completed. One request returned `backend_unavailable`.                                                                      |
+
+For the affected Run, the graceful Stop receipt showed an exited child
+and zero attachments. The client submitted Remove 2.731 ms after observing
+that receipt. The refusal came from `validate_removable_entry` in
+`crates/ctxmux-daemon/src/creation.rs`. In the tested source this message
+requires a strong reference beyond the registry's own reference. The
+trace cannot identify the holder or establish how long it persisted.
+Another 6,938 removals started after the refusal and succeeded.
+
+The candidate completed the persistent probe that failed on the bundle
+in the earlier campaign. The two campaigns used separate Pods. That
+observation cannot establish a fix or a relative performance result.
+
+Public campaign inventory SHA-256
+`651c9d82c7f61d10bcf45f0b884b9c09579b7cddea8071e750343b153f2c9def`.
