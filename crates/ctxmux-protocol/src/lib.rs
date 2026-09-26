@@ -759,6 +759,10 @@ pub enum TerminalReplyOutcome {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct TerminalReplyReceipt {
     pub query_end_byte: u64,
+    /// Original start of a live query when the parser retained its introducer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub query_start_byte: Option<u64>,
     pub outcome: TerminalReplyOutcome,
 }
 
@@ -782,9 +786,12 @@ impl TerminalReplyObservation {
         self.run_id == run_id
             && self.process_id != 0
             && self.covers_after_output_byte <= self.through_output_byte
-            && self.replies.iter().all(|receipt| {
+            && self.replies.iter().enumerate().all(|(index, receipt)| {
                 if receipt.query_end_byte <= query_end
                     || receipt.query_end_byte > self.through_output_byte
+                    || receipt.query_start_byte.is_some_and(|start| {
+                        start >= receipt.query_end_byte || (index != 0 && start < query_end)
+                    })
                 {
                     return false;
                 }
@@ -3049,6 +3056,35 @@ mod tests {
                 (RUNTIME_CAPABILITY_TMUX_IMPORT.to_owned(), 1),
             ]),
         }
+    }
+
+    #[test]
+    fn terminal_reply_source_ranges_can_cross_the_requested_cut_but_never_overlap() {
+        use super::{RunId, TerminalReplyObservation, TerminalReplyOutcome, TerminalReplyReceipt};
+
+        let id = RunId::new();
+        let mut observation = TerminalReplyObservation {
+            run_id: id,
+            process_id: 1,
+            covers_after_output_byte: 0,
+            through_output_byte: 24,
+            applied_input_bytes: 0,
+            replies: vec![
+                TerminalReplyReceipt {
+                    query_start_byte: Some(9),
+                    query_end_byte: 16,
+                    outcome: TerminalReplyOutcome::NotApplied {},
+                },
+                TerminalReplyReceipt {
+                    query_start_byte: Some(16),
+                    query_end_byte: 24,
+                    outcome: TerminalReplyOutcome::NotApplied {},
+                },
+            ],
+        };
+        assert!(observation.valid_for(id, 13));
+        observation.replies[1].query_start_byte = Some(15);
+        assert!(!observation.valid_for(id, 13));
     }
 
     #[test]

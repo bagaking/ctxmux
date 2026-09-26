@@ -8360,7 +8360,7 @@ impl OutputLog {
                             (NativeDsrDa, SecondaryAttributes) => return None,
                             (_, vt100::DeviceQuery::PrivateCursorPosition { .. }) => return None,
                         };
-                        turn.admit(end_byte, reply);
+                        turn.admit(end_byte, None, reply);
                         Some(end_byte)
                     })
                     .collect();
@@ -14230,6 +14230,7 @@ mod tests {
             vec![
                 TerminalReplyReceipt {
                     query_end_byte: after_query - 3,
+                    query_start_byte: None,
                     outcome: TerminalReplyOutcome::Applied {
                         applied_range: AppliedInputRange {
                             start_byte: 0,
@@ -14239,6 +14240,7 @@ mod tests {
                 },
                 TerminalReplyReceipt {
                     query_end_byte: after_query,
+                    query_start_byte: None,
                     outcome: TerminalReplyOutcome::NotApplied {}
                 },
             ]

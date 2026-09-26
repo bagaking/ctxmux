@@ -291,7 +291,7 @@ async fn terminal_reply_using_the_last_queue_slot_preserves_a_completed_user_rec
     let range = first.resolve().await.unwrap();
     {
         let mut turn = owner.try_terminal_reply_turn().unwrap();
-        turn.admit(4, b"\x1b[0n".to_vec());
+        turn.admit(4, None, b"\x1b[0n".to_vec());
         turn.advance(4);
     }
     let failure = owner

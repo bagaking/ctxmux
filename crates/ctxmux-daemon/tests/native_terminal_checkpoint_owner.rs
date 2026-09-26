@@ -1101,6 +1101,7 @@ while byte := os.read(0, 1):
         before.replies,
         [TerminalReplyReceipt {
             query_end_byte: 8,
+            query_start_byte: None,
             outcome: TerminalReplyOutcome::Applied {
                 applied_range: AppliedInputRange {
                     start_byte: 1,
@@ -1163,6 +1164,7 @@ while byte := os.read(0, 1):
         after.replies[1],
         TerminalReplyReceipt {
             query_end_byte: split.len() as u64 + 1,
+            query_start_byte: None,
             outcome: TerminalReplyOutcome::Applied {
                 applied_range: AppliedInputRange {
                     start_byte: 10,
@@ -1397,6 +1399,7 @@ while byte := os.read(0, 1):
         completed.replies,
         [TerminalReplyReceipt {
             query_end_byte: cut + 1,
+            query_start_byte: None,
             outcome: TerminalReplyOutcome::Applied {
                 applied_range: AppliedInputRange {
                     start_byte: 11,
@@ -1948,6 +1951,7 @@ while byte := os.read(0, 1):
     assert_eq!(
         observation.replies,
         [TerminalReplyReceipt {
+            query_start_byte: None,
             query_end_byte: 9,
             outcome: TerminalReplyOutcome::Applied {
                 applied_range: AppliedInputRange {
@@ -2005,6 +2009,7 @@ while not os.path.exists(sys.argv[2]):
             assert_eq!(
                 live.replies,
                 [TerminalReplyReceipt {
+                    query_start_byte: None,
                     query_end_byte: data.len() as u64,
                     outcome: TerminalReplyOutcome::NotApplied {},
                 }]

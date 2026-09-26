@@ -3,5 +3,9 @@ import type { TerminalReplyOutcome } from "./TerminalReplyOutcome.js";
 
 export type TerminalReplyReceipt = {
   query_end_byte: number;
+  /**
+   * Original start of a live query when the parser retained its introducer.
+   */
+  query_start_byte?: number;
   outcome: TerminalReplyOutcome;
 };

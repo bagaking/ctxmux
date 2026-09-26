@@ -568,6 +568,7 @@ struct InputCommand {
 
 struct TerminalReplyEntry {
     query_end_byte: u64,
+    query_start_byte: Option<u64>,
     reply: Arc<TerminalReplyState>,
 }
 
@@ -590,6 +591,7 @@ impl TerminalReplyEntry {
     fn snapshot(&self) -> ctxmux_protocol::TerminalReplyReceipt {
         ctxmux_protocol::TerminalReplyReceipt {
             query_end_byte: self.query_end_byte,
+            query_start_byte: self.query_start_byte,
             outcome: mutex_lock(&self.reply.outcome).clone(),
         }
     }
@@ -614,7 +616,12 @@ pub(crate) struct TerminalReplyTurn<'a> {
 }
 
 impl TerminalReplyTurn<'_> {
-    pub(crate) fn admit(&mut self, query_end_byte: u64, data: Vec<u8>) {
+    pub(crate) fn admit(
+        &mut self,
+        query_end_byte: u64,
+        query_start_byte: Option<u64>,
+        data: Vec<u8>,
+    ) {
         use ctxmux_protocol::TerminalReplyOutcome;
         let max_entries = terminal_reply_entry_limit(self.state.input_result_max_entries);
         if self.state.terminal_reply_receipts.len() >= max_entries
@@ -638,6 +645,7 @@ impl TerminalReplyTurn<'_> {
             .terminal_reply_receipts
             .push_back(TerminalReplyEntry {
                 query_end_byte,
+                query_start_byte,
                 reply: Arc::clone(&reply),
             });
         match self.owner.enqueue_input(
@@ -787,9 +795,12 @@ impl HandoffTerminalReplies {
         }
         let mut previous_query_end = self.covers_after_output_byte;
         let mut applied_end = 0;
-        for receipt in &self.receipts {
+        for (index, receipt) in self.receipts.iter().enumerate() {
             if receipt.query_end_byte <= previous_query_end
                 || receipt.query_end_byte > self.through_output_byte
+                || receipt.query_start_byte.is_some_and(|start| {
+                    start >= receipt.query_end_byte || (index != 0 && start < previous_query_end)
+                })
             {
                 return Err("handoff terminal reply query offsets are invalid".to_owned());
             }
@@ -818,6 +829,7 @@ impl HandoffTerminalReplies {
             .into_iter()
             .map(|receipt| TerminalReplyEntry {
                 query_end_byte: receipt.query_end_byte,
+                query_start_byte: receipt.query_start_byte,
                 reply: Arc::new(TerminalReplyState {
                     _memory: budget
                         .reserve(TERMINAL_REPLY_ENTRY_BYTES)
@@ -3959,6 +3971,7 @@ mod tests {
                 through_output_byte: 10,
                 receipts: vec![TerminalReplyReceipt {
                     query_end_byte: 10,
+                    query_start_byte: None,
                     outcome: TerminalReplyOutcome::Applied {
                         applied_range: AppliedInputRange {
                             start_byte: 8,
@@ -4000,6 +4013,7 @@ mod tests {
                 receipts: vec![
                     TerminalReplyReceipt {
                         query_end_byte: 8,
+                        query_start_byte: None,
                         outcome: TerminalReplyOutcome::Applied {
                             applied_range: AppliedInputRange {
                                 start_byte: 1,
@@ -4009,12 +4023,14 @@ mod tests {
                     },
                     TerminalReplyReceipt {
                         query_end_byte: 12,
+                        query_start_byte: None,
                         outcome: TerminalReplyOutcome::Unknown {
                             confirmed_input_bytes: Some(1),
                         },
                     },
                     TerminalReplyReceipt {
                         query_end_byte: 16,
+                        query_start_byte: None,
                         outcome: TerminalReplyOutcome::NotApplied {},
                     },
                 ],
