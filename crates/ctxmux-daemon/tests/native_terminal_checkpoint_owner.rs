@@ -2,8 +2,8 @@
 use ctxmux_client::{Client, replay_bytes};
 use ctxmux_protocol::{
     AppliedInputRange, AttachedSnapshot, RunEvent, RunId, RunInfo, RunSpec, TerminalContinuation,
-    TerminalReadPosition, TerminalReplyOutcome, TerminalReplyProfile, TerminalReplyReceipt,
-    TerminalSize,
+    TerminalDefaultColors, TerminalReadPosition, TerminalReplyOutcome, TerminalReplyProfile,
+    TerminalReplyReceipt, TerminalSize,
 };
 use futures_util::future::join_all;
 use std::{
@@ -1691,6 +1691,261 @@ while byte := os.read(0, 1):
     daemon.stop_run(neighbour.id).await;
 }
 
+fn split_color_query_spec() -> (RunSpec, TerminalDefaultColors) {
+    let mut launch = seed_pressure_spec();
+    let starting = TerminalDefaultColors {
+        foreground: [0x12, 0x34, 0x56],
+        background: [0xab, 0xcd, 0xef],
+    };
+    launch.terminal_replies = Some(TerminalReplyProfile::XtermSixelWithDefaultColors(starting));
+    launch.args[2] = r"
+import os, tty
+tty.setraw(0)
+def expect(expected):
+    data = b''
+    while len(data) < len(expected):
+        part = os.read(0, len(expected) - len(data))
+        assert part
+        data += part
+    assert data == expected, (data, expected)
+os.write(1, b'READY\x1b]10;?;?\x07')
+expect(b'\x1b]10;rgb:1212/3434/5656\x1b\\\x1b]11;rgb:abab/cdcd/efef\x1b\\')
+os.write(1, b'INITIAL')
+expect(b's')
+os.write(1, b'\x1b]11;#336699\x07\x1b]10;?;?\x1b')
+expect(b'f')
+os.write(1, b'\\')
+expect(b'\x1b]10;rgb:2020/3030/4040\x1b\\\x1b]11;rgb:3333/6666/9999\x1b\\')
+os.write(1, b'FINISHED')
+expect(b'x')
+os.write(1, b'\x1b]111\x07\x1b]11;?\x18\x1b]11;?\x07')
+expect(b'\x1b]11;rgb:1010/2020/3030\x1b\\')
+os.write(1, b'RESET')
+expect(b'z')
+os.write(1, b'CONFIRMED')
+"
+    .into();
+    (launch, starting)
+}
+
+async fn expect_clean_exit(client: &Client, id: RunId) {
+    timeout(Duration::from_secs(5), async {
+        loop {
+            match client.status(id).await.unwrap().state {
+                ctxmux_protocol::RunState::Running => sleep(Duration::from_millis(10)).await,
+                terminal => {
+                    break assert_eq!(
+                        terminal,
+                        ctxmux_protocol::RunState::Exited {
+                            code: 0,
+                            signal: None
+                        }
+                    );
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
+}
+
+async fn attached_colors(
+    client: &Client,
+    id: RunId,
+    after_byte: u64,
+) -> (u64, Option<TerminalDefaultColors>) {
+    let (view, snapshot) = client.attach_terminal(id, after_byte).await.unwrap();
+    view.detach().await.unwrap();
+    (
+        snapshot.replay.latest_output_bytes,
+        snapshot.terminal_default_colors,
+    )
+}
+
+#[tokio::test]
+async fn host_color_update_fences_a_split_native_query_across_exec() {
+    let daemon = Daemon::new(true).await;
+    let runtime = daemon.client.runtime_info().await.unwrap();
+    let (launch, starting) = split_color_query_spec();
+    let run = daemon.client.start(launch).await.unwrap();
+    let mut raw = b"READY\x1b]10;?;?\x07INITIAL".to_vec();
+    expect_raw_output(&daemon.client, run.id, &raw).await;
+    let send = |key| daemon.client.input(run.id, vec![key]);
+    assert_eq!((send(b's').await.unwrap()).receipt.range.start_byte, 50);
+    raw.extend_from_slice(b"\x1b]11;#336699\x07");
+    let query_start = raw.len() as u64;
+    raw.extend_from_slice(b"\x1b]10;?;?\x1b");
+    let cut = raw.len() as u64;
+    expect_raw_output(&daemon.client, run.id, &raw).await;
+    let observe = || daemon.client.observe_terminal_replies(run.id, 0);
+    let (_, before) = observe().await.unwrap();
+    assert_eq!(before.through_output_byte, cut);
+    assert_eq!(before.applied_input_bytes, 51);
+    assert_eq!(before.replies.len(), 1);
+    assert_eq!(before.replies[0].query_start_byte, Some(5));
+    assert_eq!(before.replies[0].query_end_byte, 14);
+
+    let attach_colors = |after_byte| attached_colors(&daemon.client, run.id, after_byte);
+    let effective = TerminalDefaultColors {
+        background: [0x33, 0x66, 0x99],
+        ..starting
+    };
+    assert_eq!(attach_colors(cut).await, (cut, Some(effective)));
+
+    let host_colors = TerminalDefaultColors {
+        foreground: [0x20, 0x30, 0x40],
+        background: [0x10, 0x20, 0x30],
+    };
+    assert!(matches!(
+        daemon
+            .client
+            .set_terminal_default_colors(run.id, cut - 1, host_colors)
+            .await
+            .unwrap_err(),
+        ctxmux_client::ClientError::Protocol {
+            code: ctxmux_protocol::ErrorCode::OutputCursorMismatch,
+            ..
+        }
+    ));
+    assert_eq!(attach_colors(cut).await, (cut, Some(effective)));
+    let updated = TerminalDefaultColors {
+        background: effective.background,
+        ..host_colors
+    };
+    assert_eq!(
+        daemon
+            .client
+            .set_terminal_default_colors(run.id, cut, host_colors)
+            .await
+            .unwrap(),
+        updated
+    );
+    assert_eq!(attach_colors(cut).await, (cut, Some(updated)));
+
+    daemon.sighup();
+    daemon
+        .wait_log("adopted inherited listener for handoff")
+        .await;
+    assert_eq!(daemon.client.runtime_info().await.unwrap(), runtime);
+    assert_eq!(daemon.client.status(run.id).await.unwrap().pid, run.pid);
+    expect_raw_output(&daemon.client, run.id, &raw).await;
+    assert_eq!(observe().await.unwrap().1, before);
+    assert_eq!(attach_colors(cut).await, (cut, Some(updated)));
+
+    assert_eq!((send(b'f').await.unwrap()).receipt.range.start_byte, 51);
+    raw.extend_from_slice(b"\\FINISHED");
+    expect_raw_output(&daemon.client, run.id, &raw).await;
+    let (_, after) = daemon
+        .client
+        .observe_terminal_replies(run.id, cut)
+        .await
+        .unwrap();
+    assert_eq!(
+        after.replies,
+        [TerminalReplyReceipt {
+            query_start_byte: Some(query_start),
+            query_end_byte: cut + 1,
+            outcome: TerminalReplyOutcome::Applied {
+                applied_range: AppliedInputRange {
+                    start_byte: 52,
+                    end_byte: 102
+                }
+            },
+        }]
+    );
+    assert_eq!((send(b'x').await.unwrap()).receipt.range.start_byte, 102);
+    raw.extend_from_slice(b"\x1b]111\x07\x1b]11;?\x18\x1b]11;?\x07RESET");
+    expect_raw_output(&daemon.client, run.id, &raw).await;
+    let reset_cut = raw.len() as u64;
+    assert_eq!(
+        attach_colors(reset_cut).await,
+        (reset_cut, Some(host_colors))
+    );
+    assert_eq!((send(b'z').await.unwrap()).receipt.range.start_byte, 128);
+    raw.extend_from_slice(b"CONFIRMED");
+    expect_raw_output(&daemon.client, run.id, &raw).await;
+    assert_eq!(observe().await.unwrap().1.replies.len(), 3);
+    expect_clean_exit(&daemon.client, run.id).await;
+}
+
+#[tokio::test]
+async fn native_color_snapshot_survives_eviction_of_the_raw_setting() {
+    let daemon = Daemon::with_resources(false, Some(r#"{"run_output_bytes":65536}"#)).await;
+    let mut launch = seed_pressure_spec();
+    launch.terminal_replies = Some(TerminalReplyProfile::XtermSixelWithDefaultColors(
+        TerminalDefaultColors {
+            foreground: [0xff; 3],
+            background: [0; 3],
+        },
+    ));
+    launch.args[2] = r"
+import os, sys, tty
+tty.setraw(0)
+pending = memoryview(b'\x1b]11;#112233\x07' + b'x' * 131072 + b'READY')
+while pending:
+    pending = pending[os.write(1, pending):]
+assert os.read(0, 1) == b'q'
+os.write(1, b'\x1b]11;?\x07')
+expected = b'\x1b]11;rgb:1111/2222/3333\x1b\\'
+assert sys.stdin.buffer.read(len(expected)) == expected
+os.write(1, b'VERIFIED')
+os.read(0, 1)
+"
+    .into();
+    let run = daemon.client.start(launch).await.unwrap();
+    let color_set_bytes = b"\x1b]11;#112233\x07".len() as u64;
+    let head = color_set_bytes + 131_072 + 5;
+    timeout(Duration::from_secs(5), async {
+        while daemon
+            .client
+            .status(run.id)
+            .await
+            .unwrap()
+            .latest_output_bytes
+            < head
+        {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let (view, raw) = daemon.client.attach(run.id, 0).await.unwrap();
+    view.detach().await.unwrap();
+    assert!(raw.replay.truncated);
+    assert!(raw.replay.first_available_byte >= color_set_bytes);
+    assert!(replay_bytes(&raw.replay.chunks).ends_with(b"READY"));
+    let (view, terminal) = daemon.client.attach_terminal(run.id, head).await.unwrap();
+    assert_eq!(terminal.replay.latest_output_bytes, head);
+    assert_eq!(
+        terminal.terminal_default_colors,
+        Some(TerminalDefaultColors {
+            foreground: [0xff; 3],
+            background: [0x11, 0x22, 0x33],
+        })
+    );
+    view.detach().await.unwrap();
+    daemon.client.input(run.id, b"q".to_vec()).await.unwrap();
+    let verified = b"\x1b]11;?\x07VERIFIED";
+    timeout(Duration::from_secs(5), async {
+        while daemon
+            .client
+            .status(run.id)
+            .await
+            .unwrap()
+            .latest_output_bytes
+            < head + verified.len() as u64
+        {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let (view, raw) = daemon.client.attach(run.id, head).await.unwrap();
+    assert_eq!(replay_bytes(&raw.replay.chunks), verified);
+    view.detach().await.unwrap();
+    daemon.stop_run(run.id).await;
+}
+
 async fn expect_raw_output(client: &Client, id: RunId, expected: &[u8]) {
     timeout(Duration::from_secs(5), async {
         while client.status(id).await.unwrap().latest_output_bytes < expected.len() as u64 {
@@ -1698,6 +1953,7 @@ async fn expect_raw_output(client: &Client, id: RunId, expected: &[u8]) {
         }
         let (view, snapshot) = client.attach(id, 0).await.unwrap();
         view.detach().await.unwrap();
+        assert_eq!(snapshot.terminal_default_colors, None);
         assert_eq!(replay_bytes(&snapshot.replay.chunks), expected);
     })
     .await

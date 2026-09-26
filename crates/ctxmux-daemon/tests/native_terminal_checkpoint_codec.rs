@@ -861,3 +861,38 @@ fn fitting_wide_character_keeps_its_checkpoint_after_combining_at_the_margin() {
     parser.process("\x1b[?7l\x1b[2G界\u{301}\x1b]2;title\x07\x07".as_bytes());
     assert!(parser.basic_checkpoint().is_some());
 }
+
+#[test]
+fn live_sgr_request_transfers_every_unfinished_cut_without_replaying() {
+    let request = b"\x1bP$qm\x1b\\";
+    let start = 42;
+    let end = start + u64::try_from(request.len()).unwrap();
+    for split in 1..request.len() {
+        let (prefix, suffix) = request.split_at(split);
+        let cut = start + u64::try_from(split).unwrap();
+        let mut original = Parser::default();
+        let unexpected = |action: vt100::TerminalAction<'_>| {
+            panic!("unfinished or replayed request: {action:?}")
+        };
+        original.process_with_terminal_actions(prefix, start, unexpected);
+
+        let checkpoint =
+            serde_json::to_vec(&original.native_live_checkpoint(cut).unwrap()).unwrap();
+        let mut incoming =
+            Parser::from_native_live_checkpoint(serde_json::from_slice(&checkpoint).unwrap(), cut)
+                .unwrap();
+        let mut ranges = Vec::new();
+        incoming.process_with_terminal_actions(suffix, cut, |action| match action {
+            vt100::TerminalAction::SgrStatus { output_range } => ranges.push(output_range),
+            other => panic!("unexpected action: {other:?}"),
+        });
+        assert_eq!(ranges.len(), 1);
+        assert_eq!(ranges[0], start..end);
+        assert!(incoming.is_ground());
+
+        let mut replayed = Parser::default();
+        replayed.process(prefix);
+        replayed.process_with_terminal_actions(suffix, cut, unexpected);
+        original.process_with_terminal_actions(suffix, cut + 1, unexpected);
+    }
+}

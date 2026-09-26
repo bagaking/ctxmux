@@ -241,7 +241,7 @@ async fn selecting_a_terminal_reply_owner_requires_the_dispatch_hello() {
         assert_unsupported(
             result.unwrap_err(),
             RUNTIME_CAPABILITY_NATIVE_TERMINAL_REPLIES,
-            NATIVE_TERMINAL_REPLY_VERSION,
+            1,
             None,
             Some(CommandDisposition::NotApplied),
         );
