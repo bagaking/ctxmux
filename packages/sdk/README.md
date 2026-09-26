@@ -10,6 +10,14 @@ dependency must update both the filename and lockfile integrity.
 See the [upgrade notes](../../docs/releases/0.1.1.md) before connecting to an
 existing Runtime.
 
+| Goal                                  | Start here                                                                                                                    |
+| ------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
+| Launch or reuse a daemon              | [Activate a local Runtime](#activate-a-local-runtime)                                                                         |
+| Target a known daemon                 | [Inspect and fence the endpoint](#inspect-the-runtime-endpoint)                                                               |
+| Follow a live process                 | [Attach to a Run](#attach-to-a-run)                                                                                           |
+| Handle a lost response                | [Start or Fork](#recover-a-creation-result) · [Input](#recover-a-native-input-result) · [Stop](#recover-a-native-stop-result) |
+| Drive a Run independently of its view | [Ordered Input](#independent-ordered-input)                                                                                   |
+
 ## Connect and start a Run
 
 Use the socket of a running `ctxmuxd`. If you do not already have a Runtime,
@@ -36,7 +44,7 @@ const client = new CtxmuxClient({
 });
 const operationKey = createOperationKey(); // retain until disposition is known
 const run = await client.start(
-  defineRun("/bin/sh", {
+  defineRun("sh", {
     cwd: process.cwd(),
     initialSize: { cols: 120, rows: 40 },
   }),
@@ -145,16 +153,16 @@ import {
 } from "@ctxmux/sdk";
 
 const activation = await activateRuntime({
-  executable: "/opt/ctxmux/bin/ctxmuxd",
-  socketPath: "/tmp/my-product/ctxmux.sock",
-  stateDir: "/tmp/my-product/state",
+  executable: "target/debug/ctxmuxd",
+  socketPath: "target/ctxmux.sock",
+  stateDir: "target/ctxmux-state",
   timeoutMs: 30_000,
   childDisposition: "detached",
   requiredCapabilities: { "native.start": 1 },
 });
 
 const run = await activation.client.start({
-  program: "/bin/sh",
+  program: "sh",
   args: ["-c", "printf 'hello\\n'; sleep 30"],
   cwd: null,
   env: {},
@@ -284,9 +292,9 @@ history fields:
 
 ```ts
 const activation = await activateRuntime({
-  executable: "/opt/ctxmux/bin/ctxmuxd",
-  socketPath: "/tmp/my-product/ctxmux.sock",
-  stateDir: "/tmp/my-product/state",
+  executable: "target/debug/ctxmuxd",
+  socketPath: "target/ctxmux.sock",
+  stateDir: "target/ctxmux-state",
   resourceLimits: {
     hot_output_bytes: 134_217_728,
     durable_replay_bytes: 4_294_967_296,
@@ -294,21 +302,14 @@ const activation = await activateRuntime({
 });
 ```
 
-The hot default is 1 GiB shared across Runs, not a total-process memory cap.
-Durable replay defaults to actual filesystem funding; an explicit quota covers
-logical replay payload rather than all database, checkpoint and compaction
-space. Omitted per-Run quotas follow their aggregate owners. Retention is a
-recent window with explicit truncation, not permanent archival.
-
-The current `RuntimeResourceLimits` type also exposes advanced worker, queue
-and owner-budget fields. They are not required setup. The two handoff-only Input
-and diagnostic quotas are removed; their original control owner funds retained
-state. Omitted foreground observation memory follows the selected worker width,
-and a planned exec restores the complete established policy. Further surface
-reduction remains open work. Defaults, CLI/environment precedence, startup-only semantics
-and the complete current field contract are described in the
+The two fields limit retained replay bytes. A reader can encounter
+truncation as history moves forward. See the
 [root configuration guide](../../README.md#configuration-choose-persistence-then-use-the-defaults)
-and [resource policy](../../docs/architecture/choices/019-resource-policy-and-honest-qualification.md).
+for defaults and activation, and the
+[resource policy](../../docs/architecture/choices/019-resource-policy-and-honest-qualification.md#user-configuration-contract)
+for advanced fields, admission and pressure.
+
+## Recover a creation result
 
 `start` and `fork` accept an optional caller-retained creation operation key.
 While the resulting Run is retained, an exact same-key request returns its current
@@ -433,13 +434,15 @@ composite is the race-free path when recovery intent must exist before that EOF.
 
 ## Discover and observe a tmux-owned pane
 
-Tmux discovery and import use the same public daemon protocol as native Runs:
+Supply the server socket (`tmuxSocket`) and the user's chosen pane
+(`selectedPaneId`) to a memory-only Runtime.
 
 ```ts
-const { tmuxVersion, panes } = await client.discoverTmux("/path/to/tmux.sock");
-if (panes.length === 0) throw new Error("no live tmux panes");
+const { tmuxVersion, panes } = await client.discoverTmux(tmuxSocket);
+const pane = panes.find((item) => item.pane_id === selectedPaneId);
+if (!pane) throw new Error("selected pane unavailable");
 
-const run = await client.importTmux(panes[0].socket_path, panes[0].pane_id);
+const run = await client.importTmux(pane.socket_path, pane.pane_id);
 const attachment = await client.attach(run.id);
 
 console.log(tmuxVersion, run.backend, run.capabilities);
@@ -459,8 +462,7 @@ server replacement interrupts the Run rather than silently following it.
 The server/session/window/pane fields live in `run.backend`; the pane PID
 observed at import is `run.pid`. For tmux that PID is identity evidence, not
 ctxmux process authority. A linked pane may appear in multiple discovery rows;
-because generation 14 imports by socket path plus pane ID, an ambiguous linked
-target is rejected rather than selected by row order.
+the daemon rejects an ambiguous socket and pane ID pair.
 
 The tmux slice is read-only and memory-only. `run.spec` is `null`; input,
 resize, stop, and both fork levels are unsupported. Replay is
@@ -562,8 +564,8 @@ length; empty ordinary input returns an empty interval without writing bytes.
 This proves the complete payload reached the daemon-owned PTY write boundary,
 not that the child consumed or interpreted it. A later Run snapshot may include
 other writers, and replies can arrive out of interval order; neither is used to
-reconstruct or monotonically validate this command's range. Protocol generation
-24 advertises `native.input_range: 1`; there is no count-only fallback. A resize
+reconstruct or monotonically validate this command's range. Require
+`native.input_range: 1` to rely on byte intervals. A resize
 receipt contains the size read back from the owning PTY, which may differ from
 the request. An interrupt receipt proves the native owner delivered `SIGINT` to
 the Run's current foreground process group. A stop receipt reports `graceful`
@@ -615,21 +617,7 @@ Other commands cannot confirm input bytes, even zero. An impossible prefix
 invalidates the result. The SDK closes that connection and marks unresolved
 commands `unknown`, preserving earlier valid results. It never replays input.
 
-## Protocol source of truth
-
-Types under `src/generated` are generated from `ctxmux-protocol` with `ts-rs`.
-Run `scripts/generate-protocol-types.sh` from the repository root after changing
-Rust wire types. `scripts/check-protocol-types.sh` verifies that committed
-declarations have not drifted.
-
-`npm run test:creation-failure` at the repository root builds the actual Native
-failure fixture, CLI and SDK. It checks before- and after-COMMIT process effects,
-exact operation receipts, and original unknown Start/Fork recovery through
-independent Node/CLI readers and a real daemon restart. It also builds a separate
-SDK mutation that drops the owner facts. Source and executable identities are
-recorded under `target/`.
-
-### Independent ordered Input
+## Independent ordered Input
 
 `client.openInput(runId)` opens an input-only connection and returns an
 `InputChannel`. Its `snapshot` is the original same-connection RunInfo, and
@@ -662,8 +650,22 @@ preserves its original `unknown` outcome when no unique result was received.
 
 `closed` resolves on local close, transport loss or original Run terminal
 retirement, separately from pending command results. Output detach/view failure
-cannot close this input wire, and closing it does not stop the Run. This is a
-protocol-25 `native.input_channel: 1` capability, not a recoverable operation or
-a general Resize/Signal/Stop surface. Rust exposes the equivalent
+cannot close this input wire, and closing it does not stop the Run. Require
+`native.input_channel: 1`. Use the separate APIs for recoverable Input,
+Resize, Signal and Stop. Rust exposes the equivalent
 `Client::open_input`, immutable `snapshot()`/`runtime()` borrows,
 `wait_writable`, `input`, `close` and `closed` methods.
+
+## Protocol source of truth
+
+Types under `src/generated` are generated from `ctxmux-protocol` with `ts-rs`.
+Run `scripts/generate-protocol-types.sh` from the repository root after changing
+Rust wire types. `scripts/check-protocol-types.sh` verifies that committed
+declarations have not drifted.
+
+`npm run test:creation-failure` at the repository root builds the actual Native
+failure fixture, CLI and SDK. It checks before- and after-COMMIT process effects,
+exact operation receipts, and original unknown Start/Fork recovery through
+independent Node/CLI readers and a real daemon restart. It also builds a separate
+SDK mutation that drops the owner facts. Source and executable identities are
+recorded under `target/`.
