@@ -463,7 +463,338 @@ impl std::io::Write for Parser {
 
 #[cfg(test)]
 mod tests {
-    use super::Parser;
+    use super::{DeviceQuery, Parser, TerminalAction};
+    use crate::{DefaultColorAction, OscAction};
+
+    #[test]
+    fn live_actions_keep_original_ranges_and_order_at_every_split() {
+        let foreground = b"\x1b]10;#369;?\x07";
+        let csi = b"\x1b[6n";
+        let clipboard = b"\x1b]52;c;YQ==\x1b\\";
+        let prefix = b"ok";
+        let middle = b"o";
+        let bytes = [prefix.as_slice(), foreground, middle, csi, clipboard, b"z"].concat();
+        let base = 300u64;
+        let foreground_start = base + u64::try_from(prefix.len()).unwrap();
+        let foreground_end = foreground_start + u64::try_from(foreground.len()).unwrap();
+        let csi_end = foreground_end + u64::try_from(middle.len() + csi.len()).unwrap();
+        let clipboard_end = csi_end + u64::try_from(clipboard.len()).unwrap();
+        let expected = [
+            TerminalAction::Osc {
+                output_range: foreground_start..foreground_end,
+                action: OscAction::DefaultColors([
+                    Some(DefaultColorAction::Set([0x30, 0x60, 0x90])),
+                    Some(DefaultColorAction::Query),
+                ]),
+            },
+            TerminalAction::DeviceQuery {
+                start_output_byte: Some(csi_end - 4),
+                end_output_byte: csi_end,
+                query: DeviceQuery::CursorPosition { row: 0, col: 3 },
+            },
+            TerminalAction::Osc {
+                output_range: csi_end..clipboard_end,
+                action: OscAction::ClipboardWrite {
+                    selection: b"c",
+                    encoded: b"YQ==",
+                },
+            },
+        ];
+
+        for split in 0..=bytes.len() {
+            let mut parser = Parser::default();
+            let mut expected = expected.iter();
+            let mut observe = |action: TerminalAction<'_>| {
+                assert_eq!(&action, expected.next().unwrap(), "split {split}");
+            };
+            parser.process_with_terminal_actions(&bytes[..split], base, &mut observe);
+            parser.process_with_terminal_actions(
+                &bytes[split..],
+                base + u64::try_from(split).unwrap(),
+                &mut observe,
+            );
+            assert!(expected.next().is_none(), "split {split}");
+            assert_eq!(parser.screen().contents(), "okoz");
+            assert!(!parser.has_pending_live_osc());
+        }
+    }
+
+    #[test]
+    fn live_osc_completes_only_at_bel_or_final_backslash() {
+        let mut parser = Parser::default();
+        let bytes = b"\x1b]11;rgb:1/7/f\x1b";
+        for (offset, byte) in bytes.iter().enumerate() {
+            parser.process_with_terminal_actions(
+                std::slice::from_ref(byte),
+                u64::try_from(offset).unwrap(),
+                |action| panic!("unfinished live action {action:?}"),
+            );
+            assert!(parser.has_pending_live_osc());
+        }
+        parser.set_size(25, 81);
+        let end = u64::try_from(bytes.len()).unwrap();
+        let mut observed = 0;
+        parser.process_with_terminal_actions(b"\\", end, |action| {
+            observed += 1;
+            assert_eq!(
+                action,
+                TerminalAction::Osc {
+                    output_range: 0..end + 1,
+                    action: OscAction::DefaultColors([
+                        None,
+                        Some(DefaultColorAction::Set([0x11, 0x77, 0xff])),
+                    ]),
+                }
+            );
+        });
+        assert_eq!(observed, 1);
+        assert!(!parser.has_pending_live_osc());
+
+        let resets = [b"\x1b]110\x07".as_slice(), b"\x1b]111;\x07"];
+        let mut offset = end + 1;
+        for (slot, command) in resets.into_iter().enumerate() {
+            let next = offset + u64::try_from(command.len()).unwrap();
+            let mut slots = [None; 2];
+            slots[slot] = Some(DefaultColorAction::Reset);
+            parser.process_with_terminal_actions(command, offset, |action| {
+                observed += 1;
+                assert_eq!(
+                    action,
+                    TerminalAction::Osc {
+                        output_range: offset..next,
+                        action: OscAction::DefaultColors(slots),
+                    }
+                );
+            });
+            offset = next;
+        }
+        assert_eq!(observed, 3);
+    }
+
+    #[test]
+    fn incomplete_or_invalid_osc_never_claims_a_live_range() {
+        let invalid: &[&[u8]] = &[
+            b"\x1b]11;?\x18",
+            b"\x1b]11;?\x1a",
+            b"\x1b]11;?\x1b\x18",
+            b"\x1b]11;?\x1b\x1a",
+            b"\x1b]11;?\x1b[A",
+            b"\x1b]11;?\x1b\x1b\\",
+            b"\x1b]11;?\x1b\x0d\\",
+            b"\x1b]1\x001;?\x07",
+            b"\x1b\x00]11;?\x07",
+            b"\x9d11;?\x07",
+            b"\x1b]52;c;YQ==\x9c\x07",
+            b"\x1b]52;c;?\x07",
+            b"\x1b]52;c\x07",
+            b"\x1b]52;c;YQ==;extra\x07",
+            b"\x1b]10;?;?;?\x07",
+            b"\x1b]10;?;named-color\x07",
+            b"\x1b]11;?;?\x07",
+            b"\x1b]110;extra\x07",
+        ];
+        let oversized = [
+            b"\x1b]52;c;".as_slice(),
+            &vec![b'a'; vte::MAX_OSC_RAW],
+            b"\x1b\\",
+        ]
+        .concat();
+        for command in invalid.iter().copied().chain([oversized.as_slice()]) {
+            let mut parser = Parser::default();
+            for (index, byte) in command.iter().enumerate() {
+                parser.process_with_terminal_actions(
+                    std::slice::from_ref(byte),
+                    u64::try_from(index).unwrap(),
+                    |action| panic!("invalid OSC {command:?} yielded {action:?}"),
+                );
+            }
+            assert!(!parser.has_pending_live_osc(), "{command:?}");
+            let valid = b"\x1b]52;;\x07";
+            let start = u64::try_from(command.len()).unwrap();
+            let mut observed = 0;
+            parser.process_with_terminal_actions(valid, start, |action| {
+                observed += 1;
+                assert_eq!(
+                    action,
+                    TerminalAction::Osc {
+                        output_range: start..start + u64::try_from(valid.len()).unwrap(),
+                        action: OscAction::ClipboardWrite {
+                            selection: b"",
+                            encoded: b"",
+                        },
+                    }
+                );
+            });
+            assert_eq!(observed, 1);
+        }
+    }
+
+    #[test]
+    fn historical_bytes_and_gaps_do_not_authorize_live_completion() {
+        let bytes = b"\x1b]52;c;YQ==\x1b\\";
+        for split in 1..=bytes.len() {
+            let mut parser = Parser::default();
+            parser.process(&bytes[..split]);
+            assert!(!parser.has_pending_live_osc());
+            parser.process_with_terminal_actions(
+                &bytes[split..],
+                u64::try_from(split).unwrap(),
+                |action| panic!("historical prefix yielded {action:?}, split {split}"),
+            );
+        }
+
+        let prefix = b"\x1b]11;?";
+        let mut parser = Parser::default();
+        parser.process_with_terminal_actions(prefix, 30, |action| {
+            panic!("unfinished live action {action:?}");
+        });
+        let next = 30 + u64::try_from(prefix.len()).unwrap();
+        parser.process_with_terminal_actions(b"\x07", next + 1, |action| {
+            panic!("output gap yielded {action:?}");
+        });
+        assert!(!parser.has_pending_live_osc());
+
+        parser.process_with_terminal_actions(prefix, 90, |action| {
+            panic!("unfinished live action {action:?}");
+        });
+        parser.process_tracking_carry(b"\x1b", &mut Some(Vec::new()));
+        parser.process_with_terminal_actions(
+            b"\\",
+            90 + u64::try_from(prefix.len()).unwrap() + 1,
+            |action| panic!("historical terminator prefix yielded {action:?}"),
+        );
+        assert!(!parser.has_pending_live_osc());
+    }
+
+    #[cfg(feature = "native-checkpoint")]
+    #[test]
+    fn live_checkpoint_completes_an_osc_once_from_every_split() {
+        let start = 70;
+        let expected = OscAction::DefaultColors([None, Some(DefaultColorAction::Query)]);
+        for bytes in [b"\x1b]11;?\x07".as_slice(), b"\x1b]11;?\x1b\\"] {
+            for split in 1..bytes.len() {
+                let mut parser = Parser::default();
+                parser.process_with_terminal_actions(&bytes[..split], start, |action| {
+                    panic!("unfinished live action {action:?} at split {split}");
+                });
+                let cut = start + u64::try_from(split).unwrap();
+                assert!(parser.has_pending_live_osc());
+                let checkpoint =
+                    serde_json::to_vec(&parser.native_live_checkpoint(cut).unwrap()).unwrap();
+                let mut resumed = Parser::from_native_live_checkpoint(
+                    serde_json::from_slice(&checkpoint).unwrap(),
+                    cut,
+                )
+                .unwrap();
+                assert!(resumed.has_pending_live_osc());
+                let end = start + u64::try_from(bytes.len()).unwrap();
+                let mut actions = 0;
+                resumed.process_with_terminal_actions(&bytes[split..], cut, |action| {
+                    actions += 1;
+                    assert_eq!(
+                        action,
+                        TerminalAction::Osc {
+                            output_range: start..end,
+                            action: expected,
+                        }
+                    );
+                });
+                assert_eq!(actions, 1);
+                assert!(!resumed.has_pending_live_osc());
+                assert!(resumed.is_ground());
+
+                let mut replayed =
+                    Parser::from_native_checkpoint(serde_json::from_slice(&checkpoint).unwrap())
+                        .unwrap();
+                assert!(!replayed.has_pending_live_osc());
+                replayed.process_with_terminal_actions(&bytes[split..], cut, |action| {
+                    panic!("lexical restore yielded live action {action:?} at split {split}");
+                });
+                assert!(replayed.is_ground());
+            }
+        }
+    }
+
+    #[cfg(feature = "native-checkpoint")]
+    #[test]
+    fn live_checkpoint_rejects_missing_or_inconsistent_provenance() {
+        let mut parser = Parser::default();
+        let prefix = b"\x1b]11;?\x1b";
+        let start = 70;
+        let cut = start + u64::try_from(prefix.len()).unwrap();
+        parser.process_with_terminal_actions(prefix, start, |action| {
+            panic!("unfinished live action {action:?}");
+        });
+        assert!(parser.native_live_checkpoint(cut - 1).is_none());
+        let state = serde_json::to_value(parser.native_live_checkpoint(cut).unwrap()).unwrap();
+        assert!(Parser::from_native_live_checkpoint(
+            serde_json::from_value(state.clone()).unwrap(),
+            cut + 1,
+        )
+        .is_none());
+
+        let lexical_only = serde_json::to_value(parser.native_checkpoint().unwrap()).unwrap();
+        assert!(lexical_only.get("live_origin").is_none());
+        assert!(Parser::from_native_live_checkpoint(
+            serde_json::from_value(lexical_only).unwrap(),
+            cut,
+        )
+        .is_none());
+
+        let mut bad_range = state.clone();
+        bad_range["live_origin"]["escape_end"] = serde_json::json!(start + 2);
+        assert!(Parser::from_native_live_checkpoint(
+            serde_json::from_value(bad_range).unwrap(),
+            cut,
+        )
+        .is_none());
+
+        let mut bad_lexical = state;
+        bad_lexical["lexical"] = serde_json::Value::Null;
+        assert!(Parser::from_native_live_checkpoint(
+            serde_json::from_value(bad_lexical).unwrap(),
+            cut,
+        )
+        .is_none());
+    }
+
+    #[cfg(feature = "native-checkpoint")]
+    #[test]
+    fn live_cut_after_historical_osc_preserves_only_the_live_escape() {
+        let mut parser = Parser::default();
+        let history = b"\x1b]11;?";
+        parser.process(history);
+        let escape_start = u64::try_from(history.len()).unwrap();
+        parser.process_with_terminal_actions(b"\x1b", escape_start, |action| {
+            panic!("unfinished live action {action:?}");
+        });
+        let cut = escape_start + 1;
+        let state = serde_json::to_vec(&parser.native_live_checkpoint(cut).unwrap()).unwrap();
+        let mut resumed =
+            Parser::from_native_live_checkpoint(serde_json::from_slice(&state).unwrap(), cut)
+                .unwrap();
+        resumed.process_with_terminal_actions(b"\\", cut, |action| {
+            panic!("historical OSC yielded live action {action:?}");
+        });
+        assert!(resumed.is_ground());
+
+        let mut resumed =
+            Parser::from_native_live_checkpoint(serde_json::from_slice(&state).unwrap(), cut)
+                .unwrap();
+        let suffix = b"]11;?\x07";
+        let mut actions = 0;
+        resumed.process_with_terminal_actions(suffix, cut, |action| {
+            actions += 1;
+            assert_eq!(
+                action,
+                TerminalAction::Osc {
+                    output_range: escape_start..cut + u64::try_from(suffix.len()).unwrap(),
+                    action: OscAction::DefaultColors([None, Some(DefaultColorAction::Query)]),
+                }
+            );
+        });
+        assert_eq!(actions, 1);
+    }
 
     #[test]
     fn title_survives_the_physical_replay_seam_without_replaying_the_osc() {
