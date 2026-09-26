@@ -1,3 +1,4 @@
+import type { OutputPage } from "./generated/OutputPage.js";
 import { InputChannel } from "./input-channel.js";
 import { randomUUID } from "node:crypto";
 
@@ -48,6 +49,7 @@ import {
   PROTOCOL_VERSION,
   RUNTIME_CAPABILITY_NATIVE_INPUT_RECEIPT,
   RUNTIME_CAPABILITY_NATIVE_RECOVERABLE_STOP,
+  RUNTIME_CAPABILITY_OUTPUT_PAGE,
   RUNTIME_CAPABILITY_NATIVE_TERMINAL_READ_POSITION,
   RUNTIME_CAPABILITY_NATIVE_LIST_LIVE,
   NATIVE_TERMINAL_REPLY_VERSION,
@@ -949,6 +951,70 @@ export class CtxmuxClient {
     return await this.#attach(id, afterByte, "terminal");
   }
 
+  /** Read a page of [afterByte, throughByte) without subscribing. Continue
+   * at chunk.end_byte with the same throughByte. Never advance on truncation. */
+  public async readOutputRange(
+    id: RunId,
+    afterByte: number,
+    throughByte: number,
+    options: { readonly signal?: AbortSignal } = {},
+  ): Promise<OutputPage> {
+    validateCursor(afterByte, "afterByte");
+    validateCursor(throughByte, "throughByte");
+    if (afterByte > throughByte) throw new RangeError("reversed output range");
+    const result = await this.#request(
+      {
+        type: "read_output_range",
+        id,
+        after_byte: afterByte,
+        through_byte: throughByte,
+      },
+      options.signal,
+    );
+    if (
+      result.type !== "output_page" ||
+      result.page.id !== id ||
+      result.page.after_byte !== afterByte ||
+      result.page.through_byte !== throughByte ||
+      result.page.terminal !== null
+    ) {
+      throw new CtxmuxInvalidFrameError(
+        "$frame.response",
+        "the requested original output interval",
+      );
+    }
+    return result.page;
+  }
+
+  /** Apply just this page and its ordered geometry to the retained screen.
+   * Use attachTerminalRead instead if the screen has been discarded. */
+  public async readTerminalDelta(
+    id: RunId,
+    position: TerminalReadPosition,
+    options: { readonly signal?: AbortSignal } = {},
+  ): Promise<OutputPage> {
+    validateTerminalReadPosition(position, "position");
+    const submitted = { ...position };
+    const result = await this.#request(
+      { type: "read_terminal_delta", id, position: submitted },
+      options.signal,
+    );
+    if (
+      result.type !== "output_page" ||
+      result.page.id !== id ||
+      result.page.terminal?.position.seed_id !== submitted.seed_id ||
+      result.page.terminal.position.through_byte !== submitted.through_byte ||
+      result.page.terminal.position.resize_revision !==
+        submitted.resize_revision
+    ) {
+      throw new CtxmuxInvalidFrameError(
+        "$frame.response",
+        "the requested original terminal position",
+      );
+    }
+    return result.page;
+  }
+
   /** Capture the current read position or restore a saved one from this Native owner. */
   public async attachTerminalRead(
     id: RunId,
@@ -1229,6 +1295,12 @@ export class CtxmuxClient {
   async #request(request: Request, signal?: AbortSignal): Promise<Response> {
     const { wire, runtime } = await this.#connectForDispatch(signal);
     try {
+      if (
+        request.type === "read_output_range" ||
+        request.type === "read_terminal_delta"
+      ) {
+        requireCapability(runtime, RUNTIME_CAPABILITY_OUTPUT_PAGE);
+      }
       if (request.type === "list_live") {
         requireCapability(runtime, RUNTIME_CAPABILITY_NATIVE_LIST_LIVE);
       }

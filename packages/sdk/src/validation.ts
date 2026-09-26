@@ -428,6 +428,10 @@ function response(value: unknown, path: string): void {
       exactFields(valueRecord, path, ["type", "key", "outcome"]);
       inputReceipt(valueRecord, path);
       return;
+    case "output_page":
+      exactFields(valueRecord, path, ["type", "page"]);
+      outputPage(valueRecord.page, `${path}.page`);
+      return;
     case "terminal_replies":
       exactFields(valueRecord, path, ["type", "observation"]);
       terminalReplyObservation(valueRecord.observation, `${path}.observation`);
@@ -1543,6 +1547,83 @@ function outputReplayHeader(value: unknown, path: string): void {
     `${path}.latest_output_bytes`,
   );
   boolean(replay.truncated, `${path}.truncated`);
+}
+
+function outputPage(value: unknown, path: string): void {
+  const page = record(value, path);
+  exactFields(page, path, [
+    "id",
+    "after_byte",
+    "through_byte",
+    "first_available_byte",
+    "latest_output_bytes",
+    "truncated",
+    "chunk",
+    "terminal",
+  ]);
+  runId(page.id, `${path}.id`);
+  for (const key of [
+    "after_byte",
+    "through_byte",
+    "first_available_byte",
+    "latest_output_bytes",
+  ])
+    validateCursorValue(page[key], `${path}.${key}`);
+  const after = page.after_byte as number,
+    through = page.through_byte as number,
+    head = page.latest_output_bytes as number,
+    floor = page.first_available_byte as number;
+  if (after > through || floor > head)
+    throw invalid(path, "ordered output boundaries");
+  if (boolean(page.truncated, `${path}.truncated`)) {
+    if (page.chunk !== null || page.terminal !== null)
+      throw invalid(path, "a gap without replacement bytes or progress");
+    return;
+  }
+  if (after < floor || through > head)
+    throw invalid(path, "an available interval");
+  let end = after;
+  if (page.chunk !== null) {
+    outputChunk(page.chunk, `${path}.chunk`);
+    const chunk = record(page.chunk, `${path}.chunk`);
+    end = chunk.end_byte as number;
+    if (chunk.start_byte !== after || end > through)
+      throw invalid(path, "a contiguous prefix of the requested interval");
+  } else if (after !== through)
+    throw invalid(path, "progress over a nonempty interval");
+  if (page.terminal === null) return;
+  const delta = record(page.terminal, `${path}.terminal`);
+  exactFields(delta, path, ["position", "next_position", "resizes"]);
+  validateTerminalReadPosition(delta.position, `${path}.terminal.position`);
+  validateTerminalReadPosition(
+    delta.next_position,
+    `${path}.terminal.next_position`,
+  );
+  let revision = delta.position.resize_revision,
+    cursor = after;
+  for (const entry of array(delta.resizes, `${path}.terminal.resizes`)) {
+    const resize = record(entry, path);
+    exactFields(resize, path, ["through_byte", "resize_revision", "size"]);
+    validateCursorValue(resize.through_byte, `${path}.through_byte`);
+    validateCursorValue(resize.resize_revision, `${path}.resize_revision`);
+    terminalSize(resize.size, `${path}.size`, true);
+    if (
+      resize.resize_revision !== revision + 1 ||
+      (resize.through_byte as number) < cursor ||
+      (resize.through_byte as number) > end
+    )
+      throw invalid(path, "ordered contiguous geometry within this page");
+    revision++;
+    cursor = resize.through_byte as number;
+  }
+  if (
+    through !== head ||
+    delta.position.through_byte !== after ||
+    delta.next_position.seed_id !== delta.position.seed_id ||
+    delta.next_position.through_byte !== end ||
+    delta.next_position.resize_revision !== revision
+  )
+    throw invalid(path, "the exact resulting terminal position");
 }
 
 function outputChunk(value: unknown, path: string): void {

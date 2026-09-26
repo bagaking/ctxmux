@@ -112,6 +112,7 @@ export {
   NATIVE_TERMINAL_REPLY_VERSION,
   RUNTIME_CAPABILITY_NATIVE_RECOVERABLE_INPUT,
   RUNTIME_CAPABILITY_NATIVE_RECOVERABLE_STOP,
+  RUNTIME_CAPABILITY_OUTPUT_PAGE,
   RUNTIME_CAPABILITY_NATIVE_TERMINAL_READ_POSITION,
   RUNTIME_CAPABILITY_NATIVE_LIST_LIVE,
   RUNTIME_CAPABILITY_FOREGROUND_OBSERVATION,
@@ -256,3 +257,5 @@ export type { TerminalReplyProfile } from "./generated/TerminalReplyProfile.js";
 export type { TerminalReplyOutcome } from "./generated/TerminalReplyOutcome.js";
 export type { TerminalReplyReceipt } from "./generated/TerminalReplyReceipt.js";
 export type { TerminalReplyObservation } from "./generated/TerminalReplyObservation.js";
+export type { OutputPage } from "./generated/OutputPage.js";
+export type { TerminalDelta } from "./generated/TerminalDelta.js";
