@@ -11,8 +11,10 @@ this standard for batching, indexing, lossless compression and repeated reads.
 Its [local usage grounding](reviews/replay-storage-usage-grounding.md) informs
 workload selection without becoming a capacity limit or a production SLA.
 
-See the [protocol 32 comparison](reviews/protocol-32-benchmark.md) for measured
-builds, fault timing, shared probes and storage ratios.
+The [protocol comparison](reviews/protocol-32-benchmark.md) records
+the original tmux and storage measurements. The
+[reader comparison](reviews/reader-throughput.md) works through a burst
+regression and a delayed shared probe using the original frames.
 
 ## What a result must establish
 
@@ -213,6 +215,11 @@ configured payload. The numerator excludes replayed history and fixture
 markers. Report attachment and arming times separately. The mixed burst
 activates only the selected quarter of the fleet and keeps the other Runs
 idle. Keep the sustained-output probe phase separate from both burst phases.
+
+For archives that report both durations, label the rate using `seconds`
+as the full phase rate. Use `release_to_verified_seconds` for capture.
+Their difference measures setup time. Keep the payload numerator fixed
+when explaining why the two rates move in different directions.
 
 ### Public terminal probe and desktop echo
 
