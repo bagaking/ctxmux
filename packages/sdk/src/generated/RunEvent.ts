@@ -4,6 +4,7 @@ import type { NativeServiceSnapshot } from "./NativeServiceSnapshot.js";
 import type { OutputChunk } from "./OutputChunk.js";
 import type { OutputGapCauses } from "./OutputGapCauses.js";
 import type { RunState } from "./RunState.js";
+import type { TerminalReplyProjection } from "./TerminalReplyProjection.js";
 import type { TerminalSize } from "./TerminalSize.js";
 import type { TmuxRunEvent } from "./TmuxRunEvent.js";
 
@@ -20,6 +21,10 @@ export type RunEvent =
        * neither live provenance nor coverage. Raw bytes are never modified.
        */
       terminal_query_end_bytes?: Array<number>;
+      /**
+       * Original terminal owner's live presentation edits. Replay and Raw omit them.
+       */
+      terminal_reply_projection?: TerminalReplyProjection;
     }
   | {
       type: "service_changed";

@@ -28,6 +28,9 @@ const ERROR_CODES: ReadonlySet<ErrorCode> = new Set([
   "input_operation_conflict",
   "stop_operation_conflict",
   "input_cursor_mismatch",
+  "output_cursor_mismatch",
+  "clipboard_unauthorized",
+  "clipboard_busy",
   "daemon_instance_mismatch",
   "run_capacity",
   "control_backpressure",
@@ -60,6 +63,25 @@ export function validateServerFrame(value: unknown): ServerFrame {
     case "response":
       exactFields(frame, "$frame", ["type", "response"]);
       response(frame.response, "$frame.response");
+      break;
+    case "clipboard_opened":
+      exactFields(frame, "$frame", ["type", "id", "through_byte"]);
+      runId(frame.id, "$frame.id");
+      validateCursorValue(frame.through_byte, "$frame.through_byte");
+      break;
+    case "clipboard_action": {
+      exactFields(frame, "$frame", ["type", "action"]);
+      const action = record(frame.action, "$frame.action");
+      exactFields(action, "$frame.action", ["range", "selection", "encoded"]);
+      clipboardRange(action.range, "$frame.action.range");
+      string(action.selection, "$frame.action.selection");
+      string(action.encoded, "$frame.action.encoded");
+      break;
+    }
+    case "clipboard_settled":
+      exactFields(frame, "$frame", ["type", "range", "outcome"]);
+      clipboardRange(frame.range, "$frame.range");
+      clipboardOutcome(frame.outcome, "$frame.outcome");
       break;
     case "input_opened":
       exactFields(frame, "$frame", ["type", "run"]);
@@ -421,6 +443,20 @@ export function validateRunSpec(value: unknown, path = "$runSpec"): RunSpec {
   return value as RunSpec;
 }
 
+function clipboardRange(value: unknown, path: string): void {
+  const range = record(value, path);
+  exactFields(range, path, ["start_byte", "end_byte"]);
+  validateCursorValue(range.start_byte, `${path}.start_byte`);
+  validateCursorValue(range.end_byte, `${path}.end_byte`);
+  if (Number(range.start_byte) >= Number(range.end_byte))
+    throw invalid(path, "nonempty original output range");
+}
+
+function clipboardOutcome(value: unknown, path: string): void {
+  if (value !== "applied" && value !== "not_applied" && value !== "unknown")
+    throw invalid(path, "clipboard write disposition");
+}
+
 function response(value: unknown, path: string): void {
   const valueRecord = record(value, path);
   switch (discriminant(valueRecord, path)) {
@@ -435,6 +471,37 @@ function response(value: unknown, path: string): void {
     case "terminal_replies":
       exactFields(valueRecord, path, ["type", "observation"]);
       terminalReplyObservation(valueRecord.observation, `${path}.observation`);
+      return;
+    case "clipboard_receipt":
+      exactFields(valueRecord, path, [
+        "type",
+        "id",
+        "range",
+        "outcome",
+        "lost_through_byte",
+      ]);
+      runId(valueRecord.id, `${path}.id`);
+      clipboardRange(valueRecord.range, `${path}.range`);
+      if (valueRecord.outcome !== null)
+        clipboardOutcome(valueRecord.outcome, `${path}.outcome`);
+      validateCursorValue(
+        valueRecord.lost_through_byte,
+        `${path}.lost_through_byte`,
+      );
+      return;
+    case "terminal_default_colors_set":
+      exactFields(valueRecord, path, [
+        "type",
+        "id",
+        "through_byte",
+        "effective_colors",
+      ]);
+      runId(valueRecord.id, `${path}.id`);
+      validateCursorValue(valueRecord.through_byte, `${path}.through_byte`);
+      terminalDefaultColors(
+        valueRecord.effective_colors,
+        `${path}.effective_colors`,
+      );
       return;
     case "creation_retirement":
     case "creation_retirement_observation": {
@@ -704,11 +771,39 @@ function foregroundObservation(value: unknown, path: string): void {
 
 function attachedHeader(value: unknown, path: string): void {
   const header = record(value, path);
-  exactFields(header, path, ["run", "replay", "terminal", "resize_revision"]);
+  exactFields(header, path, [
+    "run",
+    "replay",
+    "terminal",
+    "terminal_default_colors",
+    "resize_revision",
+  ]);
   runInfo(header.run, `${path}.run`);
   outputReplayHeader(header.replay, `${path}.replay`);
   validateCursorValue(header.resize_revision, `${path}.resize_revision`);
   terminalContinuation(header.terminal, `${path}.terminal`, header);
+  if (header.terminal_default_colors !== undefined) {
+    terminalDefaultColors(
+      header.terminal_default_colors,
+      `${path}.terminal_default_colors`,
+    );
+  }
+}
+
+function terminalDefaultColors(value: unknown, path: string): void {
+  const colors = record(value, path);
+  exactFields(colors, path, ["foreground", "background"]);
+  for (const field of ["foreground", "background"]) {
+    const channels = array(colors[field], `${path}.${field}`);
+    if (
+      channels.length !== 3 ||
+      channels.some(
+        (n) =>
+          typeof n !== "number" || !Number.isInteger(n) || n < 0 || n > 255,
+      )
+    )
+      throw invalid(`${path}.${field}`, "three RGB byte values");
+  }
 }
 
 function terminalContinuation(
@@ -871,14 +966,19 @@ function runEvent(value: unknown, path: string): void {
   const event = record(value, path);
   switch (discriminant(event, path)) {
     case "output": {
-      exactFields(event, path, ["type", "chunk", "terminal_query_end_bytes"]);
+      exactFields(event, path, [
+        "type",
+        "chunk",
+        "terminal_query_end_bytes",
+        "terminal_reply_projection",
+      ]);
       outputChunk(event.chunk, `${path}.chunk`);
+      const chunk = event.chunk as {
+        start_byte: number;
+        end_byte: number;
+        data: Uint8Array;
+      };
       if (event.terminal_query_end_bytes !== undefined) {
-        const chunk = event.chunk as {
-          start_byte: number;
-          end_byte: number;
-          data: Uint8Array;
-        };
         let previous = chunk.start_byte;
         for (const value of array(
           event.terminal_query_end_bytes,
@@ -898,6 +998,31 @@ function runEvent(value: unknown, path: string): void {
             );
           }
           previous = end;
+        }
+      }
+      if (event.terminal_reply_projection !== undefined) {
+        const at = `${path}.terminal_reply_projection`;
+        const projection = record(event.terminal_reply_projection, at);
+        exactFields(projection, at, ["cancel_bytes"]);
+        const offsets = array(projection.cancel_bytes, at + ".cancel_bytes");
+        if (
+          event.terminal_query_end_bytes === undefined ||
+          offsets.length === 0
+        )
+          throw invalid(
+            at,
+            "nonempty projection on classified original output",
+          );
+        let previous = chunk.start_byte - 1;
+        for (const offset of offsets) {
+          validateCursorValue(offset, at + ".cancel_bytes");
+          const byte = chunk.data[(offset as number) - chunk.start_byte];
+          if (
+            (offset as number) <= previous ||
+            (byte !== 0x1b && byte !== 0x07)
+          )
+            throw invalid(at, "ordered positions of original ESC or BEL bytes");
+          previous = offset as number;
         }
       }
       return;
@@ -1246,9 +1371,18 @@ function terminalReplyObservation(value: unknown, path: string): void {
   ).entries()) {
     const p = `${path}.replies[${index}]`;
     const receipt = record(item, p);
-    exactFields(receipt, p, ["query_end_byte", "outcome"]);
+    exactFields(receipt, p, ["query_start_byte", "query_end_byte", "outcome"]);
     validateCursorValue(receipt.query_end_byte, `${p}.query_end_byte`);
     const end = receipt.query_end_byte as number;
+    if (receipt.query_start_byte !== undefined) {
+      validateCursorValue(receipt.query_start_byte, `${p}.query_start_byte`);
+      const start = receipt.query_start_byte as number;
+      if (start >= end || (index > 0 && start < lastQuery))
+        throw invalid(
+          `${p}.query_start_byte`,
+          "a non-overlapping range ending at query_end_byte",
+        );
+    }
     if (end <= lastQuery || end > through)
       throw invalid(
         `${p}.query_end_byte`,
@@ -1333,9 +1467,12 @@ function runSpec(value: unknown, path: string): void {
     spec.terminal_replies !== "native_dsr_da" &&
     spec.terminal_replies !== "xterm_sixel_identity"
   ) {
-    throw invalid(
-      `${path}.terminal_replies`,
-      '"native_dsr_da" or "xterm_sixel_identity"',
+    const p = `${path}.terminal_replies`;
+    const profile = record(spec.terminal_replies, p);
+    exactFields(profile, p, ["xterm_sixel_with_default_colors"]);
+    terminalDefaultColors(
+      profile.xterm_sixel_with_default_colors,
+      `${p}.xterm_sixel_with_default_colors`,
     );
   }
   if (string(spec.program, `${path}.program`).length === 0) {

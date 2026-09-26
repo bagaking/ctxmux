@@ -2,6 +2,7 @@
 import type { OutputReplayHeader } from "./OutputReplayHeader.js";
 import type { RunInfo } from "./RunInfo.js";
 import type { TerminalContinuation } from "./TerminalContinuation.js";
+import type { TerminalDefaultColors } from "./TerminalDefaultColors.js";
 
 /**
  * Metadata-only first frame for an attachment.
@@ -19,6 +20,10 @@ export type AttachedHeader = {
    * Seed metadata; its bounded chunks precede original replay.
    */
   terminal: TerminalContinuation;
+  /**
+   * Effective Native colors at `replay.latest_output_bytes` for a terminal view.
+   */
+  terminal_default_colors?: TerminalDefaultColors;
   /**
    * Latest acknowledged geometry at this snapshot.
    */

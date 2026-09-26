@@ -2,6 +2,7 @@
 import type { OutputReplay } from "./OutputReplay.js";
 import type { RunInfo } from "./RunInfo.js";
 import type { TerminalContinuation } from "./TerminalContinuation.js";
+import type { TerminalDefaultColors } from "./TerminalDefaultColors.js";
 
 /**
  * Snapshot delivered when attachment begins.
@@ -23,6 +24,10 @@ export type AttachedSnapshot = {
    * Synthetic seed, never PTY output or an output cursor acknowledgement.
    */
   terminal_restore: Uint8Array;
+  /**
+   * Effective Native colors at `replay.latest_output_bytes` for a terminal view.
+   */
+  terminal_default_colors?: TerminalDefaultColors;
   /**
    * Latest acknowledged geometry at this snapshot.
    */

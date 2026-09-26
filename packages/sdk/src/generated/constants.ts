@@ -19,7 +19,9 @@ export const RUNTIME_CAPABILITY_NATIVE_INPUT_RANGE =
   "native.input_range" as const;
 export const RUNTIME_CAPABILITY_NATIVE_TERMINAL_REPLIES =
   "native.terminal_replies" as const;
-export const NATIVE_TERMINAL_REPLY_VERSION = 1 as const;
+export const NATIVE_TERMINAL_REPLY_VERSION = 5 as const;
+export const RUNTIME_CAPABILITY_NATIVE_CLIPBOARD = "native.clipboard" as const;
+export const NATIVE_CLIPBOARD_VERSION = 1 as const;
 export const RUNTIME_CAPABILITY_NATIVE_RECOVERABLE_INPUT =
   "native.recoverable_input" as const;
 export const RUNTIME_CAPABILITY_NATIVE_INPUT_RECEIPT =
