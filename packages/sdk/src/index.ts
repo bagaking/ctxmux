@@ -1,3 +1,9 @@
+export { TerminalReplyProjector } from "./terminal-reply-projector.js";
+export { ClipboardChannel, clipboardKey } from "./clipboard.js";
+export type { ClipboardAction } from "./generated/ClipboardAction.js";
+export type { ClipboardKey } from "./generated/ClipboardKey.js";
+export type { ClipboardOutcome } from "./generated/ClipboardOutcome.js";
+export type { ClipboardRange } from "./generated/ClipboardRange.js";
 export { InputChannel } from "./input-channel.js";
 export {
   Attachment,
@@ -110,6 +116,8 @@ export {
   RUNTIME_CAPABILITY_NATIVE_INPUT_RECEIPT,
   RUNTIME_CAPABILITY_NATIVE_TERMINAL_REPLIES,
   NATIVE_TERMINAL_REPLY_VERSION,
+  RUNTIME_CAPABILITY_NATIVE_CLIPBOARD,
+  NATIVE_CLIPBOARD_VERSION,
   RUNTIME_CAPABILITY_NATIVE_RECOVERABLE_INPUT,
   RUNTIME_CAPABILITY_NATIVE_RECOVERABLE_STOP,
   RUNTIME_CAPABILITY_OUTPUT_PAGE,
@@ -253,7 +261,9 @@ export type { RunStorageObservation } from "./generated/RunStorageObservation.js
 export type { RunPersistenceObservation } from "./generated/RunPersistenceObservation.js";
 export type { RunStoragePolicy } from "./generated/RunStoragePolicy.js";
 
+export type { TerminalReplyProjection } from "./generated/TerminalReplyProjection.js";
 export type { TerminalReplyProfile } from "./generated/TerminalReplyProfile.js";
+export type { TerminalDefaultColors } from "./generated/TerminalDefaultColors.js";
 export type { TerminalReplyOutcome } from "./generated/TerminalReplyOutcome.js";
 export type { TerminalReplyReceipt } from "./generated/TerminalReplyReceipt.js";
 export type { TerminalReplyObservation } from "./generated/TerminalReplyObservation.js";

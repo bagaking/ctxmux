@@ -1,3 +1,5 @@
+import { isDeepStrictEqual } from "node:util";
+import { ClipboardChannel } from "./clipboard.js";
 import type { OutputPage } from "./generated/OutputPage.js";
 import { InputChannel } from "./input-channel.js";
 import { randomUUID } from "node:crypto";
@@ -30,6 +32,9 @@ import {
 import type { AttachedSnapshot } from "./generated/AttachedSnapshot.js";
 import type { AttachmentView } from "./generated/AttachmentView.js";
 import type { AppliedInputRange } from "./generated/AppliedInputRange.js";
+import type { ClipboardKey } from "./generated/ClipboardKey.js";
+import type { ClipboardRange } from "./generated/ClipboardRange.js";
+import type { ClipboardOutcome } from "./generated/ClipboardOutcome.js";
 import type { ClientFrame } from "./generated/ClientFrame.js";
 import type { CreateOperationKey } from "./generated/CreateOperationKey.js";
 import type { CreationRetirement } from "./generated/CreationRetirement.js";
@@ -49,11 +54,13 @@ import {
   PROTOCOL_VERSION,
   RUNTIME_CAPABILITY_NATIVE_INPUT_RECEIPT,
   RUNTIME_CAPABILITY_NATIVE_RECOVERABLE_STOP,
+  NATIVE_CLIPBOARD_VERSION,
+  RUNTIME_CAPABILITY_NATIVE_CLIPBOARD,
   RUNTIME_CAPABILITY_OUTPUT_PAGE,
-  RUNTIME_CAPABILITY_NATIVE_TERMINAL_READ_POSITION,
   RUNTIME_CAPABILITY_NATIVE_LIST_LIVE,
   NATIVE_TERMINAL_REPLY_VERSION,
   RUNTIME_CAPABILITY_NATIVE_TERMINAL_REPLIES,
+  RUNTIME_CAPABILITY_NATIVE_TERMINAL_READ_POSITION,
   RUNTIME_CAPABILITY_FOREGROUND_OBSERVATION,
   RUNTIME_CAPABILITY_STORAGE_OBSERVATION,
   RUNTIME_CAPABILITY_CREATION_OBSERVATION,
@@ -68,8 +75,9 @@ import type { RunSummary } from "./generated/RunSummary.js";
 import type { DiagnosticsSnapshot } from "./generated/DiagnosticsSnapshot.js";
 import type { RuntimeIdentity } from "./generated/RuntimeIdentity.js";
 import type { ServerFrame } from "./generated/ServerFrame.js";
-import type { TerminalReadPosition } from "./generated/TerminalReadPosition.js";
+import type { TerminalDefaultColors } from "./generated/TerminalDefaultColors.js";
 import type { TerminalReplyObservation } from "./generated/TerminalReplyObservation.js";
+import type { TerminalReadPosition } from "./generated/TerminalReadPosition.js";
 import type { TerminalSize } from "./generated/TerminalSize.js";
 import type { TmuxPaneInfo } from "./generated/TmuxPaneInfo.js";
 import {
@@ -340,19 +348,43 @@ export class CtxmuxClient {
     spec: RunSpec,
     operationKey: CreateOperationKey = createOperationKey(),
   ): Promise<RunInfo> {
-    const submitted = { ...spec };
-    const response = await this.#request({
-      type: "start",
-      operation_key: createOperationKey(operationKey),
+    return this.#start(spec, operationKey);
+  }
+
+  /** Create a Run with a private clipboard binding owned by the embedding host. */
+  public async startWithClipboard(
+    spec: RunSpec,
+    clipboardKey: ClipboardKey,
+    operationKey: CreateOperationKey = createOperationKey(),
+  ): Promise<RunInfo> {
+    return this.#start(spec, operationKey, clipboardKey);
+  }
+
+  async #start(
+    spec: RunSpec,
+    operationKey: CreateOperationKey,
+    key?: ClipboardKey,
+  ): Promise<RunInfo> {
+    const submitted = structuredClone(spec);
+    const common = {
       spec: submitted,
-    });
+      operation_key: createOperationKey(operationKey),
+    };
+    const response = await this.#request(
+      key === undefined
+        ? { type: "start", ...common }
+        : { type: "start_with_clipboard", clipboard_key: key, ...common },
+    );
     if (response.type !== "started") {
       throw unexpected("started response", response.type);
     }
     if (
       response.run.lineage !== null ||
       response.run.spec === null ||
-      response.run.spec.terminal_replies !== submitted.terminal_replies
+      !isDeepStrictEqual(
+        response.run.spec.terminal_replies,
+        submitted.terminal_replies,
+      )
     ) {
       throw new CtxmuxInvalidFrameError(
         "$frame.response.run",
@@ -360,6 +392,61 @@ export class CtxmuxClient {
       );
     }
     return response.run;
+  }
+
+  /** Open the exclusive live lane at the Run's original output head. */
+  public async openClipboard(
+    id: RunId,
+    clipboardKey: ClipboardKey,
+  ): Promise<ClipboardChannel> {
+    const { wire, runtime } = await this.#connectForDispatch();
+    try {
+      requireCapability(
+        runtime,
+        RUNTIME_CAPABILITY_NATIVE_CLIPBOARD,
+        NATIVE_CLIPBOARD_VERSION,
+      );
+      await wire.send({
+        type: "request",
+        request: { type: "open_clipboard", id, clipboard_key: clipboardKey },
+      } satisfies ClientFrame);
+      const frame = serverFrame(await wire.receive());
+      if (frame.type === "error") throw protocolError(frame.error);
+      if (frame.type !== "clipboard_opened" || frame.id !== id)
+        throw unexpected("exact Run clipboard opening", frame.type);
+      return new ClipboardChannel(wire, id, frame.through_byte);
+    } catch (error) {
+      wire.close();
+      throw error;
+    }
+  }
+
+  /** Read only the original receipt. A null outcome does not authorize replay. */
+  public async observeClipboard(
+    id: RunId,
+    clipboardKey: ClipboardKey,
+    range: ClipboardRange,
+  ): Promise<{
+    readonly outcome: ClipboardOutcome | null;
+    readonly lostThroughByte: number;
+  }> {
+    const response = await this.#request({
+      type: "observe_clipboard",
+      id,
+      clipboard_key: clipboardKey,
+      range,
+    });
+    if (
+      response.type !== "clipboard_receipt" ||
+      response.id !== id ||
+      response.range.start_byte !== range.start_byte ||
+      response.range.end_byte !== range.end_byte
+    )
+      throw unexpected("exact Run clipboard receipt", response.type);
+    return {
+      outcome: response.outcome,
+      lostThroughByte: response.lost_through_byte,
+    };
   }
 
   public async discoverTmux(socketPath: string): Promise<{
@@ -404,7 +491,7 @@ export class CtxmuxClient {
   ): Promise<RunInfo> {
     const submitted: ForkPlan =
       plan.type === "level_b"
-        ? { type: "level_b", spec: { ...plan.spec } }
+        ? { type: "level_b", spec: structuredClone(plan.spec) }
         : { ...plan };
     const response = await this.#request({
       type: "fork",
@@ -421,7 +508,10 @@ export class CtxmuxClient {
       response.run.lineage.fidelity !== submitted.type ||
       response.run.spec === null ||
       (submitted.type === "level_b" &&
-        response.run.spec.terminal_replies !== submitted.spec.terminal_replies)
+        !isDeepStrictEqual(
+          response.run.spec.terminal_replies,
+          submitted.spec.terminal_replies,
+        ))
     ) {
       throw new CtxmuxInvalidFrameError(
         "$frame.response.run",
@@ -667,11 +757,7 @@ export class CtxmuxClient {
     validateCursor(afterOutputByte, "afterOutputByte");
     const { wire, runtime } = await this.#connectForDispatch(options.signal);
     try {
-      requireCapability(
-        runtime,
-        RUNTIME_CAPABILITY_NATIVE_TERMINAL_REPLIES,
-        NATIVE_TERMINAL_REPLY_VERSION,
-      );
+      requireCapability(runtime, RUNTIME_CAPABILITY_NATIVE_TERMINAL_REPLIES);
       await wire.send({
         type: "request",
         request: {
@@ -696,6 +782,32 @@ export class CtxmuxClient {
     } finally {
       wire.close();
     }
+  }
+
+  /** Set host defaults at the exact Run output head and return the effective palette. */
+  public async setTerminalDefaultColors(
+    runId: RunId,
+    expectedOutputByte: number,
+    colors: TerminalDefaultColors,
+  ): Promise<TerminalDefaultColors> {
+    validateCursor(expectedOutputByte, "expectedOutputByte");
+    const response = await this.#request({
+      type: "set_terminal_default_colors",
+      id: runId,
+      expected_output_byte: expectedOutputByte,
+      colors,
+    });
+    if (
+      response.type !== "terminal_default_colors_set" ||
+      response.id !== runId ||
+      response.through_byte !== expectedOutputByte
+    ) {
+      throw unexpected(
+        "terminal colors at the requested Run output head",
+        response.type,
+      );
+    }
+    return response.effective_colors;
   }
 
   /** One-shot physical facts from the SAME connection's Hello identity. */
@@ -1305,17 +1417,33 @@ export class CtxmuxClient {
         requireCapability(runtime, RUNTIME_CAPABILITY_NATIVE_LIST_LIVE);
       }
       if (
-        (request.type === "start" &&
-          request.spec.terminal_replies !== undefined) ||
-        (request.type === "fork" &&
-          request.plan.type === "level_b" &&
-          request.plan.spec.terminal_replies !== undefined)
+        request.type === "start_with_clipboard" ||
+        request.type === "observe_clipboard"
+      ) {
+        requireCapability(
+          runtime,
+          RUNTIME_CAPABILITY_NATIVE_CLIPBOARD,
+          NATIVE_CLIPBOARD_VERSION,
+        );
+      }
+      const profile =
+        request.type === "start"
+          ? request.spec.terminal_replies
+          : request.type === "fork" && request.plan.type === "level_b"
+            ? request.plan.spec.terminal_replies
+            : undefined;
+      if (
+        request.type === "start_with_clipboard" ||
+        request.type === "set_terminal_default_colors" ||
+        typeof profile === "object"
       ) {
         requireCapability(
           runtime,
           RUNTIME_CAPABILITY_NATIVE_TERMINAL_REPLIES,
           NATIVE_TERMINAL_REPLY_VERSION,
         );
+      } else if (profile !== undefined) {
+        requireCapability(runtime, RUNTIME_CAPABILITY_NATIVE_TERMINAL_REPLIES);
       }
       signal?.throwIfAborted();
       await wire.send({ type: "request", request } satisfies ClientFrame);
@@ -1324,7 +1452,9 @@ export class CtxmuxClient {
         const failure = frame.error.creation_failure;
         if (
           failure !== undefined &&
-          ((request.type !== "start" && request.type !== "fork") ||
+          ((request.type !== "start" &&
+            request.type !== "start_with_clipboard" &&
+            request.type !== "fork") ||
             failure.operation_key !== request.operation_key)
         ) {
           throw new CtxmuxInvalidFrameError(
@@ -1600,12 +1730,20 @@ async function receiveReplay(
     afterByte = checkpoint.through_byte;
   }
   const chunks: AttachedSnapshot["replay"]["chunks"] = [];
+  const terminalFields = {
+    terminal: header.terminal,
+    terminal_restore: terminalRestore,
+    resize_revision: header.resize_revision,
+    ...(header.terminal_default_colors === undefined
+      ? {}
+      : {
+          terminal_default_colors: header.terminal_default_colors,
+        }),
+  };
   if (afterByte >= header.replay.latest_output_bytes) {
     return {
       run: header.run,
-      terminal: header.terminal,
-      terminal_restore: terminalRestore,
-      resize_revision: header.resize_revision,
+      ...terminalFields,
       replay: { ...header.replay, chunks },
     };
   }
@@ -1654,9 +1792,7 @@ async function receiveReplay(
   }
   return {
     run,
-    terminal: header.terminal,
-    terminal_restore: terminalRestore,
-    resize_revision: header.resize_revision,
+    ...terminalFields,
     replay: { ...replay, chunks },
   };
 }
