@@ -943,6 +943,7 @@ impl EventInbox {
             RunEvent::Output {
                 chunk,
                 terminal_query_end_bytes,
+                terminal_reply_projection,
             } => {
                 if terminal_query_end_bytes
                     .as_deref()
@@ -950,10 +951,19 @@ impl EventInbox {
                 {
                     return Err("daemon sent invalid terminal query completion offsets");
                 }
+                if terminal_reply_projection
+                    .as_ref()
+                    .is_some_and(|projection| {
+                        terminal_query_end_bytes.is_none() || !projection.is_valid_for(&chunk)
+                    })
+                {
+                    return Err("daemon sent invalid terminal reply projection");
+                }
                 let latest_output_bytes = chunk.end_byte;
                 let event = RunEvent::Output {
                     chunk,
                     terminal_query_end_bytes,
+                    terminal_reply_projection,
                 };
                 self.push_output(&mut state, event, latest_output_bytes);
             }
@@ -1108,11 +1118,16 @@ fn event_envelope_payload_bytes(event: &RunEvent) -> usize {
         RunEvent::Output {
             chunk,
             terminal_query_end_bytes,
+            terminal_reply_projection,
         } => {
             chunk.data.capacity() - chunk.data.len()
                 + terminal_query_end_bytes
                     .as_ref()
                     .map_or(0, |ends| ends.capacity() * std::mem::size_of::<u64>())
+                + terminal_reply_projection.as_ref().map_or(
+                    0,
+                    ctxmux_protocol::TerminalReplyProjection::allocation_bytes,
+                )
         }
         RunEvent::Tmux {
             event: ctxmux_protocol::TmuxRunEvent::SessionRenamed { name },
@@ -1215,6 +1230,9 @@ async fn reader_loop(mut stream: WireStream, shared: Arc<AttachmentShared>) {
             | ServerFrame::Hello { .. }
             | ServerFrame::Response { .. }
             | ServerFrame::InputOpened { .. }
+            | ServerFrame::ClipboardOpened { .. }
+            | ServerFrame::ClipboardAction { .. }
+            | ServerFrame::ClipboardSettled { .. }
             | ServerFrame::Attached { .. }
             | ServerFrame::TerminalCheckpointChunk { .. } => {
                 Err("daemon sent a non-attachment frame after attach")
@@ -1580,6 +1598,7 @@ mod tests {
         let barriers = [
             RunEvent::Output {
                 terminal_query_end_bytes: None,
+                terminal_reply_projection: None,
                 chunk: OutputChunk {
                     start_byte: 0,
                     end_byte: 1,
@@ -1676,6 +1695,7 @@ mod tests {
             inbox
                 .push(RunEvent::Output {
                     terminal_query_end_bytes: None,
+                    terminal_reply_projection: None,
                     chunk: OutputChunk {
                         start_byte: 0,
                         end_byte: 2,
@@ -1704,6 +1724,7 @@ mod tests {
             .unwrap();
         let later = RunEvent::Output {
             terminal_query_end_bytes: None,
+            terminal_reply_projection: None,
             chunk: OutputChunk {
                 start_byte: 2,
                 end_byte: 3,
@@ -1727,6 +1748,7 @@ mod tests {
         inbox
             .push(RunEvent::Output {
                 terminal_query_end_bytes: None,
+                terminal_reply_projection: None,
                 chunk: OutputChunk {
                     start_byte: 0,
                     end_byte: MAX_QUEUED_EVENT_BYTES as u64,
@@ -1737,6 +1759,7 @@ mod tests {
         inbox
             .push(RunEvent::Output {
                 terminal_query_end_bytes: None,
+                terminal_reply_projection: None,
                 chunk: OutputChunk {
                     start_byte: MAX_QUEUED_EVENT_BYTES as u64,
                     end_byte: MAX_QUEUED_EVENT_BYTES as u64 + 1,
@@ -1748,6 +1771,7 @@ mod tests {
             inbox.next().await.unwrap(),
             Some(RunEvent::Output {
                 terminal_query_end_bytes: None,
+                terminal_reply_projection: None,
                 chunk: OutputChunk { start_byte: 0, .. }
             })
         ));
@@ -1867,6 +1891,7 @@ mod tests {
             inbox
                 .push(RunEvent::Output {
                     terminal_query_end_bytes: None,
+                    terminal_reply_projection: None,
                     chunk: OutputChunk {
                         start_byte,
                         end_byte: start_byte + 1,
@@ -1878,6 +1903,7 @@ mod tests {
         inbox
             .push(RunEvent::Output {
                 terminal_query_end_bytes: None,
+                terminal_reply_projection: None,
                 chunk: OutputChunk {
                     start_byte: HISTORICAL_EVENT_COUNT as u64,
                     end_byte: HISTORICAL_EVENT_COUNT as u64 + 1,

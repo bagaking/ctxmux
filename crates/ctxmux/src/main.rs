@@ -37,7 +37,7 @@ usage: ctxmux [--socket <path>] <command>
        ctxmux --version
 
 Run a process:
-  start [--json] [--operation-key <key>] [--cwd <path>] [--cols <n>] [--rows <n>] -- <program> [args...]
+  start [--json] [--terminal-replies <profile-json>] [--operation-key <key>] [--cwd <path>] [--cols <n>] [--rows <n>] -- <program> [args...]
   attach <run-id> [after-byte]    Follow output. Press Ctrl-b d to detach.
   list                         List Runs in this Runtime.
   status <run-id>               Inspect a Run and its output bounds.
@@ -318,6 +318,7 @@ async fn start(client: &Client, mut args: Vec<OsString>) -> Result<(), String> {
         .to_string_lossy()
         .into_owned();
     let mut size = TerminalSize::default();
+    let mut terminal_replies = None;
     let mut operation_key = None;
     while let Some(flag) = args.first() {
         if flag == "--" {
@@ -336,6 +337,14 @@ async fn start(client: &Client, mut args: Vec<OsString>) -> Result<(), String> {
             Some("--cwd") => {
                 args.remove(0);
                 cwd = take_string(&mut args, "working directory")?;
+            }
+            Some("--terminal-replies") => {
+                args.remove(0);
+                let profile = take_string(&mut args, "terminal reply profile")?;
+                terminal_replies = Some(
+                    serde_json::from_str(&profile)
+                        .map_err(|error| format!("invalid terminal reply profile: {error}"))?,
+                );
             }
             Some("--cols") => {
                 args.remove(0);
@@ -362,7 +371,7 @@ async fn start(client: &Client, mut args: Vec<OsString>) -> Result<(), String> {
                 env: BTreeMap::default(),
                 initial_size: size,
                 declared_inputs: Vec::new(),
-                terminal_replies: None,
+                terminal_replies,
             },
             operation_key.unwrap_or_else(CreateOperationKey::random),
         )
@@ -901,9 +910,9 @@ fn write_event(
     recovery: &mut OutputRecovery,
 ) -> Result<bool, String> {
     match event {
-        RunEvent::Output { chunk, terminal_query_end_bytes } => {
+        RunEvent::Output { chunk, terminal_query_end_bytes, terminal_reply_projection } => {
             carry
-                .write_output(&chunk, terminal_query_end_bytes.as_deref(), stdout)
+                .write_output(&chunk, terminal_query_end_bytes.as_deref(), terminal_reply_projection.as_ref(), stdout)
                 .and_then(|()| stdout.flush())
                 .map_err(|error| format!("failed to write output: {error}"))?;
             if let Some(cursor) = &mut recovery.raw_cursor {
@@ -1499,6 +1508,7 @@ mod tests {
         assert!(
             write_event(
                 RunEvent::Output {
+                    terminal_reply_projection: None,
                     terminal_query_end_bytes: None,
                     chunk: ctxmux_protocol::OutputChunk {
                         start_byte: 40,

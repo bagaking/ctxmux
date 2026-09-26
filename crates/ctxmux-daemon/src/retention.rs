@@ -63,6 +63,7 @@ struct Inner {
     limit: u64,
     per_run_limit: usize,
     event_budget: crate::resources::ByteBudget,
+    clipboard_budget: crate::resources::ByteBudget,
     /// Sum of `retained_bytes` across every participating `OutputLog`. Mutated
     /// only by `OutputLog` accounting (add on push, sub on trim/drop).
     total: AtomicU64,
@@ -119,12 +120,21 @@ impl RetentionBudget {
         self.inner.event_budget.clone()
     }
 
+    pub(crate) fn clipboard_budget(&self) -> crate::resources::ByteBudget {
+        self.inner.clipboard_budget.clone()
+    }
+
     fn with_event_limits(limit: u64, per_run_limit: usize, event_bytes: u64) -> Self {
         Self {
             inner: Arc::new(Inner {
                 limit,
                 per_run_limit,
                 event_budget: crate::resources::ByteBudget::new(event_bytes),
+                // One protocol frame of retained action/receipt memory, separate
+                // from Run output, PTY input and display observer funding.
+                clipboard_budget: crate::resources::ByteBudget::new(
+                    ctxmux_protocol::MAX_FRAME_BYTES as u64,
+                ),
                 total: AtomicU64::new(0),
                 participants: Mutex::new(BTreeMap::new()),
                 reclaiming: Mutex::new(()),

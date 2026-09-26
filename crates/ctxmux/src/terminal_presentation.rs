@@ -112,6 +112,7 @@ impl PendingCarry {
         &mut self,
         chunk: &ctxmux_protocol::OutputChunk,
         ends: Option<&[u64]>,
+        projection: Option<&ctxmux_protocol::TerminalReplyProjection>,
         output: &mut impl Write,
     ) -> io::Result<()> {
         if !self.native_replies {
@@ -133,15 +134,24 @@ impl PendingCarry {
                 "invalid terminal query completion offsets",
             ));
         }
+        // Both lists were validated at the client boundary. Apply the edits
+        // in original byte order, leaving a real ESC for the next sequence.
+        let mut strings = projection
+            .into_iter()
+            .flat_map(|p| p.cancel_bytes.iter().copied())
+            .peekable();
+        let mut csi = ends.iter().map(|end| end - 1).peekable();
         let mut start = 0;
-        for end in ends {
-            let final_byte = usize::try_from(*end - chunk.start_byte - 1)
-                .expect("validated completion offset belongs to this chunk");
-            self.write_live(&chunk.data[start..final_byte], output)?;
-            // Cancel the query at its final byte, leaving unrelated output and
-            // the exact stdin stream untouched, including response-shaped keys.
+        while let Some(offset) = match (strings.peek(), csi.peek()) {
+            (Some(a), Some(b)) if a < b => strings.next(),
+            (_, Some(_)) => csi.next(),
+            _ => strings.next(),
+        } {
+            let index =
+                usize::try_from(offset - chunk.start_byte).expect("validated terminal offset");
+            self.write_live(&chunk.data[start..index], output)?;
             self.write_live(b"\x18", output)?;
-            start = final_byte + 1;
+            start = index + usize::from(chunk.data[index] != 0x1b);
         }
         self.write_live(&chunk.data[start..], output)
     }
@@ -299,7 +309,7 @@ mod tests {
         };
         let mut display = Vec::new();
         carry
-            .write_output(&original, Some(&[16, 20]), &mut display)
+            .write_output(&original, Some(&[16, 20]), None, &mut display)
             .unwrap();
         assert_eq!(display, b"\x1b[6\x18X\x1b[\x18");
         assert_eq!(original.data, b"nX\x1b[c");

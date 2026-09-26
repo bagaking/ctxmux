@@ -31,7 +31,11 @@ pub const RUNTIME_CAPABILITY_OUTPUT_PAGE: &str = "output.page";
 /// Opt in to Native ownership for supported live terminal queries.
 pub const RUNTIME_CAPABILITY_NATIVE_TERMINAL_REPLIES: &str = "native.terminal_replies";
 /// Identity profiles supported by the current Native reply endpoint.
-pub const NATIVE_TERMINAL_REPLY_VERSION: u64 = 1;
+pub const NATIVE_TERMINAL_REPLY_VERSION: u64 = 5;
+/// Exclusive live clipboard effect lane for a caller-designated host.
+pub const RUNTIME_CAPABILITY_NATIVE_CLIPBOARD: &str = "native.clipboard";
+/// Current contract for claiming and settling a live clipboard effect.
+pub const NATIVE_CLIPBOARD_VERSION: u64 = 1;
 
 /// Read one complete native foreground group without changing its Run.
 pub const RUNTIME_CAPABILITY_FOREGROUND_OBSERVATION: &str = "native.foreground_observation";
@@ -740,6 +744,27 @@ pub struct RunInputReference {
 pub enum TerminalReplyProfile {
     NativeDsrDa,
     XtermSixelIdentity,
+    XtermSixelWithDefaultColors(TerminalDefaultColors),
+}
+
+/// Normalized foreground and background in RGB bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+pub struct TerminalDefaultColors {
+    pub foreground: [u8; 3],
+    pub background: [u8; 3],
+}
+
+impl TerminalReplyProfile {
+    #[must_use]
+    pub const fn default_colors(self) -> Option<[[u8; 3]; 2]> {
+        match self {
+            Self::XtermSixelWithDefaultColors(colors) => {
+                Some([colors.foreground, colors.background])
+            }
+            Self::NativeDsrDa | Self::XtermSixelIdentity => None,
+        }
+    }
 }
 
 /// One exact live output query's disposition in the original input queue.
@@ -1951,6 +1976,23 @@ pub enum Request {
         operation_key: CreateOperationKey,
         spec: RunSpec,
     },
+    /// Start a Run and bind its live clipboard authority before its first output.
+    StartWithClipboard {
+        operation_key: CreateOperationKey,
+        spec: RunSpec,
+        clipboard_key: ClipboardKey,
+    },
+    /// Open the exclusive live action lane at the original output head.
+    OpenClipboard {
+        id: RunId,
+        clipboard_key: ClipboardKey,
+    },
+    /// Read one exact action receipt without acquiring or replaying its payload.
+    ObserveClipboard {
+        id: RunId,
+        clipboard_key: ClipboardKey,
+        range: ClipboardRange,
+    },
     /// Discover panes from one explicitly selected tmux server socket.
     DiscoverTmux { socket_path: String },
     /// Import one existing tmux pane as a read-only observable Run.
@@ -1998,6 +2040,12 @@ pub enum Request {
     Status { id: RunId },
     /// Observe exact terminal reply dispositions from the original input owner.
     ObserveTerminalReplies { id: RunId, after_output_byte: u64 },
+    /// Change the host defaults at the current original PTY output head.
+    SetTerminalDefaultColors {
+        id: RunId,
+        expected_output_byte: u64,
+        colors: TerminalDefaultColors,
+    },
     /// Observe storage owner watermarks and the effective capacity policy.
     ObserveStorage { id: RunId },
     /// Reclaim one already-terminal, unpinned Run and its retained record.
@@ -2067,6 +2115,11 @@ pub enum ClientFrame {
         command_id: AttachmentCommandId,
         operation: RecoverableStop,
     },
+    /// Settle the single action just claimed on the dedicated clipboard lane.
+    ClipboardDisposition {
+        range: ClipboardRange,
+        outcome: ClipboardOutcome,
+    },
     /// Close this attachment without affecting the Run.
     Detach,
 }
@@ -2133,6 +2186,18 @@ pub enum Response {
     },
     TerminalReplies {
         observation: TerminalReplyObservation,
+    },
+    ClipboardReceipt {
+        id: RunId,
+        range: ClipboardRange,
+        outcome: Option<ClipboardOutcome>,
+        /// An earlier range might have been discarded under resource pressure.
+        lost_through_byte: u64,
+    },
+    TerminalDefaultColorsSet {
+        id: RunId,
+        through_byte: u64,
+        effective_colors: TerminalDefaultColors,
     },
     /// Original-owner result of sealing one exact creation key.
     CreationRetirement { retirement: CreationRetirement },
@@ -2450,6 +2515,10 @@ pub struct AttachedSnapshot {
     #[serde(with = "output_chunk_bytes")]
     #[ts(type = "Uint8Array")]
     pub terminal_restore: Vec<u8>,
+    /// Effective Native colors at `replay.latest_output_bytes` for a terminal view.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub terminal_default_colors: Option<TerminalDefaultColors>,
     /// Latest acknowledged geometry at this snapshot.
     pub resize_revision: u64,
 }
@@ -2463,6 +2532,10 @@ pub struct AttachedHeader {
     pub replay: OutputReplayHeader,
     /// Seed metadata; its bounded chunks precede original replay.
     pub terminal: TerminalContinuation,
+    /// Effective Native colors at `replay.latest_output_bytes` for a terminal view.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub terminal_default_colors: Option<TerminalDefaultColors>,
     /// Latest acknowledged geometry at this snapshot.
     pub resize_revision: u64,
 }
@@ -2622,6 +2695,10 @@ pub enum RunEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         terminal_query_end_bytes: Option<Vec<u64>>,
+        /// Original terminal owner's live presentation edits. Replay and Raw omit them.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        terminal_reply_projection: Option<TerminalReplyProjection>,
     },
     /// Coherent changed service facts; this does not change child lifecycle.
     ServiceChanged {
@@ -2719,6 +2796,12 @@ pub enum ErrorCode {
     StopOperationConflict,
     /// Recoverable Input expected another applied-input cursor.
     InputCursorMismatch,
+    /// A terminal update expected another original output head.
+    OutputCursorMismatch,
+    /// The Run has no matching live clipboard authority.
+    ClipboardUnauthorized,
+    /// The original Run already has an authorized clipboard consumer.
+    ClipboardBusy,
     /// Recoverable Input belongs to another daemon incarnation.
     DaemonInstanceMismatch,
     /// The daemon cannot admit another Run. Either it cannot reserve a retained
@@ -2858,6 +2941,15 @@ pub enum ServerFrame {
     Response { response: Response },
     /// Exact Run facts from this input-only connection's opening.
     InputOpened { run: RunInfo },
+    /// Opening output fence on a dedicated clipboard connection.
+    ClipboardOpened { id: RunId, through_byte: u64 },
+    /// The original owner has reserved this exact range for the consumer.
+    ClipboardAction { action: ClipboardAction },
+    /// The original owner recorded the host's outcome for this action.
+    ClipboardSettled {
+        range: ClipboardRange,
+        outcome: ClipboardOutcome,
+    },
     /// Initial attachment metadata. Retained output follows as event frames.
     Attached { snapshot: AttachedHeader },
     /// Initial replay lost a prefix while pages were being streamed. The
@@ -3602,6 +3694,7 @@ mod tests {
         assert_eq!(
             serde_json::to_value(RunEvent::Output {
                 terminal_query_end_bytes: None,
+                terminal_reply_projection: None,
                 chunk: chunk.clone(),
             })
             .unwrap(),
@@ -3613,6 +3706,7 @@ mod tests {
         let encoded = encode_frame(&ServerFrame::Event {
             event: RunEvent::Output {
                 terminal_query_end_bytes: None,
+                terminal_reply_projection: None,
                 chunk: chunk.clone(),
             },
         })
@@ -3622,7 +3716,8 @@ mod tests {
             ServerFrame::Event {
                 event: RunEvent::Output {
                     chunk,
-                    terminal_query_end_bytes: None
+                    terminal_query_end_bytes: None,
+                    terminal_reply_projection: None,
                 },
             }
         );

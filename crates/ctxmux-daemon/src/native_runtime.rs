@@ -2660,6 +2660,7 @@ mod tests {
     ) -> Arc<Run> {
         Run::spawn_with_hooks(
             crate::NativeSpawnConfig {
+                clipboard_key: None,
                 id: RunId::new(),
                 spec: ctxmux_protocol::RunSpec {
                     program: "/bin/sh".to_owned(),
@@ -3774,6 +3775,7 @@ mod tests {
             };
             let run = Run::spawn_with_hooks(
                 NativeSpawnConfig {
+                    clipboard_key: None,
                     id: RunId::new(),
                     spec: RunSpec {
                         program: "/bin/sh".to_owned(),

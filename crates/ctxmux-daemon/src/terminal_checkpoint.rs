@@ -2,11 +2,13 @@
 
 use ctxmux_protocol::{
     OutputReplay, RunId, TerminalCheckpointHeader, TerminalCheckpointUnavailableReason as Reason,
-    TerminalContinuation, TerminalReadPosition, TerminalReplayPart, TerminalResize, TerminalSize,
-    visit_terminal_replay_tail,
+    TerminalContinuation, TerminalDefaultColors, TerminalReadPosition, TerminalReplayPart,
+    TerminalResize, TerminalSize, visit_terminal_replay_tail,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+
+use crate::terminal_replies::{DefaultColors, LiveReply};
 
 /// VT state is derived from the original bytes. A library unwind invalidates that
 /// one model; it must not unwind the shared PTY owner or decide a child's lifecycle.
@@ -95,14 +97,24 @@ impl StoredCheckpoint {
 pub(crate) struct HandoffTerminal<P = Box<serde_json::value::RawValue>> {
     pub(crate) resize_revision: u64,
     parser: P,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    default_colors: Option<DefaultColors>,
 }
 
 impl PartialEq for HandoffTerminal {
     fn eq(&self, other: &Self) -> bool {
-        self.resize_revision == other.resize_revision && self.parser.get() == other.parser.get()
+        self.resize_revision == other.resize_revision
+            && self.parser.get() == other.parser.get()
+            && self.default_colors == other.default_colors
     }
 }
 impl Eq for HandoffTerminal {}
+
+impl HandoffTerminal {
+    pub(crate) const fn has_default_colors(&self) -> bool {
+        self.default_colors.is_some()
+    }
+}
 
 /// Serialize only while the Native owner is between reads. Each model is
 /// borrowed under its output lock and written straight into the handoff file.
@@ -143,12 +155,14 @@ impl Serialize for ReplyTerminalCut<'_> {
                 self.run.id,
             )));
         }
-        derive_terminal(|| terminal.serialize_handoff(serializer)).ok_or_else(|| {
-            S::Error::custom(format_args!(
-                "Run {} terminal handoff encoding failed",
-                self.run.id
-            ))
-        })?
+        derive_terminal(|| terminal.serialize_handoff(self.reply_through, serializer)).ok_or_else(
+            || {
+                S::Error::custom(format_args!(
+                    "Run {} terminal handoff encoding failed",
+                    self.run.id
+                ))
+            },
+        )?
     }
 }
 
@@ -158,6 +172,7 @@ pub(crate) struct TerminalModel {
     read_seed: Option<Uuid>,
     resize_revision: u64,
     geometry_valid: bool,
+    default_colors: Option<DefaultColors>,
     #[cfg(test)]
     fail_next_process: bool,
 }
@@ -170,6 +185,7 @@ impl TerminalModel {
             read_seed: None,
             resize_revision: 0,
             geometry_valid: true,
+            default_colors: None,
             #[cfg(test)]
             fail_next_process: false,
         };
@@ -177,15 +193,51 @@ impl TerminalModel {
         model
     }
 
-    fn serialize_handoff<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+    pub(crate) fn set_initial_default_colors(&mut self, palette: [[u8; 3]; 2]) {
+        self.default_colors = Some(DefaultColors::new(palette));
+    }
+
+    pub(crate) fn effective_default_colors(&self) -> Option<TerminalDefaultColors> {
+        self.default_colors.map(DefaultColors::effective)
+    }
+
+    pub(crate) fn set_host_default_colors(
+        &mut self,
+        colors: TerminalDefaultColors,
+    ) -> Option<TerminalDefaultColors> {
+        let palette = self.default_colors.as_mut()?;
+        let previous = *palette;
+        let effective = palette.set_host(colors);
+        if *palette != previous {
+            self.read_seed = None;
+        }
+        Some(effective)
+    }
+
+    fn serialize_handoff<S: serde::Serializer>(
+        &self,
+        output_end: u64,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        if self.default_colors.is_some() {
+            self.serialize_handoff_with(self.parser.native_live_checkpoint(output_end), serializer)
+        } else {
+            self.serialize_handoff_with(self.parser.native_checkpoint(), serializer)
+        }
+    }
+
+    fn serialize_handoff_with<S: serde::Serializer>(
+        &self,
+        parser: Option<impl Serialize>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
         use serde::ser::Error as _;
-        let parser = self
-            .parser
-            .native_checkpoint()
+        let parser = parser
             .ok_or_else(|| S::Error::custom("terminal has invalid native geometry at handoff"))?;
         HandoffTerminal {
             resize_revision: self.resize_revision,
             parser,
+            default_colors: self.default_colors,
         }
         .serialize(serializer)
     }
@@ -194,10 +246,14 @@ impl TerminalModel {
         handoff: &HandoffTerminal,
         size: TerminalSize,
         checkpoint: Option<StoredCheckpoint>,
+        output_end: u64,
     ) -> Option<Self> {
-        let parser = vt100::Parser::from_native_checkpoint(
-            serde_json::from_str(handoff.parser.get()).ok()?,
-        )?;
+        let saved = serde_json::from_str(handoff.parser.get()).ok()?;
+        let parser = if handoff.default_colors.is_some() {
+            vt100::Parser::from_native_live_checkpoint(saved, output_end)
+        } else {
+            vt100::Parser::from_native_checkpoint(saved)
+        }?;
         if parser.screen().size() != (size.rows, size.cols) {
             return None;
         }
@@ -212,6 +268,7 @@ impl TerminalModel {
             read_seed: None,
             resize_revision: handoff.resize_revision,
             geometry_valid: true,
+            default_colors: handoff.default_colors,
             #[cfg(test)]
             fail_next_process: false,
         })
@@ -223,13 +280,84 @@ impl TerminalModel {
         self.check_process_failure();
     }
 
-    pub(crate) fn process_live_queries(&mut self, data: &[u8]) -> Vec<(usize, vt100::DeviceQuery)> {
-        let mut queries = Vec::new();
-        self.parser
-            .process_with_device_queries(data, |end, query| queries.push((end, query)));
+    pub(crate) fn process_live_replies(
+        &mut self,
+        data: &[u8],
+        start_byte: u64,
+        mut clipboard: Option<&mut Vec<ctxmux_protocol::ClipboardAction>>,
+    ) -> (Vec<LiveReply>, Vec<u64>) {
+        use vt100::{OscAction, TerminalAction};
+
+        let mut replies = Vec::new();
+        let cancels = if let Some(colors) = &mut self.default_colors {
+            self.parser
+                .process_with_terminal_actions(data, start_byte, |action| match action {
+                    TerminalAction::DeviceQuery {
+                        start_output_byte,
+                        end_output_byte,
+                        query,
+                    } => {
+                        replies.push(LiveReply::Device {
+                            source_start: start_output_byte,
+                            source_end: end_output_byte,
+                            query,
+                        });
+                    }
+                    TerminalAction::SgrStatus { output_range } => {
+                        replies.push(LiveReply::SgrStatus {
+                            source: output_range,
+                        });
+                    }
+                    TerminalAction::Osc {
+                        output_range,
+                        action: OscAction::DefaultColors(actions),
+                    } => {
+                        let previous = *colors;
+                        let reply = colors.accept(actions);
+                        if *colors != previous {
+                            self.read_seed = None;
+                        }
+                        if reply.iter().any(Option::is_some) {
+                            replies.push(LiveReply::Colors {
+                                source: output_range,
+                                colors: reply,
+                            });
+                        }
+                    }
+                    TerminalAction::Osc {
+                        output_range,
+                        action: OscAction::ClipboardWrite { selection, encoded },
+                    } => {
+                        if let Some(actions) = clipboard.as_deref_mut() {
+                            let (Ok(selection), Ok(encoded)) =
+                                (std::str::from_utf8(selection), std::str::from_utf8(encoded))
+                            else {
+                                return;
+                            };
+                            actions.push(ctxmux_protocol::ClipboardAction {
+                                range: ctxmux_protocol::ClipboardRange {
+                                    start_byte: output_range.start,
+                                    end_byte: output_range.end,
+                                },
+                                selection: selection.to_owned(),
+                                encoded: encoded.to_owned(),
+                            });
+                        }
+                    }
+                })
+        } else {
+            self.parser.process_with_device_queries(data, |end, query| {
+                replies.push(LiveReply::Device {
+                    source_start: None,
+                    source_end: start_byte + end as u64,
+                    query,
+                });
+            });
+            Vec::new()
+        };
         #[cfg(test)]
         self.check_process_failure();
-        queries
+        (replies, cancels)
     }
 
     #[cfg(test)]
@@ -502,6 +630,7 @@ impl TerminalModel {
             checkpoint: Some(saved),
             read_seed: None,
             resize_revision,
+            default_colors: None,
             geometry_valid: true,
             #[cfg(test)]
             fail_next_process: false,
@@ -724,7 +853,26 @@ mod tests {
 #[cfg(test)]
 mod terminal_reply_tests {
     use super::*;
+    use crate::terminal_replies::encode_device_reply;
+    use ctxmux_protocol::TerminalReplyProfile;
     use vt100::DeviceQuery;
+
+    fn replies(terminal: &mut TerminalModel, input: &[u8]) -> Vec<(u64, Vec<u8>)> {
+        terminal
+            .process_live_replies(input, 0, None)
+            .0
+            .into_iter()
+            .filter_map(|reply| match reply {
+                LiveReply::Device {
+                    source_end, query, ..
+                } => encode_device_reply(TerminalReplyProfile::XtermSixelIdentity, query)
+                    .map(|bytes| (source_end, bytes)),
+                LiveReply::SgrStatus { .. } | LiveReply::Colors { .. } => {
+                    unreachable!("CSI-only test")
+                }
+            })
+            .collect()
+    }
 
     #[test]
     fn private_saved_rows_and_funded_tail_complete_the_original_cursor_query() {
@@ -788,7 +936,7 @@ mod terminal_reply_tests {
         recovered
             .process_with_device_queries(b"n", |end, query| recovered_queries.push((end, query)));
         let expected = [(1, DeviceQuery::CursorPosition { row: 0, col: 0 })];
-        assert_eq!(terminal.process_live_queries(b"n"), expected);
+        assert_eq!(replies(terminal, b"n"), [(1, b"\x1b[1;1R".to_vec())]);
         assert_eq!(recovered_queries, expected);
 
         output.push(vec![b'x'; byte_budget]);
@@ -802,13 +950,13 @@ mod terminal_reply_tests {
     #[test]
     fn dispatch_fences_split_queries_and_measures_the_actual_cursor() {
         let mut terminal = TerminalModel::new(RunId::new(), TerminalSize { rows: 24, cols: 80 });
-        assert!(terminal.process_live_queries(b"\x1b[3;7H\x1b[6").is_empty());
+        assert!(replies(&mut terminal, b"\x1b[3;7H\x1b[6").is_empty());
         assert_eq!(
-            terminal.process_live_queries(b"\rn\x1b[c\x1b[0c"),
+            replies(&mut terminal, b"\rn\x1b[c\x1b[0c"),
             vec![
-                (2, DeviceQuery::CursorPosition { row: 2, col: 0 }),
-                (5, DeviceQuery::PrimaryAttributes),
-                (9, DeviceQuery::PrimaryAttributes),
+                (2, b"\x1b[3;1R".to_vec()),
+                (5, b"\x1b[?62;4;9;22c".to_vec()),
+                (9, b"\x1b[?62;4;9;22c".to_vec()),
             ]
         );
     }
@@ -818,21 +966,21 @@ mod terminal_reply_tests {
         let mut terminal = TerminalModel::new(RunId::new(), TerminalSize { rows: 24, cols: 80 });
         terminal.process(b"\x1b[c"); // Parser replay has no reply side effect.
         let input = b"\x1b[?6n\x1b[>1c\x1b[6;0n\x1b[6\x18n\x1b]0;\xc2\x9b6n\x07";
-        assert!(terminal.process_live_queries(input).is_empty());
+        assert!(replies(&mut terminal, input).is_empty());
     }
 
     #[test]
     fn secondary_attributes_dispatch_only_for_the_complete_zero_query() {
         let mut terminal = TerminalModel::new(RunId::new(), TerminalSize { rows: 24, cols: 80 });
-        assert!(terminal.process_live_queries(b"\x1b[>").is_empty());
+        assert!(replies(&mut terminal, b"\x1b[>").is_empty());
         assert_eq!(
-            terminal.process_live_queries(b"c\x1b[>0c"),
+            replies(&mut terminal, b"c\x1b[>0c"),
             vec![
-                (1, DeviceQuery::SecondaryAttributes),
-                (6, DeviceQuery::SecondaryAttributes),
+                (1, b"\x1b[>0;276;0c".to_vec()),
+                (6, b"\x1b[>0;276;0c".to_vec()),
             ]
         );
         let unrelated = b"\x1b[>1c\x1b[>0;0c\x1b[>0$c\x1b[>0\x18c";
-        assert!(terminal.process_live_queries(unrelated).is_empty());
+        assert!(replies(&mut terminal, unrelated).is_empty());
     }
 }

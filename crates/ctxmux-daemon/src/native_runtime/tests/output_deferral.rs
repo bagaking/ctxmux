@@ -24,6 +24,7 @@ fn deferral_wake_fixture() -> (Arc<Run>, UnixStream) {
     let control = NativeControlOwner::new_for_wait_test(id, owner.owner_wake());
     let run = Run::new_native(
         crate::NativeSpawnConfig {
+            clipboard_key: None,
             id,
             spec: ctxmux_protocol::RunSpec {
                 terminal_replies: None,

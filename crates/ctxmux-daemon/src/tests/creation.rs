@@ -1347,6 +1347,7 @@ fn durable_terminal_handoff_keeps_an_already_drained_result_until_activation() {
     control.mark_closed();
     let run = Run::new_native(
         crate::NativeSpawnConfig {
+            clipboard_key: None,
             id,
             spec,
             lineage: None,
@@ -1512,6 +1513,7 @@ async fn list_includes_a_cold_orphan_after_startup_normalization() {
         let (persistence, _) = Persistence::open(&state_dir).unwrap();
         let spec = short_lived_spec();
         let start = crate::MaterializedCreation {
+            clipboard_key: None,
             request: CreationRequest::Start { spec: spec.clone() },
             spec,
             lineage: None,

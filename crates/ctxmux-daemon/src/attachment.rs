@@ -323,7 +323,7 @@ pub(super) async fn handle_pinned(
                                 if chunk.end_byte <= sent_through_byte => {}
                             RunEvent::Output { chunk, .. } => {
                                 sent_through_byte = chunk.end_byte;
-                                send_event(&mut wire, event.as_ref()).await?;
+                                send_output(&mut wire, event.as_ref(), view).await?;
                             }
                             RunEvent::Resized { resize_revision, .. } if *resize_revision <= sent_resize_revision => {}
                             RunEvent::ServiceChanged { service } if service.revision <= sent_service_revision => {}
@@ -363,6 +363,46 @@ fn terminal_read_unavailable() -> ProtocolError {
         ErrorCode::TerminalReadUnavailable,
         "the original terminal read position cannot be reconstructed from this Run's retained seed, bytes and geometry",
     )
+}
+
+async fn send_output(
+    wire: &mut Framed<UnixStream, LinesCodec>,
+    event: &RunEvent,
+    view: AttachmentView,
+) -> Result<(), ConnectionError> {
+    if view == AttachmentView::Raw
+        && let RunEvent::Output {
+            chunk,
+            terminal_query_end_bytes,
+            terminal_reply_projection: Some(_),
+        } = event
+    {
+        #[derive(serde::Serialize)]
+        struct RawOutput<'a> {
+            r#type: &'static str,
+            chunk: &'a OutputChunk,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            terminal_query_end_bytes: Option<&'a [u64]>,
+        }
+        #[derive(serde::Serialize)]
+        struct RawEventFrame<'a> {
+            r#type: &'static str,
+            event: RawOutput<'a>,
+        }
+        return send(
+            wire,
+            &RawEventFrame {
+                r#type: "event",
+                event: RawOutput {
+                    r#type: "output",
+                    chunk,
+                    terminal_query_end_bytes: terminal_query_end_bytes.as_deref(),
+                },
+            },
+        )
+        .await;
+    }
+    send_event(wire, event).await
 }
 
 // Borrow the shared, funded payload while encoding. Broadcast fanout must not
@@ -553,6 +593,7 @@ async fn send_replay(
                 event: RunEvent::Output {
                     chunk,
                     terminal_query_end_bytes: None,
+                    terminal_reply_projection: None,
                 },
             },
         )
@@ -680,7 +721,9 @@ async fn reject_after_observation_close(
             send(wire, &ServerFrame::Detached).await?;
             return Ok(true);
         }
-        ClientFrame::Hello { .. } | ClientFrame::Request { .. } => {
+        ClientFrame::Hello { .. }
+        | ClientFrame::Request { .. }
+        | ClientFrame::ClipboardDisposition { .. } => {
             send(
                 wire,
                 &invalid_request("frame is not valid during attachment"),
@@ -712,8 +755,6 @@ async fn handle_frame(
     admissions: &mut PendingAdmissions,
     frame: ClientFrame,
 ) -> Result<bool, ConnectionError> {
-    #[cfg(not(test))]
-    let _ = manager;
     let (command_id, command) = match frame {
         ClientFrame::Input { command_id, data } => (command_id, ControlCommand::Input(data)),
         ClientFrame::Resize { command_id, size } => (command_id, ControlCommand::Resize(size)),
@@ -730,7 +771,9 @@ async fn handle_frame(
             send(wire, &ServerFrame::Detached).await?;
             return Ok(true);
         }
-        ClientFrame::Hello { .. } | ClientFrame::Request { .. } => {
+        ClientFrame::Hello { .. }
+        | ClientFrame::Request { .. }
+        | ClientFrame::ClipboardDisposition { .. } => {
             send(
                 wire,
                 &invalid_request("frame is not valid during attachment"),
@@ -828,6 +871,7 @@ fn split_snapshot(
         replay,
         terminal,
         terminal_restore,
+        terminal_default_colors,
         resize_revision,
     } = snapshot;
     let OutputReplay {
@@ -840,6 +884,7 @@ fn split_snapshot(
     let header = AttachedHeader {
         run: run_info,
         terminal,
+        terminal_default_colors,
         resize_revision,
         replay: OutputReplayHeader {
             first_available_byte,
@@ -1091,6 +1136,7 @@ mod tests {
                         RunEvent::Output {
                             chunk,
                             terminal_query_end_bytes: None,
+                            terminal_reply_projection: None,
                         },
                 } => {
                     assert_eq!(chunk.start_byte, 5 + bytes.len() as u64);
@@ -1392,6 +1438,7 @@ mod tests {
                         RunEvent::Output {
                             chunk,
                             terminal_query_end_bytes: None,
+                            terminal_reply_projection: None,
                         },
                 } => {
                     assert!(

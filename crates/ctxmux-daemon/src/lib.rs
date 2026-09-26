@@ -30,6 +30,7 @@ use std::{
 
 mod adopted_pty;
 mod attachment;
+mod clipboard;
 mod command_connection;
 mod creation;
 mod diagnostics;
@@ -56,6 +57,7 @@ mod run_spec;
 mod short_command;
 mod terminal_checkpoint;
 mod terminal_recovery;
+mod terminal_replies;
 mod tmux;
 
 pub use persistence::PersistenceError;
@@ -67,18 +69,20 @@ pub fn version_output() -> String {
 }
 
 use ctxmux_protocol::{
-    AppliedInputRange, AttachedSnapshot, AttachmentView, ClientFrame, CommandDisposition,
-    ControlFailure, CreateOperationKey, DaemonInstanceId, ErrorCode, ForkFidelity, ForkPlan,
-    InterruptionReason, LIST_MAX_PAGE_RUNS, MAX_FRAME_BYTES, OutputChunk, OutputReplay,
-    PROTOCOL_VERSION, ProtocolError, RUNTIME_CAPABILITY_NATIVE_EXECUTE_MATERIALIZED_LEVEL_B,
-    RUNTIME_CAPABILITY_NATIVE_FORK_LEVEL_A, RUNTIME_CAPABILITY_NATIVE_RECOVERABLE_INPUT,
-    RUNTIME_CAPABILITY_NATIVE_RECOVERABLE_STOP, RUNTIME_CAPABILITY_NATIVE_START,
-    RUNTIME_CAPABILITY_PERSISTENT_STATE, RUNTIME_CAPABILITY_PLANNED_EXEC_UPGRADE_CONTINUITY,
-    RUNTIME_CAPABILITY_TMUX_DISCOVER, RUNTIME_CAPABILITY_TMUX_IMPORT, RecoverableInput,
-    RecoverableStop, Request, Response, RunBackend, RunBackendKind, RunCapabilities, RunEvent,
-    RunId, RunInfo, RunLineage, RunSpec, RunState, RunSummary, RuntimeBuildId, RuntimeId,
-    RuntimeIdPersistence, RuntimeIdentity, ServerFrame, TerminalCheckpointUnavailableReason,
-    TerminalContinuation, TerminalResize, TerminalSize, TmuxRunEvent, decode_frame, encode_frame,
+    AppliedInputRange, AttachedSnapshot, AttachmentView, ClientFrame, ClipboardKey,
+    CommandDisposition, ControlFailure, CreateOperationKey, DaemonInstanceId, ErrorCode,
+    ForkFidelity, ForkPlan, InterruptionReason, LIST_MAX_PAGE_RUNS, MAX_FRAME_BYTES, OutputChunk,
+    OutputReplay, PROTOCOL_VERSION, ProtocolError,
+    RUNTIME_CAPABILITY_NATIVE_EXECUTE_MATERIALIZED_LEVEL_B, RUNTIME_CAPABILITY_NATIVE_FORK_LEVEL_A,
+    RUNTIME_CAPABILITY_NATIVE_RECOVERABLE_INPUT, RUNTIME_CAPABILITY_NATIVE_RECOVERABLE_STOP,
+    RUNTIME_CAPABILITY_NATIVE_START, RUNTIME_CAPABILITY_PERSISTENT_STATE,
+    RUNTIME_CAPABILITY_PLANNED_EXEC_UPGRADE_CONTINUITY, RUNTIME_CAPABILITY_TMUX_DISCOVER,
+    RUNTIME_CAPABILITY_TMUX_IMPORT, RecoverableInput, RecoverableStop, Request, Response,
+    RunBackend, RunBackendKind, RunCapabilities, RunEvent, RunId, RunInfo, RunLineage, RunSpec,
+    RunState, RunSummary, RuntimeBuildId, RuntimeId, RuntimeIdPersistence, RuntimeIdentity,
+    ServerFrame, TerminalCheckpointUnavailableReason, TerminalContinuation, TerminalDefaultColors,
+    TerminalReplyProjection, TerminalResize, TerminalSize, TmuxRunEvent, decode_frame,
+    encode_frame,
 };
 use futures_util::{SinkExt, StreamExt};
 use portable_pty::{Child, ChildKiller, CommandBuilder, ExitStatus, native_pty_system};
@@ -1451,6 +1455,7 @@ fn perform_exec_upgrade(
                         master_fd: entry.master_fd,
                         input_state: entry.input_state.clone(),
                         terminal,
+                        clipboard: run.clipboard.as_ref().map(|owner| owner.handoff()),
                     })
                 })
                 .collect::<Result<Vec<_>, String>>()?;
@@ -1470,6 +1475,7 @@ fn perform_exec_upgrade(
                         resize_revision: run.handoff_resize_revision()?,
                         current_size: control.confirmed_size(),
                         input_state: control.handoff_input_state()?,
+                        clipboard: run.clipboard.as_ref().map(|owner| owner.handoff()),
                     });
                 }
             }
@@ -2571,6 +2577,10 @@ impl RunManager {
                 1,
             ),
             (
+                ctxmux_protocol::RUNTIME_CAPABILITY_NATIVE_CLIPBOARD.to_owned(),
+                ctxmux_protocol::NATIVE_CLIPBOARD_VERSION,
+            ),
+            (
                 ctxmux_protocol::RUNTIME_CAPABILITY_OUTPUT_PAGE.to_owned(),
                 1,
             ),
@@ -2781,8 +2791,18 @@ impl RunManager {
                 registrations.push((run.clone(), registration));
                 run
             } else {
-                let (control, resize_revision) = closed_inputs
-                    .remove(&recovered.info.id)
+                let mut closed = closed_inputs.remove(&recovered.info.id);
+                let clipboard = closed
+                    .as_mut()
+                    .and_then(|record| record.clipboard.take())
+                    .map(|state| {
+                        state.restore_closed(
+                            retention_budget.clipboard_budget(),
+                            recovered.info.latest_output_bytes,
+                        )
+                    })
+                    .transpose()?;
+                let (control, resize_revision) = closed
                     .map(|closed| {
                         (
                             RunControl::Native(NativeControlOwner::closed_with_input_state(
@@ -2805,6 +2825,7 @@ impl RunManager {
                     control,
                     None,
                     resize_revision,
+                    clipboard,
                 )
             };
             runs.push((operation_key, run, metadata_owner));
@@ -2812,14 +2833,14 @@ impl RunManager {
         // These receipts already own control memory in the transferred
         // incarnation. Fund all live/closed Input, reply and Stop records
         // before the first adopted reader can enqueue a new terminal reply.
-        let registry = RunRegistry::recovered_with_handoff_and_stats(
-            runs,
+        let registry =
+            RunRegistry::recovered_with_resources(runs, qualification_stats.clone(), resources);
+        registry.restore_handoff(
             stop_operations,
             closed_inputs,
-            qualification_stats.clone(),
-            resources,
             &native_input_drains,
             &native_runs.owner_wake(),
+            &retention_budget,
         )?;
         for (run, registration) in registrations {
             register_adopted_native_run(&native_runs, registration)?;
@@ -2945,7 +2966,17 @@ impl RunManager {
         operation_key: CreateOperationKey,
         request: CreationRequest,
     ) -> Result<RunInfo, ProtocolError> {
-        self.create_inner(operation_key.clone(), request)
+        self.create_with_clipboard(operation_key, request, None)
+            .await
+    }
+
+    async fn create_with_clipboard(
+        self: &Arc<Self>,
+        operation_key: CreateOperationKey,
+        request: CreationRequest,
+        clipboard_key: Option<ClipboardKey>,
+    ) -> Result<RunInfo, ProtocolError> {
+        self.create_inner(operation_key.clone(), request, clipboard_key)
             .await
             .map_err(|mut error| {
                 if operation_key.validate().is_ok() {
@@ -2960,10 +2991,59 @@ impl RunManager {
             })
     }
 
+    async fn prepare_creation(
+        &self,
+        request: CreationRequest,
+        clipboard_key: Option<ClipboardKey>,
+    ) -> Result<MaterializedCreation, ProtocolError> {
+        let (parent_info, authority) = match &request {
+            CreationRequest::Fork { parent, plan } => {
+                let owner = self.registry.pin(*parent)?;
+                let info = match &owner {
+                    Some(run) => run.info(),
+                    None => self.public_info(*parent).await?,
+                };
+                let authority = match (plan, owner) {
+                    (ForkPlan::LevelA, _) => None,
+                    (ForkPlan::LevelB { .. }, Some(run)) => {
+                        Some(run.has_continuation_authority_async().await?)
+                    }
+                    (ForkPlan::LevelB { .. }, None) => Some(false),
+                };
+                (Some(info), authority)
+            }
+            CreationRequest::Start { .. } => (None, None),
+        };
+        let mut materialized =
+            self.materialize_creation_with_authority(request, parent_info, authority)?;
+        if let Some(key) = clipboard_key {
+            if !key.is_valid() {
+                return Err(ProtocolError::new(
+                    ErrorCode::InvalidRequest,
+                    "expected a random clipboard key",
+                ));
+            }
+            if materialized
+                .spec
+                .terminal_replies
+                .and_then(ctxmux_protocol::TerminalReplyProfile::default_colors)
+                .is_none()
+            {
+                return Err(ProtocolError::new(
+                    ErrorCode::UnsupportedCapability,
+                    "clipboard requires the Native OSC profile",
+                ));
+            }
+            materialized.clipboard_key = Some(key);
+        }
+        Ok(materialized)
+    }
+
     async fn create_inner(
         self: &Arc<Self>,
         operation_key: CreateOperationKey,
         request: CreationRequest,
+        clipboard_key: Option<ClipboardKey>,
     ) -> Result<RunInfo, ProtocolError> {
         operation_key
             .validate()
@@ -2973,6 +3053,13 @@ impl RunManager {
             .registry
             .resolve_creation_info(&operation_key, &request)?
         {
+            if let Some(key) = clipboard_key {
+                self.pin(info.id)?
+                    .clipboard
+                    .as_ref()
+                    .ok_or_else(clipboard::unauthorized)?
+                    .authorize(key)?;
+            }
             return Ok(info);
         }
         self.unpublished_cleanups
@@ -2990,6 +3077,12 @@ impl RunManager {
                         ErrorCode::CreationConflict,
                         "Run creation operation key is already bound to a different request",
                     ));
+                }
+                if let Some(key) = clipboard_key {
+                    self.registry
+                        .closed_clipboard_owner(archived.info.id)
+                        .ok_or_else(clipboard::unauthorized)?
+                        .authorize(key)?;
                 }
                 return Ok(self.with_closed_service(archived.info));
             }
@@ -3009,26 +3102,7 @@ impl RunManager {
                 return Err(error);
             }
         }
-        let (parent_info, authority) = match &request {
-            CreationRequest::Fork { parent, plan } => {
-                let owner = self.registry.pin(*parent)?;
-                let info = match &owner {
-                    Some(run) => run.info(),
-                    None => self.public_info(*parent).await?,
-                };
-                let authority = match (plan, owner) {
-                    (ForkPlan::LevelA, _) => None,
-                    (ForkPlan::LevelB { .. }, Some(run)) => {
-                        Some(run.has_continuation_authority_async().await?)
-                    }
-                    (ForkPlan::LevelB { .. }, None) => Some(false),
-                };
-                (Some(info), authority)
-            }
-            CreationRequest::Start { .. } => (None, None),
-        };
-        let materialized =
-            self.materialize_creation_with_authority(request, parent_info, authority)?;
+        let materialized = self.prepare_creation(request, clipboard_key).await?;
         let flight = self.begin_creation_flight().await?;
         let cleanup_reservation = self.unpublished_cleanups.reserve(&operation_key)?;
         let new_run_id = RunId::new();
@@ -3234,12 +3308,14 @@ impl RunManager {
             request,
             spec,
             lineage,
+            clipboard_key,
         } = materialized;
         let pending = match Run::spawn_pending(
             NativeSpawnConfig {
                 id: new_run_id,
                 spec,
                 lineage,
+                clipboard_key,
                 persistence_mode,
                 input_drains: self.native_input_drains.clone(),
                 native_runs: self.native_runs.clone(),
@@ -3580,6 +3656,7 @@ impl RunManager {
             request,
             spec,
             lineage,
+            clipboard_key: None,
         })
     }
 
@@ -4028,6 +4105,7 @@ impl RunManager {
             control,
             service,
             resize_revision,
+            self.registry.closed_clipboard_owner(id),
         );
         self.registry
             .cache_archive(operation_key, run, metadata_owner);
@@ -4275,6 +4353,7 @@ impl RunManager {
             self.reserve_memory_publication(new_run_id, Some(operation_key.clone()))?;
         let pending = Run::spawn_pending_with_setup(
             NativeSpawnConfig {
+                clipboard_key: None,
                 id: new_run_id,
                 spec,
                 lineage: None,
@@ -4339,6 +4418,7 @@ enum PersistenceMode {
 }
 
 struct NativeSpawnConfig {
+    clipboard_key: Option<ClipboardKey>,
     id: RunId,
     spec: RunSpec,
     lineage: Option<RunLineage>,
@@ -4352,6 +4432,7 @@ struct NativeSpawnConfig {
 }
 
 struct MaterializedCreation {
+    clipboard_key: Option<ClipboardKey>,
     request: CreationRequest,
     spec: RunSpec,
     lineage: Option<RunLineage>,
@@ -4593,6 +4674,7 @@ struct InheritedNativeRun {
     child_pid: u32,
     input_state: HandoffInputState,
     terminal: Option<HandoffTerminal>,
+    clipboard: Option<clipboard::ClipboardHandoff>,
 }
 
 impl InheritedNativeRun {
@@ -4611,6 +4693,7 @@ impl InheritedNativeRun {
                         HandoffInputState::empty(),
                     ),
                     terminal: run.terminal.take(),
+                    clipboard: run.clipboard.take(),
                     resize_revision: run.resize_revision,
                 },
             );
@@ -4620,6 +4703,7 @@ impl InheritedNativeRun {
 }
 
 struct Run {
+    clipboard: Option<Arc<clipboard::ClipboardOwner>>,
     id: RunId,
     spec: Option<RunSpec>,
     lineage: Option<RunLineage>,
@@ -4931,11 +5015,15 @@ impl LiveEventOwner {
             RunEvent::Output {
                 chunk,
                 terminal_query_end_bytes,
+                terminal_reply_projection,
             } => {
                 chunk.data.capacity()
                     + terminal_query_end_bytes
                         .as_ref()
                         .map_or(0, |ends| ends.capacity() * std::mem::size_of::<u64>())
+                    + terminal_reply_projection
+                        .as_ref()
+                        .map_or(0, TerminalReplyProjection::allocation_bytes)
             }
             RunEvent::Tmux {
                 event: TmuxRunEvent::SessionRenamed { name },
@@ -5359,6 +5447,7 @@ impl Run {
             output: crate::native_output::OutputOwner::new(OutputLog::new(
                 retention_budget.clone(),
             )),
+            clipboard: None,
             incarnation_control: None,
             native_runs: None,
             native_service: Some(native_service::NativeService::new(true)),
@@ -5408,6 +5497,7 @@ impl Run {
     ) -> Arc<Self> {
         Self::new_native(
             NativeSpawnConfig {
+                clipboard_key: None,
                 id,
                 spec: RunSpec {
                     program: "/bin/cat".to_owned(),
@@ -5443,6 +5533,7 @@ impl Run {
     ) -> Result<Arc<Self>, ProtocolError> {
         Self::spawn_with_hooks(
             NativeSpawnConfig {
+                clipboard_key: None,
                 id: RunId::new(),
                 spec,
                 lineage,
@@ -5515,6 +5606,7 @@ impl Run {
     {
         Self::spawn_with_hooks(
             NativeSpawnConfig {
+                clipboard_key: None,
                 id,
                 spec,
                 lineage: None,
@@ -5673,11 +5765,19 @@ impl Run {
         pid: Option<u32>,
         native_control: NativeControlOwner,
     ) -> Arc<Self> {
-        let output = OutputLog::new_native(
+        let mut output = OutputLog::new_native(
             id,
             native_control.confirmed_size(),
             config.retention_budget.clone(),
         );
+        if let Some(palette) = config
+            .spec
+            .terminal_replies
+            .and_then(ctxmux_protocol::TerminalReplyProfile::default_colors)
+            && let Some(terminal) = &mut output.terminal
+        {
+            terminal.set_initial_default_colors(palette);
+        }
         let run = Arc::new(Self {
             id,
             spec: Some(config.spec),
@@ -5687,6 +5787,12 @@ impl Run {
             pid,
             state: Mutex::new(RunState::Running),
             output: crate::native_output::OutputOwner::new(output),
+            clipboard: config.clipboard_key.map(|key| {
+                Arc::new(clipboard::ClipboardOwner::new(
+                    key,
+                    config.retention_budget.clipboard_budget(),
+                ))
+            }),
             incarnation_control: Some(RunControl::Native(native_control)),
             native_runs: Some(config.native_runs),
             native_service: Some(native_service::NativeService::new(false)),
@@ -5783,6 +5889,7 @@ impl Run {
             output: crate::native_output::OutputOwner::new(OutputLog::with_initial_truncation(
                 config.retention_budget.clone(),
             )),
+            clipboard: None,
             incarnation_control: Some(RunControl::Tmux(TmuxRunControl {
                 writer: Mutex::new(Some(TmuxCommandWriter::new(stdin))),
                 commands: commands_tx,
@@ -5939,6 +6046,7 @@ impl Run {
             None,
             None,
             None,
+            None,
         )
     }
 
@@ -5953,6 +6061,7 @@ impl Run {
         control: Option<RunControl>,
         service: Option<native_service::NativeService>,
         resize_revision: Option<u64>,
+        clipboard: Option<Arc<clipboard::ClipboardOwner>>,
     ) -> Arc<Self> {
         let terminal_ordinal = OnceLock::new();
         terminal_publications.recover(&terminal_ordinal);
@@ -5988,6 +6097,7 @@ impl Run {
                     resize_revision,
                 ),
             ),
+            clipboard,
             incarnation_control: control,
             native_runs: None,
             native_service,
@@ -6042,14 +6152,45 @@ impl Run {
         retention_budget: RetentionBudget,
     ) -> Result<(Arc<Self>, NativeRunRegistration), ProtocolError> {
         let id = recovered.info.id;
+        let profile = recovered
+            .info
+            .spec
+            .as_ref()
+            .and_then(|spec| spec.terminal_replies);
+        let owns_colors = profile
+            .and_then(ctxmux_protocol::TerminalReplyProfile::default_colors)
+            .is_some();
+        if owns_colors
+            != native
+                .terminal
+                .as_ref()
+                .is_some_and(HandoffTerminal::has_default_colors)
+            || (native.clipboard.is_some() && !owns_colors)
+        {
+            return Err(ProtocolError::new(
+                ErrorCode::BackendUnavailable,
+                "handoff effects do not match the original Native terminal profile",
+            ));
+        }
+        let reply_through = native.input_state.terminal_replies.through_output_byte;
         let InheritedNativeRun {
             master_fd,
             child_pid,
             input_state,
             terminal,
             resize_revision,
+            clipboard,
         } = native;
-        let reply_through = input_state.terminal_replies.through_output_byte;
+        let clipboard = clipboard
+            .map(|snapshot| {
+                snapshot
+                    .restore(
+                        retention_budget.clipboard_budget(),
+                        recovered.info.latest_output_bytes,
+                    )
+                    .map(Arc::new)
+            })
+            .transpose()?;
 
         // Derive the reader and writer as independent CLOEXEC dups of the
         // inherited master BEFORE it is moved into the control adapter. Reading
@@ -6117,12 +6258,7 @@ impl Run {
             recovered.source_gap_after_byte,
         );
         let confirmed_size = native_control.confirmed_size();
-        if recovered
-            .info
-            .spec
-            .as_ref()
-            .is_some_and(|spec| spec.terminal_replies.is_some())
-        {
+        if profile.is_some() {
             output.resize_revision = resize_revision;
             output.resume_reply_terminal(
                 id,
@@ -6150,6 +6286,7 @@ impl Run {
             pid: Some(child_pid),
             state: Mutex::new(recovered.info.state),
             output: crate::native_output::OutputOwner::new(output),
+            clipboard,
             incarnation_control: Some(RunControl::Native(native_control.clone())),
             native_runs: Some(native_runs),
             native_service: Some(native_service::NativeService::new(false)),
@@ -6560,6 +6697,57 @@ impl Run {
             .await
     }
 
+    fn set_terminal_default_colors(
+        &self,
+        expected_output_byte: u64,
+        colors: TerminalDefaultColors,
+    ) -> Result<TerminalDefaultColors, ProtocolError> {
+        self.native_control()?;
+        if self
+            .spec
+            .as_ref()
+            .and_then(|spec| spec.terminal_replies)
+            .and_then(ctxmux_protocol::TerminalReplyProfile::default_colors)
+            .is_none()
+        {
+            return Err(ProtocolError::new(
+                ErrorCode::UnsupportedCapability,
+                "Run did not opt into Native default colors",
+            ));
+        }
+        // The existing output owner fences the palette with the lexical parser
+        // and raw bytes, even when no terminal view is attached.
+        let mut output = self.try_owner(&self.output).ok_or_else(|| {
+            ProtocolError::new(
+                ErrorCode::ControlBackpressure,
+                "terminal output owner is busy",
+            )
+        })?;
+        let state = mutex_lock(&self.state);
+        if !state.is_running() {
+            return Err(ProtocolError::new(
+                ErrorCode::InvalidRunState,
+                "Run is not running",
+            ));
+        }
+        if output.latest_output_bytes() != expected_output_byte {
+            return Err(ProtocolError::new(
+                ErrorCode::OutputCursorMismatch,
+                "expected output head does not match the original terminal owner",
+            ));
+        }
+        output
+            .terminal
+            .as_mut()
+            .and_then(|model| model.set_host_default_colors(colors))
+            .ok_or_else(|| {
+                ProtocolError::new(
+                    ErrorCode::BackendUnavailable,
+                    "original terminal color model is unavailable",
+                )
+            })
+    }
+
     fn record_output(&self, data: Vec<u8>) {
         if data.is_empty() {
             return;
@@ -6596,8 +6784,13 @@ impl Run {
             persistence.map_or(0, PersistentRun::retention_protected_from)
         };
         let profile = self.spec.as_ref().and_then(|spec| spec.terminal_replies);
-        let (start_byte, end_byte, terminal_query_end_bytes) =
-            output.push_protected(&data, protected, reply_turn.as_mut().zip(profile));
+        let (start_byte, end_byte, terminal_query_end_bytes, terminal_reply_projection) = output
+            .push_protected(
+                &data,
+                protected,
+                reply_turn.as_mut().zip(profile),
+                self.clipboard.as_deref(),
+            );
         drop(reply_turn);
         output.terminal_pressure(self.id);
         // Raw and geometry publications share this admission lock. Both memory
@@ -6615,6 +6808,7 @@ impl Run {
                 },
             },
             terminal_query_end_bytes,
+            terminal_reply_projection,
         });
         if let Some(durable) = persistence
             && !durable.is_failed()
@@ -6751,7 +6945,7 @@ impl Run {
     ) -> Result<Option<AttachedSnapshot>, persistence::PersistenceError> {
         // Metadata can acquire control locks; do not nest them under output.
         let mut run = self.info();
-        let (terminal, mut resize_revision, head, retained_terminal) = {
+        let (terminal, terminal_default_colors, mut resize_revision, head, retained_terminal) = {
             let mut output = self.lock_owner(&self.output);
             let terminal = match view {
                 AttachmentView::Terminal => Some(output.terminal_snapshot(self.id)),
@@ -6762,6 +6956,11 @@ impl Run {
             };
             (
                 terminal,
+                output
+                    .terminal
+                    .as_ref()
+                    .filter(|_| view != AttachmentView::Raw)
+                    .and_then(TerminalModel::effective_default_colors),
                 output.resize_revision,
                 output.latest_output_bytes(),
                 output.retained_terminal.is_some(),
@@ -6823,6 +7022,7 @@ impl Run {
             replay,
             terminal,
             terminal_restore,
+            terminal_default_colors,
             resize_revision,
         }))
     }
@@ -7210,6 +7410,9 @@ impl Run {
     }
 
     fn publish_terminal_state(&self, terminal: RunState) {
+        if let Some(clipboard) = &self.clipboard {
+            clipboard.close_run();
+        }
         self.terminal_publications
             .publish(&self.terminal_ordinal, &self.state, terminal);
         // Ordered after publication so a woken waiter always observes the
@@ -8124,6 +8327,7 @@ impl OutputLog {
                 persistence
                     .load_terminal_checkpoint(id)
                     .filter(|saved| saved.valid_for(id, first, self.latest_output_bytes)),
+                reply_through,
             )
         })
         .flatten();
@@ -8286,7 +8490,7 @@ impl OutputLog {
 
     #[cfg(test)]
     fn push(&mut self, data: Vec<u8>) -> OutputChunk {
-        let (start_byte, end_byte, _) = self.push_protected(&data, u64::MAX, None);
+        let (start_byte, end_byte, _, _) = self.push_protected(&data, u64::MAX, None, None);
         OutputChunk {
             start_byte,
             end_byte,
@@ -8302,7 +8506,8 @@ impl OutputLog {
             &mut crate::native_control::TerminalReplyTurn<'_>,
             ctxmux_protocol::TerminalReplyProfile,
         )>,
-    ) -> (u64, u64, Option<Vec<u64>>) {
+        clipboard: Option<&clipboard::ClipboardOwner>,
+    ) -> (u64, u64, Option<Vec<u64>>, Option<TerminalReplyProjection>) {
         assert!(
             !data.is_empty(),
             "output chunks must contain at least one byte"
@@ -8333,49 +8538,35 @@ impl OutputLog {
         }
         self.publish_facts();
         // The complete source chunk is admitted before optional derived work.
-        let terminal_query_end_bytes = if let Some((turn, profile)) = reply_turn {
-            if let Some(queries) = self.derive_terminal(
+        let (terminal_query_end_bytes, terminal_reply_projection) = if let Some((turn, profile)) =
+            reply_turn
+        {
+            let clipboard = clipboard.filter(|owner| owner.is_open());
+            let mut actions = Vec::new();
+            if let Some((replies, cancels)) = self.derive_terminal(
                 ctxmux_protocol::NativeTerminalFaultStage::Process,
-                |terminal| terminal.process_live_queries(data),
+                |terminal| {
+                    terminal.process_live_replies(data, start_byte, clipboard.map(|_| &mut actions))
+                },
             ) {
-                let ends = queries
-                    .into_iter()
-                    .filter_map(|(end, query)| {
-                        use ctxmux_protocol::TerminalReplyProfile::{
-                            NativeDsrDa, XtermSixelIdentity,
-                        };
-                        use vt100::DeviceQuery::{
-                            CursorPosition, PrimaryAttributes, SecondaryAttributes,
-                        };
-                        let end_byte = start_byte + end as u64;
-                        let reply = match (profile, query) {
-                            (_, vt100::DeviceQuery::DeviceStatus) => b"\x1b[0n".to_vec(),
-                            (_, CursorPosition { row, col }) => {
-                                format!("\x1b[{};{}R", u32::from(row) + 1, u32::from(col) + 1)
-                                    .into_bytes()
-                            }
-                            (NativeDsrDa, PrimaryAttributes) => b"\x1b[?1;2c".to_vec(),
-                            (XtermSixelIdentity, PrimaryAttributes) => b"\x1b[?62;4;9;22c".to_vec(),
-                            (XtermSixelIdentity, SecondaryAttributes) => b"\x1b[>0;276;0c".to_vec(),
-                            (NativeDsrDa, SecondaryAttributes) => return None,
-                            (_, vt100::DeviceQuery::PrivateCursorPosition { .. }) => return None,
-                        };
-                        turn.admit(end_byte, None, reply);
-                        Some(end_byte)
-                    })
-                    .collect();
-                turn.advance(end_byte);
-                Some(ends)
+                if let Some(owner) = clipboard {
+                    for action in actions {
+                        owner.record(action);
+                    }
+                }
+                let (ends, projection) =
+                    terminal_replies::admit_live(replies, turn, profile, end_byte, cancels);
+                (Some(ends), projection)
             } else {
                 turn.lose_coverage(end_byte);
-                None
+                (None, None)
             }
         } else {
             self.derive_terminal(
                 ctxmux_protocol::NativeTerminalFaultStage::Process,
                 |terminal| terminal.process(data),
             );
-            None
+            (None, None)
         };
         let excess = self
             .retained_bytes
@@ -8383,7 +8574,12 @@ impl OutputLog {
         let reclaimable = usize::try_from(protected.saturating_sub(self.first_available_byte()))
             .unwrap_or(usize::MAX);
         self.trim_front_bounded(excess, reclaimable);
-        (start_byte, end_byte, terminal_query_end_bytes)
+        (
+            start_byte,
+            end_byte,
+            terminal_query_end_bytes,
+            terminal_reply_projection,
+        )
     }
 
     /// Trim exactly the requested reclaimable prefix, even inside a block.
@@ -8834,47 +9030,30 @@ async fn handle_connection(
         UpgradeRequestAdmission::Sealed => return Ok(()),
     };
     match request {
-        Request::OpenInput { id } => {
-            return input_channel::handle(wire, manager, id, request_permit).await;
+        Request::OpenClipboard { id, clipboard_key } => {
+            clipboard::handle(wire, manager, id, clipboard_key, request_permit).await
         }
+        Request::OpenInput { id } => input_channel::handle(wire, manager, id, request_permit).await,
         Request::Attach {
             id,
             after_byte,
             view,
-        } => {
-            return attachment::handle(wire, manager, id, after_byte, view, request_permit).await;
-        }
+        } => attachment::handle(wire, manager, id, after_byte, view, request_permit).await,
         Request::AttachRecoverableStop {
             operation,
             after_byte,
         } => {
-            return handle_recoverable_stop_attachment(
-                wire,
-                manager,
-                operation,
-                after_byte,
-                request_permit,
-            )
-            .await;
+            handle_recoverable_stop_attachment(wire, manager, operation, after_byte, request_permit)
+                .await
         }
         request => {
             let Some(response) = execute_connected_request(&manager, &mut wire, request).await?
             else {
                 return Ok(());
             };
+            // Variable-sized results keep their observation funds through the capped send.
             match response {
-                // A successful response is the only frame here whose size grows
-                // with fleet or user-controlled data, so it goes through the
-                // capped sender: if it somehow exceeds the frame maximum, the
-                // client receives a typed ResponseTooLarge error instead of the
-                // silent socket drop that an unsendable frame caused before. A
-                // ProtocolError frame is tiny and bounded, so it uses the plain
-                // sender.
                 Ok(response) => {
-                    // Ignore whether the real frame or the fallback error was
-                    // sent: this is a one-shot request connection, so either way
-                    // the client has a framed answer and the connection ends
-                    // cleanly below.
                     let frame = ServerFrame::Response {
                         response: response.response,
                     };
@@ -8884,10 +9063,9 @@ async fn handle_connection(
                 }
                 Err(error) => send(&mut wire, &ServerFrame::Error { error }).await?,
             }
+            Ok(())
         }
     }
-    drop(request_permit);
-    Ok(())
 }
 
 // This is the original connected request's response, not another registry.
@@ -8996,6 +9174,29 @@ async fn execute_request(
                 .create(operation_key, CreationRequest::Start { spec })
                 .await?,
         }),
+        Request::StartWithClipboard {
+            operation_key,
+            spec,
+            clipboard_key,
+        } => Ok(Response::Started {
+            run: manager
+                .create_with_clipboard(
+                    operation_key,
+                    CreationRequest::Start { spec },
+                    Some(clipboard_key),
+                )
+                .await?,
+        }),
+        Request::ObserveClipboard {
+            id,
+            clipboard_key,
+            range,
+        } => {
+            let (run, _archive) = manager.pin_for_read(id).await?;
+            let owner = run.clipboard.as_ref().ok_or_else(clipboard::unauthorized)?;
+            owner.authorize(clipboard_key)?;
+            owner.observe(id, range)
+        }
         Request::DiscoverTmux { socket_path } => {
             let operation_manager = Arc::clone(manager);
             let discovery =
@@ -9078,6 +9279,20 @@ async fn execute_request(
                 .map_err(|failure| failure.error)?;
             Ok(Response::TerminalReplies { observation })
         }
+        Request::SetTerminalDefaultColors {
+            id,
+            expected_output_byte,
+            colors,
+        } => {
+            let effective_colors = manager
+                .pin(id)?
+                .set_terminal_default_colors(expected_output_byte, colors)?;
+            Ok(Response::TerminalDefaultColorsSet {
+                id,
+                through_byte: expected_output_byte,
+                effective_colors,
+            })
+        }
         Request::Status { id } => Ok(Response::Status {
             run: manager.public_info(id).await?,
         }),
@@ -9123,6 +9338,7 @@ async fn execute_request(
         }
         Request::Stop { operation } => recoverable_stop_response(manager, operation).await,
         Request::OpenInput { .. }
+        | Request::OpenClipboard { .. }
         | Request::Attach { .. }
         | Request::AttachRecoverableStop { .. } => Err(ProtocolError::new(
             ErrorCode::Internal,
@@ -9928,6 +10144,7 @@ mod tests {
             super::InheritedNativeRun {
                 master_fd,
                 child_pid,
+                clipboard: None,
                 input_state: HandoffInputState::empty(),
                 terminal: None,
                 resize_revision: u64::MAX - 1,
@@ -10426,6 +10643,7 @@ mod tests {
             output: crate::native_output::OutputOwner::new(OutputLog::with_initial_truncation(
                 crate::retention::RetentionBudget::production(),
             )),
+            clipboard: None,
             incarnation_control: Some(super::RunControl::Tmux(TmuxRunControl {
                 writer: Mutex::new(None),
                 commands,
@@ -11450,6 +11668,7 @@ mod tests {
         let before = owner.cursor();
         owner.publish(RunEvent::Output {
             terminal_query_end_bytes: None,
+            terminal_reply_projection: None,
             chunk: ctxmux_protocol::OutputChunk {
                 start_byte: 0,
                 end_byte: 2,
@@ -15252,6 +15471,7 @@ mod tests {
         let mut second = receivers.pop().unwrap();
         owner.publish(RunEvent::Output {
             terminal_query_end_bytes: None,
+            terminal_reply_projection: None,
             chunk: ctxmux_protocol::OutputChunk {
                 start_byte: 0,
                 end_byte: 8,
@@ -15374,6 +15594,7 @@ mod tests {
             output: crate::native_output::OutputOwner::new(OutputLog::with_initial_truncation(
                 crate::retention::RetentionBudget::production(),
             )),
+            clipboard: None,
             incarnation_control: Some(super::RunControl::Tmux(TmuxRunControl {
                 writer: Mutex::new(None),
                 commands,

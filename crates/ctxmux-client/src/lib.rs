@@ -566,11 +566,7 @@ impl Client {
         after_output_byte: u64,
     ) -> Result<(RuntimeIdentity, ctxmux_protocol::TerminalReplyObservation), ClientError> {
         let (mut wire, runtime) = self.connect_for_dispatch().await?;
-        require_capability(
-            &runtime,
-            RUNTIME_CAPABILITY_NATIVE_TERMINAL_REPLIES,
-            NATIVE_TERMINAL_REPLY_VERSION,
-        )?;
+        require_capability(&runtime, RUNTIME_CAPABILITY_NATIVE_TERMINAL_REPLIES, 1)?;
         send(
             &mut wire,
             &ClientFrame::Request {
@@ -588,6 +584,38 @@ impl Client {
             ServerFrame::Error { error } => Err(error.into()),
             _ => Err(ClientError::UnexpectedFrame(
                 "expected exact Run terminal reply observation",
+            )),
+        }
+    }
+
+    /// Replace a Native Run's host defaults at the exact original output head.
+    ///
+    /// The returned colors include any active application overrides. If the
+    /// connection fails after dispatch, the update's outcome is unknown.
+    ///
+    /// # Errors
+    /// Returns the exact cursor refusal, or a transport or protocol error.
+    pub async fn set_terminal_default_colors(
+        &self,
+        id: RunId,
+        expected_output_byte: u64,
+        colors: ctxmux_protocol::TerminalDefaultColors,
+    ) -> Result<ctxmux_protocol::TerminalDefaultColors, ClientError> {
+        match self
+            .request(Request::SetTerminalDefaultColors {
+                id,
+                expected_output_byte,
+                colors,
+            })
+            .await?
+        {
+            Response::TerminalDefaultColorsSet {
+                id: confirmed_id,
+                through_byte,
+                effective_colors,
+            } if confirmed_id == id && through_byte == expected_output_byte => Ok(effective_colors),
+            _ => Err(ClientError::UnexpectedFrame(
+                "expected terminal colors at the requested Run output head",
             )),
         }
     }
@@ -1402,6 +1430,7 @@ impl Client {
                     run: header.run,
                     terminal: header.terminal,
                     terminal_restore: Vec::new(),
+                    terminal_default_colors: header.terminal_default_colors,
                     resize_revision: header.resize_revision,
                     replay: OutputReplay {
                         chunks: Vec::new(),
@@ -1581,6 +1610,7 @@ impl Client {
                     run: header.run,
                     terminal: header.terminal,
                     terminal_restore: Vec::new(),
+                    terminal_default_colors: header.terminal_default_colors,
                     resize_revision: header.resize_revision,
                     replay: OutputReplay {
                         chunks: Vec::new(),
@@ -1646,18 +1676,22 @@ impl Client {
             plan: ForkPlan::LevelB { spec },
             ..
         } = &request
-            && spec.terminal_replies.is_some()
+            && let Some(profile) = spec.terminal_replies
         {
             require_capability(
                 &runtime,
                 RUNTIME_CAPABILITY_NATIVE_TERMINAL_REPLIES,
-                NATIVE_TERMINAL_REPLY_VERSION,
+                if profile.default_colors().is_some() {
+                    NATIVE_TERMINAL_REPLY_VERSION
+                } else {
+                    1
+                },
             )?;
         }
         let creation_key = match &request {
-            Request::Start { operation_key, .. } | Request::Fork { operation_key, .. } => {
-                Some(operation_key.clone())
-            }
+            Request::Start { operation_key, .. }
+            | Request::StartWithClipboard { operation_key, .. }
+            | Request::Fork { operation_key, .. } => Some(operation_key.clone()),
             _ => None,
         };
         send(&mut wire, &ClientFrame::Request { request }).await?;
@@ -2071,6 +2105,7 @@ where
                     RunEvent::Output {
                         chunk,
                         terminal_query_end_bytes: None,
+                        terminal_reply_projection: None,
                     },
             } if chunk.start_byte == expected_byte
                 && chunk.end_byte > chunk.start_byte
@@ -2772,6 +2807,7 @@ mod replay_tests {
             event: RunEvent::Output {
                 chunk,
                 terminal_query_end_bytes: None,
+                terminal_reply_projection: None,
             },
         })
         .expect("encode replay fixture")
@@ -2797,6 +2833,7 @@ mod replay_tests {
             },
             terminal: ctxmux_protocol::TerminalContinuation::NotRequested,
             terminal_restore: Vec::new(),
+            terminal_default_colors: None,
             resize_revision: 0,
             replay: OutputReplay {
                 chunks: Vec::new(),

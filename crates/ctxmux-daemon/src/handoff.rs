@@ -36,7 +36,7 @@ use crate::{
 
 /// The format emitted by this image. The old public token describes only
 /// what a qualified generation-25 owner can transfer into this image.
-pub const HANDOFF_SCHEMA: &str = "ctxmux.daemon-handoff.v23";
+pub const HANDOFF_SCHEMA: &str = "ctxmux.daemon-handoff.v24";
 const ORIGINAL_PROTOCOL: u16 = 25;
 const ORIGINAL_SCHEMA: &str = "ctxmux.daemon-handoff.v20";
 // Both the public declaration and the inherited manifest reader use this set.
@@ -216,6 +216,8 @@ pub struct HandoffClosedInput {
     // The v20 writer had no last confirmed geometry for an exited PTY.
     pub current_size: Option<ctxmux_protocol::TerminalSize>,
     pub input_state: HandoffInputState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) clipboard: Option<crate::clipboard::ClipboardHandoff>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -226,6 +228,8 @@ pub struct HandoffRun<T = HandoffTerminal> {
     pub master_fd: RawFd,
     pub input_state: HandoffInputState,
     pub terminal: Option<T>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) clipboard: Option<crate::clipboard::ClipboardHandoff>,
 }
 
 #[cfg(test)]
@@ -529,6 +533,7 @@ mod tests {
             vec![
                 HandoffRun {
                     resize_revision: 0,
+                    clipboard: None,
                     terminal: None,
                     run_id: RunId::new(),
                     child_pid: 4321,
@@ -537,6 +542,7 @@ mod tests {
                 },
                 HandoffRun {
                     resize_revision: 0,
+                    clipboard: None,
                     terminal: None,
                     run_id: RunId::new(),
                     child_pid: 8765,
@@ -586,6 +592,7 @@ mod tests {
             101,
             vec![HandoffRun {
                 resize_revision: 0,
+                clipboard: None,
                 terminal: None,
                 run_id: RunId::new(),
                 child_pid: 4321,
@@ -610,6 +617,7 @@ mod tests {
             101,
             vec![HandoffRun {
                 resize_revision: 0,
+                clipboard: None,
                 terminal: None,
                 run_id: RunId::new(),
                 child_pid: 4321,
@@ -674,6 +682,7 @@ mod tests {
             101,
             vec![HandoffRun {
                 resize_revision: 0,
+                clipboard: None,
                 terminal: None,
                 run_id: RunId::new(),
                 child_pid: 4321,
@@ -721,8 +730,12 @@ mod tests {
                 }
             }
             serde_json::Value::Array(items) => {
+                let item_path = format!("{path}[]");
                 for item in items {
-                    shape(item, into, &format!("{path}[]"));
+                    if !item.is_object() {
+                        into.push(format!("{item_path}:{}", type_of(item)));
+                    }
+                    shape(item, into, &item_path);
                 }
             }
             _ => {}
@@ -746,7 +759,7 @@ mod tests {
         reason = "one exact schema-shape oracle lists every field; splitting the list obscures drift review"
     )]
     fn takeover_contract_pins_the_token_and_manifest_shape() {
-        assert_eq!(HANDOFF_SCHEMA, "ctxmux.daemon-handoff.v23");
+        assert_eq!(HANDOFF_SCHEMA, "ctxmux.daemon-handoff.v24");
         // Pin the serialized shape separately from the durable format that the
         // same token also protects. An incompatible change is fenced by the
         // outgoing daemon before extraction and checked again by the reader.
@@ -756,9 +769,10 @@ mod tests {
             101,
             vec![HandoffRun {
                 resize_revision: 0,
+                clipboard: None,
                 terminal: Some(
                     serde_json::from_str(
-                        r#"{"resize_revision":2,"parser":{"screen":{},"lexical":null}}"#,
+                        r#"{"resize_revision":2,"parser":{"screen":{},"lexical":null,"live_osc":{"output_end":14,"escape_end":null}},"default_colors":{"host":[[1,2,3],[4,5,6]],"overrides":[null,[7,8,9]]}}"#,
                     )
                     .unwrap(),
                 ),
@@ -784,6 +798,7 @@ mod tests {
                         receipts: vec![
                             TerminalReplyReceipt {
                                 query_end_byte: 8,
+                                query_start_byte: Some(0),
                                 outcome: TerminalReplyOutcome::Applied {
                                     applied_range: AppliedInputRange {
                                         start_byte: 3,
@@ -793,12 +808,14 @@ mod tests {
                             },
                             TerminalReplyReceipt {
                                 query_end_byte: 11,
+                                query_start_byte: None,
                                 outcome: TerminalReplyOutcome::Unknown {
                                     confirmed_input_bytes: Some(2),
                                 },
                             },
                             TerminalReplyReceipt {
                                 query_end_byte: 14,
+                                query_start_byte: None,
                                 outcome: TerminalReplyOutcome::NotApplied {},
                             },
                         ],
@@ -867,6 +884,17 @@ mod tests {
             ".runs[].terminal.parser:object",
             ".runs[].terminal.parser.screen:object",
             ".runs[].terminal.parser.lexical:null",
+            ".runs[].terminal.parser.live_osc:object",
+            ".runs[].terminal.parser.live_osc.output_end:number",
+            ".runs[].terminal.parser.live_osc.escape_end:null",
+            ".runs[].terminal.default_colors:object",
+            ".runs[].terminal.default_colors.host:array",
+            ".runs[].terminal.default_colors.host[]:array",
+            ".runs[].terminal.default_colors.host[][]:number",
+            ".runs[].terminal.default_colors.overrides:array",
+            ".runs[].terminal.default_colors.overrides[]:array",
+            ".runs[].terminal.default_colors.overrides[]:null",
+            ".runs[].terminal.default_colors.overrides[][]:number",
             ".runs[].input_state:object",
             ".runs[].input_state.applied_input_bytes:number",
             ".runs[].input_state.input_failure:null",
@@ -884,6 +912,7 @@ mod tests {
             ".runs[].input_state.terminal_replies.through_output_byte:number",
             ".runs[].input_state.terminal_replies.receipts:array",
             ".runs[].input_state.terminal_replies.receipts[].query_end_byte:number",
+            ".runs[].input_state.terminal_replies.receipts[].query_start_byte:number",
             ".runs[].input_state.terminal_replies.receipts[].outcome:object",
             ".runs[].input_state.terminal_replies.receipts[].outcome.state:string",
             ".runs[].input_state.terminal_replies.receipts[].outcome.applied_range:object",
@@ -1029,17 +1058,17 @@ mod tests {
                 "schema": "ctxmux.handoff-contract.v1",
                 "protocol": 32,
                 "stateSchema": 12,
-                "writes": "ctxmux.daemon-handoff.v23",
+                "writes": "ctxmux.daemon-handoff.v24",
                 "accepts": [
                     {"protocol": 25, "handoff": "ctxmux.daemon-handoff.v20"},
-                    {"protocol": 32, "handoff": "ctxmux.daemon-handoff.v23"},
+                    {"protocol": 32, "handoff": "ctxmux.daemon-handoff.v24"},
                 ],
             })
         );
         let collision = declaration
             .replace("protocol 32", "protocol 31")
             .replace("\"protocol\":32", "\"protocol\":31")
-            .replace(".v23", ".v22");
+            .replace(".v24", ".v22");
         assert!(!accepts_current(&collision));
         let mut ambiguous = contract;
         ambiguous["accepts"]
@@ -1049,26 +1078,28 @@ mod tests {
         assert!(!accepts_current(&format!("{header}\n{ambiguous}")));
         assert!(!accepts_current(&declaration.replace(
             "handoff ctxmux.daemon-handoff.v20",
-            "handoff ctxmux.daemon-handoff.v23",
+            "handoff ctxmux.daemon-handoff.v24",
         )));
         let mut manifest =
             HandoffManifest::new(DaemonInstanceId::new().to_string(), 100, 101, Vec::new());
         manifest.schema = "ctxmux.daemon-handoff.v20".into();
         assert_eq!(read_fixture(&manifest).unwrap(), manifest);
-        manifest.schema = "ctxmux.daemon-handoff.v22".into();
-        let refused = read_fixture(&manifest).unwrap_err();
-        assert!(
-            refused
-                .to_string()
-                .contains("unknown handoff manifest schema")
-        );
+        for schema in ["ctxmux.daemon-handoff.v22", "ctxmux.daemon-handoff.v23"] {
+            manifest.schema = schema.into();
+            let refused = read_fixture(&manifest).unwrap_err();
+            assert!(
+                refused
+                    .to_string()
+                    .contains("unknown handoff manifest schema")
+            );
+        }
     }
 
     #[test]
     fn target_can_add_readers_without_qualifying_the_reverse_direction() {
         let mut target = Contract::current();
         target.protocol += 1;
-        target.writes = "ctxmux.daemon-handoff.v24".into();
+        target.writes = "ctxmux.daemon-handoff.v25".into();
         target.accepts.reverse();
         target.accepts.push(Source {
             protocol: target.protocol,
@@ -1124,6 +1155,7 @@ mod tests {
             4,
             vec![HandoffRun {
                 resize_revision: 0,
+                clipboard: None,
                 terminal: None,
                 run_id: RunId::new(),
                 child_pid: 4321,
@@ -1163,6 +1195,7 @@ mod tests {
             .into_iter()
             .map(|(run_id, child_pid, master_fd)| HandoffRun {
                 resize_revision: 0,
+                clipboard: None,
                 terminal: None,
                 run_id,
                 child_pid,
@@ -1287,6 +1320,7 @@ mod tests {
             vec![
                 HandoffRun {
                     resize_revision: 0,
+                    clipboard: None,
                     terminal: None,
                     run_id,
                     child_pid: 1,
@@ -1295,6 +1329,7 @@ mod tests {
                 },
                 HandoffRun {
                     resize_revision: 0,
+                    clipboard: None,
                     terminal: None,
                     run_id,
                     child_pid: 2,
@@ -1315,6 +1350,7 @@ mod tests {
             101,
             vec![HandoffRun {
                 resize_revision: 0,
+                clipboard: None,
                 terminal: None,
                 run_id: RunId::new(),
                 child_pid: 1,
@@ -1362,6 +1398,7 @@ mod tests {
             101,
             vec![HandoffRun {
                 resize_revision: 0,
+                clipboard: None,
                 terminal: None,
                 run_id: RunId::new(),
                 child_pid: 1,
@@ -1410,6 +1447,7 @@ mod tests {
         }
         HandoffRun {
             resize_revision: 0,
+            clipboard: None,
             terminal: None,
             run_id: RunId::new(),
             child_pid: 1,

@@ -1625,6 +1625,7 @@ pub(crate) const fn registry_owner_bytes() -> usize {
 
 #[derive(Default)]
 struct ClosedRunReceipts {
+    clipboard: Option<Arc<crate::clipboard::ClipboardOwner>>,
     resize_revision: u64,
     input: Option<ClosedInput>,
     service: Option<crate::native_service::NativeService>,
@@ -2002,18 +2003,16 @@ impl RunRegistry {
         registry
     }
 
-    pub(crate) fn recovered_with_handoff_and_stats(
-        runs: Vec<(CreateOperationKey, Arc<Run>, Arc<AtomicU64>)>,
+    pub(crate) fn restore_handoff(
+        &self,
         stop_operations: Vec<HandoffStopOperation>,
         closed_inputs: HashMap<RunId, crate::handoff::HandoffClosedInput>,
-        qualification_stats: QualificationStats,
-        resources: ResourceLimits,
         input_drains: &crate::native_control::InputDrainGate,
         owner_wake: &crate::native_runtime::OwnerWake,
-    ) -> Result<Self, ProtocolError> {
-        let registry = Self::recovered_with_resources(runs, qualification_stats, resources);
+        retention: &crate::RetentionBudget,
+    ) -> Result<(), ProtocolError> {
         {
-            let mut state = write_lock(&registry.state);
+            let mut state = write_lock(&self.state);
             state.control_budget = input_drains.control_budget();
             for closed in closed_inputs.into_values() {
                 let crate::handoff::HandoffClosedInput {
@@ -2021,6 +2020,7 @@ impl RunRegistry {
                     resize_revision,
                     current_size,
                     input_state,
+                    clipboard,
                 } = closed;
                 let service = crate::native_service::NativeService::new(true);
                 let after = input_state.terminal_replies.covers_after_output_byte;
@@ -2042,6 +2042,11 @@ impl RunRegistry {
                 state.closed.insert(
                     id,
                     ClosedRunReceipts {
+                        clipboard: clipboard
+                            .map(|snapshot| {
+                                snapshot.restore_closed(retention.clipboard_budget(), through)
+                            })
+                            .transpose()?,
                         resize_revision,
                         input: Some(input),
                         service: Some(service),
@@ -2050,8 +2055,7 @@ impl RunRegistry {
                 );
             }
         }
-        registry.restore_handoff_stop_operations(stop_operations)?;
-        Ok(registry)
+        self.restore_handoff_stop_operations(stop_operations)
     }
 
     fn restore_handoff_stop_operations(
@@ -2747,6 +2751,7 @@ impl RunRegistry {
                 let input_state = input.snapshot()?;
                 Ok(crate::handoff::HandoffClosedInput {
                     run_id: *id,
+                    clipboard: entry.clipboard.as_ref().map(|owner| owner.handoff()),
                     resize_revision: entry.resize_revision,
                     current_size: entry
                         .service
@@ -2756,6 +2761,13 @@ impl RunRegistry {
                 })
             })
             .collect()
+    }
+
+    pub(crate) fn closed_clipboard_owner(
+        &self,
+        id: RunId,
+    ) -> Option<Arc<crate::clipboard::ClipboardOwner>> {
+        read_lock(&self.state).closed.get(&id)?.clipboard.clone()
     }
 
     pub(crate) fn closed_input_owner(
@@ -3413,6 +3425,7 @@ fn discard_idle_archive(state: &mut RegistryState, id: RunId) -> Option<Registry
         let previous = state.closed.insert(
             id,
             ClosedRunReceipts {
+                clipboard: entry.run.clipboard.clone(),
                 resize_revision,
                 input,
                 service,
