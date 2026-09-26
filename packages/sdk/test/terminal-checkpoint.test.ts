@@ -11,6 +11,7 @@ import {
   PROTOCOL_VERSION,
   CtxmuxInvalidFrameError,
   CtxmuxTerminalSeedResourceError,
+  TerminalReplyProjector,
   type TerminalSeedLimits,
   type AttachedHeader,
 } from "../src/index.ts";
@@ -36,6 +37,39 @@ test("live terminal query offsets are decoded beside exact original bytes", () =
       () => validateServerFrame(wire(invalid)),
       CtxmuxInvalidFrameError,
     );
+  }
+});
+
+test("projection edits must name original bytes and cannot cross a gap", () => {
+  const projector = new TerminalReplyProjector();
+  function apply(start: number, data: string, offsets: number[]) {
+    const frame = validateServerFrame({
+      type: "event",
+      event: {
+        type: "output",
+        chunk: {
+          start_byte: start,
+          end_byte: start + data.length,
+          data: Buffer.from(data).toString("base64"),
+        },
+        terminal_query_end_bytes: [],
+        terminal_reply_projection: { cancel_bytes: offsets },
+      },
+    });
+    assert.ok(frame.type === "event" && frame.event.type === "output");
+    return projector.apply(frame.event);
+  }
+  const prefix = apply(10, "\x1bP$qm\x1b", [15])!;
+  assert.equal(prefix.throughByte, 16);
+  assert.deepEqual(Buffer.from(prefix.data), Buffer.from("\x1bP$qm\x18\x1b"));
+  assert.equal(apply(17, "\x07", [17]), null);
+  projector.reset();
+  assert.deepEqual(
+    Buffer.from(apply(17, "\x07", [17])!.data),
+    Buffer.from("\x18"),
+  );
+  for (const invalid of [[], [16], [18], [17, 17], [18, 17], [19]]) {
+    assert.throws(() => apply(17, "\x1b!", invalid), CtxmuxInvalidFrameError);
   }
 });
 

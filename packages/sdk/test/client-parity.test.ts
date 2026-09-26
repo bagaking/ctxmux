@@ -45,6 +45,65 @@ const daemonBinary = requiredEnvironment("CTXMUXD_BIN");
 const cliBinary = requiredEnvironment("CTXMUX_BIN");
 
 test(
+  "Native default colors agree across the SDK receipt and CLI Raw view",
+  { timeout: 15_000 },
+  async (context) => {
+    const { client, socketPath } = await startTestDaemon(context);
+    const set = "\x1b]11;#446688\x07";
+    const query = "\x1b]11;?\x07";
+    const reply = "\x1b]11;rgb:4444/6666/8888\x1b\\";
+    const child = `
+import os, tty
+tty.setraw(0)
+os.write(1, bytes.fromhex('${Buffer.from(set + query).toString("hex")}'))
+expected = bytes.fromhex('${Buffer.from(reply).toString("hex")}')
+actual = b''
+while len(actual) < len(expected):
+    piece = os.read(0, len(expected) - len(actual))
+    assert piece
+    actual += piece
+assert actual == expected
+os.write(1, b'COLOR-VERIFIED')
+`;
+    const run = await client.start({
+      ...defineRun("python3", { args: ["-I", "-S", "-c", child] }),
+      terminal_replies: {
+        xterm_sixel_with_default_colors: {
+          foreground: [0x12, 0x34, 0x56],
+          background: [0xab, 0xcd, 0xef],
+        },
+      },
+    });
+    const { stdout } = await execFile(cliBinary, [
+      "--socket",
+      socketPath,
+      "attach",
+      run.id,
+    ]);
+    assert.equal(stdout, set + query + "COLOR-VERIFIED");
+    const { observation } = await client.observeTerminalReplies(run.id, 0);
+    assert.equal(observation.process_id, run.pid);
+    assert.deepEqual(observation.replies, [
+      {
+        query_start_byte: set.length,
+        query_end_byte: set.length + query.length,
+        outcome: {
+          state: "applied",
+          applied_range: { start_byte: 0, end_byte: reply.length },
+        },
+      },
+    ]);
+    const attached = await client.attachTerminal(run.id, stdout.length);
+    assert.equal(attached.snapshot.replay.latest_output_bytes, stdout.length);
+    assert.deepEqual(attached.snapshot.terminal_default_colors, {
+      foreground: [0x12, 0x34, 0x56],
+      background: [0x44, 0x66, 0x88],
+    });
+    attached.close();
+  },
+);
+
+test(
   "Recoverable Stop replays one receipt after response loss and client replacement",
   { timeout: 15_000 },
   async (context) => {
@@ -125,7 +184,8 @@ test(
       "native.start": 1,
       "native.list_live": 1,
       "native.terminal_read_position": 1,
-      "native.terminal_replies": 1,
+      "native.terminal_replies": 5,
+      "native.clipboard": 1,
       "output.page": 1,
       ...(process.platform === "darwin"
         ? { "native.foreground_observation": 1 }

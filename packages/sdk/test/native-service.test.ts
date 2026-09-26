@@ -24,6 +24,7 @@ import {
   type NativeServiceSnapshot,
   type NativeTerminalFaultStage,
   type RunInfo,
+  type TerminalDefaultColors,
 } from "../src/index.ts";
 import { validateServerFrame } from "../src/validation.ts";
 import { runEventSource } from "../src/attachment.ts";
@@ -792,6 +793,31 @@ const REPLY_CAPABILITY = {
     NATIVE_TERMINAL_REPLY_VERSION + 1,
 };
 
+test("extended profiles and clipboard never dispatch to a v1-only daemon", async (context) => {
+  const colors: TerminalDefaultColors = {
+    foreground: [1, 2, 3],
+    background: [4, 5, 6],
+  };
+  const spec = {
+    ...run().spec!,
+    terminal_replies: { xterm_sixel_with_default_colors: colors },
+  };
+  for (const invoke of [
+    (client: CtxmuxClient) => client.start(spec),
+    (client: CtxmuxClient) => client.fork(ID, { type: "level_b", spec }),
+    (client: CtxmuxClient) => client.setTerminalDefaultColors(ID, 0, colors),
+    (client: CtxmuxClient) => client.openClipboard(ID, OTHER_ID),
+    (client: CtxmuxClient) => client.startWithClipboard(spec, OTHER_ID),
+    (client: CtxmuxClient) =>
+      client.observeClipboard(ID, OTHER_ID, { start_byte: 0, end_byte: 1 }),
+  ]) {
+    const client = await fixture(context, null, [], PROTOCOL_VERSION, false, {
+      [RUNTIME_CAPABILITY_NATIVE_TERMINAL_REPLIES]: 1,
+    });
+    await assert.rejects(invoke(client), CtxmuxUnsupportedCapabilityError);
+  }
+});
+
 test("terminal reply ownership and observation require the dispatch Hello", async (context) => {
   const spec = { ...run().spec!, terminal_replies: "native_dsr_da" as const };
   for (const invoke of [
@@ -805,7 +831,7 @@ test("terminal reply ownership and observation require the dispatch Hello", asyn
       (error: unknown) =>
         error instanceof CtxmuxUnsupportedCapabilityError &&
         error.capability === RUNTIME_CAPABILITY_NATIVE_TERMINAL_REPLIES &&
-        error.requiredVersion === NATIVE_TERMINAL_REPLY_VERSION &&
+        error.requiredVersion === 1 &&
         error.advertisedVersion === undefined,
     );
   }
